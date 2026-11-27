@@ -12,6 +12,7 @@ here=$(dirname "$0")
 [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json ] || { echo "SKIP: no validation layer"; exit 77; }
 VK_LOADER_LAYERS_ENABLE='*validation*' "$here/run_wine.sh" "$prefix" 0 - "$program"
 rc=$?
+[ "$rc" -eq 77 ] && exit 77 # no Wine: skipped, not failed
 dir=$(dirname "$program"); stem=$(basename "$program" .exe)
 n=$(cat "$dir/$stem-stdout.txt" "$dir/$stem-stderr.txt" | grep -c "VUID-\|Validation Error")
 echo "validation messages: $n"

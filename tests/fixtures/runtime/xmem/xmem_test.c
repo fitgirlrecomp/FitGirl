@@ -21,6 +21,8 @@ __declspec(dllimport) BOOL XMemFreePhysicalPages(u64, const u64*);
 __declspec(dllimport) void* XMemMapPhysicalPages(void*, u64, const u64*);
 __declspec(dllimport) BOOL XMemMapPhysicalPagesScatter(void* const*, u64, const u64*);
 __declspec(dllimport) void* XMemAlloc(u64, u64);
+__declspec(dllimport) void* XMemAllocDefault(u64, u64);
+__declspec(dllimport) void XMemFreeDefault(void*, u64);
 
 #define PAGE (64ull << 10)
 #define MIB (1ull << 20)
@@ -109,5 +111,15 @@ void start(void) {
 
     void* again = XMemVirtualAlloc(low, 16 * MIB, 0x2000u, 0x7, 0x04);
     pass &= ok("x13 reserving over an allocation fails with a host error", again == 0 && GetLastError() != 0);
+
+    /* The title's render-target budget block (boot hook1: size 64 MiB, attributes 0x808000). */
+    char* block = XMemAllocDefault(64 * MIB, 0x808000);
+    pass &= ok("x14 XMemAllocDefault 64 MiB: 64 KiB aligned, zeroed",
+               block && ((u64)block & 0xffff) == 0 && U32(block) == 0 && U32(block + 64 * MIB - 4) == 0);
+    if (block) { U32(block + 64 * MIB - 4) = 7; XMemFreeDefault(block, 0x808000); }
+    pass &= ok("x14 XMemFreeDefault releases the region", block && state_of(block) == 0x10000 /* MEM_FREE */);
+    unsigned* small = XMemAllocDefault(100, 0);
+    pass &= ok("x15 XMemAllocDefault 100 bytes: zeroed", small && small[0] == 0 && small[24] == 0);
+    if (small) XMemFreeDefault(small, 0);
     finish(1, pass);
 }

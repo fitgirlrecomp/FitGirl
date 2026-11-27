@@ -7,7 +7,9 @@ namespace {
 constinit uint64_t g_counters[kCount] = {};
 constexpr const char* kNames[kCount] = {
     "lists_created",     "lists_closed",         "console_syncs",      "full_barriers",
-    "fence_signals_cpu", "fence_waits_blocking", "fence_wait_threads", "queue_submits"};
+    "fence_signals_cpu", "fence_waits_blocking", "fence_wait_threads", "queue_submits",
+    "views_null",        "views_at_address",
+    "views_buffer",      "views_texture"};
 } // namespace
 
 void add(Counter c, uint64_t n) {

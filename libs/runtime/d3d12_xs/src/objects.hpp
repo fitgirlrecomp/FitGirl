@@ -22,8 +22,14 @@ struct CommandAllocator {
     uint32_t type; // D3D12_COMMAND_LIST_TYPE
     VkCommandPool pool;
     uint32_t refs;
+    // Command buffers handed out since the last Reset: [0, used) are in use, [used, count) are
+    // reset and reusable. Reset makes them all reusable (D3D12: only after the GPU is done).
+    VkCommandBuffer* buffers;
+    uint32_t count, capacity, used;
 };
 void allocator_setup();
+// The next reusable command buffer of `a`, allocating one when none is left. Null on failure.
+VkCommandBuffer allocator_take(CommandAllocator* a);
 HRESULT create_command_allocator(uint32_t type, const void* riid, void** out);
 
 // Console graphics command list (commandlist.cpp). The title's inlined code reads the list
@@ -65,15 +71,115 @@ struct ResourceDesc {
 static_assert(sizeof(ResourceDesc) == 56);
 
 // Resources placed at a title address (resource.cpp).
+// The Vulkan buffer that shows a buffer resource to the GPU (its title memory imported on first
+// use) and the offset of the resource inside it. False when the resource cannot be backed yet.
+bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset);
+// The title address and desc of one of our resources; false for anything else.
+bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc);
 void resource_setup();
 HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                                   uint32_t initial_state, const void* clear_value, const void* riid,
                                   void** out);
+// Console slot 127 (resource.cpp): a committed resource. The layer allocates its memory.
+HRESULT create_committed_resource(const uint32_t* heap_properties, uint32_t heap_flags,
+                                  const ResourceDesc* desc, uint32_t initial_state,
+                                  const void* clear_value, const void* protected_session,
+                                  uint32_t castable_count, const void* castable_formats,
+                                  const void* riid, void** out, void* caller);
 
 // ID3D12DescriptorHeap (descriptor_heap.cpp). `increment` is the device's increment for the
 // heap type.
 void heap_setup();
 HRESULT create_descriptor_heap(const void* desc, uint32_t increment, const void* riid, void** out);
+
+// Canonical metadata of one heap slot (ADR-0001, representation 2): what the API call that wrote
+// the slot described. The source of truth for building host descriptors; the guest bytes in
+// the heap memory are representation 1.
+enum class DescriptorKind : uint8_t {
+    empty = 0,    // never written through the API
+    null_srv = 1, // CreateShaderResourceView(resource = null, desc)
+    null_uav = 2, // CreateUnorderedAccessView(resource = null, counter = null, desc)
+    srv_at_address = 3, // console slot 70: SRV of memory described by a resource desc
+    srv_buffer = 4,     // CreateShaderResourceView(buffer resource, BUFFER desc)
+    uav_buffer = 5,     // CreateUnorderedAccessView(buffer resource, no counter, BUFFER desc)
+    srv_texture = 6,    // CreateShaderResourceView(texture resource, texture desc)
+    uav_texture = 7,    // CreateUnorderedAccessView(texture resource, no counter, texture desc)
+    null_rtv = 8,       // CreateRenderTargetView(resource = null, desc)
+    rtv = 9,            // CreateRenderTargetView(resource, desc)
+    null_dsv = 10,      // CreateDepthStencilView(resource = null, desc)
+    dsv = 11,           // CreateDepthStencilView(resource, desc)
+};
+struct CanonicalDescriptor {
+    DescriptorKind kind;
+    uint8_t reserved[3];
+    uint32_t extra;           // slot 70: the u32 at +0x3c of its view struct (meaning unknown)
+    const void* resource;     // not referenced: D3D12 views hold no reference to their resource
+    uint64_t address;         // the GPU virtual address of the resource (slot 70: of the view)
+    uint8_t view_desc[48];    // the view desc as the title passed it (SRV/UAV desc: 40 bytes)
+    uint8_t resource_desc[56]; // the D3D12_RESOURCE_DESC of the resource (slot 70: as passed)
+};
+static_assert(sizeof(CanonicalDescriptor) == 128);
+
+// The heap slot a CPU descriptor handle names.
+struct HeapSlot {
+    uint8_t* guest;                 // the slot's bytes in the heap memory (`increment` of them)
+    CanonicalDescriptor* canonical; // its canonical entry
+    uint32_t index;
+    uint32_t heap_type;
+    uint32_t increment;
+};
+// False when the handle is in no live heap or not on a slot boundary.
+bool heap_locate(uint64_t cpu_handle, HeapSlot* out);
+
+// View creation (views.cpp). `caller` is the title's return address, for diagnostics.
+void create_shader_resource_view(const void* resource, const void* desc, uint64_t dest,
+                                 void* caller);
+void create_unordered_access_view(const void* resource, const void* counter, const void* desc,
+                                  uint64_t dest, void* caller);
+// The memory size this layer reserves for a resource (allocation.cpp: the estimate
+// GetResourceAllocationInfo reports); 0 for an invalid desc or an unknown format.
+uint64_t resource_bound_bytes(const ResourceDesc& desc);
+// ID3D12Object::SetName (slot 6 of every D3D12 object, d3d12_xs.cpp): logs the first names
+// and returns S_OK. The name is not stored, so GetPrivateData(WKPDID_D3DDebugObjectNameW) does
+// not return it (slot 3 stays a diagnostic stub).
+HRESULT object_set_name(Object* self, const wchar_t* name);
+
+// Console slot 62 (pipeline.cpp): compute pipeline from a D3D12_COMPUTE_PIPELINE_STATE_DESC.
+// Records the desc and a copy of the bytecode; shader translation is not implemented.
+HRESULT create_compute_pipeline_x(const void* desc, uint64_t arg2, uint64_t arg3,
+                                  const void* riid, void** out, void* caller);
+
+// CreateQueryHeap (query.cpp): desc = D3D12_QUERY_HEAP_DESC {Type, Count, NodeMask}.
+HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, void* caller);
+
+// CreateCommandSignature (command_signature.cpp).
+HRESULT create_command_signature(const void* desc, const void* root_signature, const void* riid,
+                                 void** out, void* caller);
+
+// Root signatures (rootsig.cpp).
+HRESULT serialize_versioned_root_signature(const void* desc, void** blob, void** error,
+                                           void* caller);
+HRESULT create_root_signature(uint32_t node_mask, const void* blob, uint64_t size,
+                              const void* riid, void** out, void* caller);
+
+// GetResourceAllocationInfo (allocation.cpp): writes D3D12_RESOURCE_ALLOCATION_INFO to `ret`.
+void* get_resource_allocation_info(void* ret, uint32_t visible_mask, uint32_t count,
+                                   const ResourceDesc* descs, void* caller);
+
+void create_render_target_view(const void* resource, const void* desc, uint64_t dest,
+                               void* caller);
+void create_depth_stencil_view(const void* resource, const void* desc, uint64_t dest,
+                               void* caller);
+// Console slot 70: (resource desc, view struct {SRV desc, u64 GPU address @+0x28, u32 @+0x3c},
+// dest).
+void create_srv_at_address(const ResourceDesc* resource_desc, const void* view, uint64_t dest,
+                           void* caller);
+
+// Command queue submission (queue.cpp).
+void queue_setup(void** queue_vtable);
+
+// The timeline semaphore of a fence object (null for anything else).
+VkSemaphore fence_semaphore(void* fence);
 
 // ID3D12Fence over a Vulkan timeline semaphore (fence.cpp).
 void fence_setup();

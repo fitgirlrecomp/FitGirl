@@ -1,12 +1,14 @@
 LIBRARY kernel32.dll
 EXPORTS
     AcquireSRWLockExclusive
+    AcquireSRWLockShared
     CloseHandle
     CreateFileMappingW
     ExitProcess
     GetLastError
     GetStdHandle
     ReleaseSRWLockExclusive
+    ReleaseSRWLockShared
     SetLastError
     VirtualAlloc
     VirtualFree

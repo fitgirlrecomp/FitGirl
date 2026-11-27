@@ -39,7 +39,16 @@ cat "$out"
 echo "exit: $rc (expected $expected_exit)"
 
 status=0
-[ "$rc" -eq "$expected_exit" ] || { echo "FAIL: exit code"; status=1; }
+# EXPECTED_EXIT "fail-verdict": judge only by the program's last stdout line ("result FAIL").
+# Used for Vulkan programs: under Wine their exit code is lost (a process that created a Vulkan
+# device exits with 0 even after ExitProcess(1); observed 2026-11-27, cause not identified).
+if [ "$expected_exit" = fail-verdict ]; then
+    last_line=$(tail -n 1 "$out" | tr -d '\r')
+    [ "$last_line" = 'result FAIL' ] || { echo "FAIL: missing control verdict"; status=1; }
+    expected_exit=-1
+elif [ "$rc" -ne "$expected_exit" ]; then
+    echo "FAIL: exit code"; status=1
+fi
 if [ "$expected_out" != "-" ]; then
     if tr -d '\r' <"$out" | cmp -s - "$expected_out"; then
         echo "stdout matches $expected_out"

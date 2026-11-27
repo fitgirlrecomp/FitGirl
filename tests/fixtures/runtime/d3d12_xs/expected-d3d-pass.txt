@@ -35,4 +35,56 @@ v16 heap Release -> 0 observed=1 expected=1 ok
 v17 heap over title memory observed=1 expected=1 ok
 v17 heap start is the title's address observed=1 expected=1 ok
 v17 heap Release -> 0 (memory stays the title's) observed=1 expected=1 ok
+v17 heap with a garbage address field (flags 0) observed=1 expected=1 ok
+v17 ... ignores it: the heap start is its own, writable memory observed=1 expected=1 ok
+v18 view heap over test memory observed=1 expected=1 ok
+v18 null SRV: destination slot bytes are zero observed=1 expected=1 ok
+v18 null SRV: neighbouring slots unchanged observed=1 expected=1 ok
+v18 null UAV: destination slot zero, neighbours unchanged observed=1 expected=1 ok
+v18 SRV at address (slot 70): guest slot zero, neighbours unchanged observed=1 expected=1 ok
+v18 placed buffer for a UAV observed=1 expected=1 ok
+v18 raw buffer UAV: guest slot zero, neighbours unchanged observed=1 expected=1 ok
+v18 placed buffer Release -> 0 observed=1 expected=1 ok
+v18 view heap Release -> 0 observed=1 expected=1 ok
+v19 allocation info returns the buffer observed=1 expected=1 ok
+v19 buffer: 128 KiB, 64 KiB aligned observed=1 expected=1 ok
+v19 256x256 RGBA8: 256 KiB, 64 KiB aligned observed=1 expected=1 ok
+v19 invalid desc: SizeInBytes = UINT64_MAX observed=1 expected=1 ok
+v20 committed 256x256 RGBA8 texture observed=1 expected=1 ok
+v20 committed memory is 64 KiB aligned and writable observed=1 expected=1 ok
+v20 Texture2D SRV of the committed texture: slot written, neighbour kept observed=1 expected=1 ok
+v20 RTV of the committed texture and a null RTV observed=1 expected=1 ok
+v20 committed resource Release -> 0 observed=1 expected=1 ok
+v21 serialize 1.1 root signature observed=1 expected=1 ok
+v21 blob: DXBC with one RTS0 part of 192 bytes, 236 in all observed=1 expected=1 ok
+v21 RTS0 header: version 2, 3 params at 24, 1 sampler, flags 1 observed=1 expected=1 ok
+v21 table: 2 ranges after its header, UAV range intact observed=1 expected=1 ok
+v21 CreateRootSignature from the blob observed=1 expected=1 ok
+v22 compute pipeline (slot 62) records the shader observed=1 expected=1 ok
+v22 pipeline Release -> 0 observed=1 expected=1 ok
+v21 SetName (ID3D12Object slot 6) -> S_OK observed=1 expected=1 ok
+v21 root signature Release -> 0 observed=1 expected=1 ok
+v21 blob Release -> 0 observed=1 expected=1 ok
+v21 unknown version: E_INVALIDARG observed=1 expected=1 ok
+v23 CreateQueryHeap(TIMESTAMP, 64) observed=1 expected=1 ok
+v23 query heap Release -> 0 observed=1 expected=1 ok
+v24 CreateCommandSignature(DISPATCH) observed=1 expected=1 ok
+v24 command signature Release -> 0 observed=1 expected=1 ok
+t3 objects for GPU execution observed=1 expected=1 ok
+t3 Close observed=1 expected=1 ok
+t3 queue Signal (GPU) observed=1 expected=1 ok
+t3 fence reaches the cycle value observed=1 expected=1 ok
+t4 cycle 1: GPU copy equals the source bytes observed=1 expected=1 ok
+t3 allocator Reset after the GPU finished observed=1 expected=1 ok
+t3 list Reset on the allocator observed=1 expected=1 ok
+t3 Close observed=1 expected=1 ok
+t3 queue Signal (GPU) observed=1 expected=1 ok
+t3 fence reaches the cycle value observed=1 expected=1 ok
+t4 cycle 2: GPU copy equals the source bytes observed=1 expected=1 ok
+t3 allocator Reset after the GPU finished observed=1 expected=1 ok
+t3 list Reset on the allocator observed=1 expected=1 ok
+t3 Close observed=1 expected=1 ok
+t3 queue Signal (GPU) observed=1 expected=1 ok
+t3 fence reaches the cycle value observed=1 expected=1 ok
+t4 cycle 3: GPU copy equals the source bytes observed=1 expected=1 ok
 result PASS

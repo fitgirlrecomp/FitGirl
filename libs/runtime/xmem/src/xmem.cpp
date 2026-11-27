@@ -6,10 +6,20 @@
 // global is constant-initialized.
 //
 // Implemented:   XMemVirtualAlloc, XMemIsToolsMemAvailable, XMemAllocatePhysicalPages,
-//                XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter.
+//                XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter,
+//                XMemAllocDefault, XMemFreeDefault.
 // Diagnostic stubs (they log "harness-stub: ... called (unimplemented)" and exit with 86,
-// the same contract as cmake/StubDll.cmake): XMemAlloc, XMemFree, XMemAllocDefault,
-// XMemFreeDefault, XMemGetWorkingSetStatistics, XMemTransferMemory, XMemVirtualQuery.
+// the same contract as cmake/StubDll.cmake): XMemAlloc, XMemFree,
+// XMemGetWorkingSetStatistics, XMemTransferMemory, XMemVirtualQuery.
+//
+// XMemAllocDefault(size, attributes) / XMemFreeDefault(address, attributes): the system
+// allocator a title's XMem hook falls back to (this title's hook chain ends there, e.g. its
+// render-target budget asks for its 64 MiB block with attributes 0x808000). The attribute bits
+// are not decoded (their layout is not verified): every allocation is zeroed and 64 KiB aligned
+// (VirtualAlloc) from 64 KiB up, process-heap memory (16-byte aligned) below. Free tells the two
+// apart by the region: a VirtualAlloc region starts at the address. Larger alignments, memory
+// types and page sizes the attributes may ask for are not honoured; the first calls are logged
+// with their attributes so that can be checked.
 // Their console semantics are not verified yet, so they never return a guessed result.
 //
 // Physical pages: each XMemAllocatePhysicalPages call creates one pagefile-backed section
@@ -64,6 +74,9 @@ extern "C" {
 __declspec(dllimport) DWORD GetLastError();
 __declspec(dllimport) void SetLastError(DWORD);
 __declspec(dllimport) void* VirtualAlloc(void*, size_t, DWORD, DWORD);
+__declspec(dllimport) void* GetProcessHeap();
+__declspec(dllimport) void* HeapAlloc(void*, DWORD, size_t);
+__declspec(dllimport) BOOL HeapFree(void*, DWORD, void*);
 __declspec(dllimport) BOOL VirtualFree(void*, size_t, DWORD);
 __declspec(dllimport) size_t VirtualQuery(const void*, BasicInformation*, size_t);
 __declspec(dllimport) HANDLE CreateFileMappingW(HANDLE, void*, DWORD, DWORD, DWORD, const wchar_t*);
@@ -330,8 +343,40 @@ BOOL XMemMapPhysicalPagesScatter(void* const* addresses, size_t n, const uint64_
 
 RT_STUB("xmem.dll", XMemAlloc)
 RT_STUB("xmem.dll", XMemFree)
-RT_STUB("xmem.dll", XMemAllocDefault)
-RT_STUB("xmem.dll", XMemFreeDefault)
+void* XMemAllocDefault(size_t size, uint64_t attributes) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = bump(&calls);
+    void* p = size >= (64 << 10)
+                  ? VirtualAlloc(nullptr, size, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04)
+                  : HeapAlloc(GetProcessHeap(), 0x8 /* HEAP_ZERO_MEMORY */, size == 0 ? 1 : size);
+    if (should_log(n, 32) || p == nullptr)
+        Line()
+            .str("xmem: XMemAllocDefault #")
+            .dec(n)
+            .kv("size", size)
+            .kv("attributes", attributes)
+            .kv("result", reinterpret_cast<uint64_t>(p))
+            .emit();
+    return p;
+}
+
+void XMemFreeDefault(void* address, uint64_t attributes) {
+    if (address == nullptr)
+        return;
+    BasicInformation info{};
+    const bool region = VirtualQuery(address, &info, sizeof info) == sizeof info &&
+                        info.allocation_base == address;
+    const BOOL ok = region ? VirtualFree(address, 0, 0x8000 /* MEM_RELEASE */)
+                           : HeapFree(GetProcessHeap(), 0, address);
+    if (!ok)
+        Line()
+            .str("xmem: XMemFreeDefault failed")
+            .kv("address", reinterpret_cast<uint64_t>(address))
+            .kv("attributes", attributes)
+            .kv("error", GetLastError())
+            .emit();
+}
+
 RT_STUB("xmem.dll", XMemGetWorkingSetStatistics)
 RT_STUB("xmem.dll", XMemTransferMemory)
 RT_STUB("xmem.dll", XMemVirtualQuery)

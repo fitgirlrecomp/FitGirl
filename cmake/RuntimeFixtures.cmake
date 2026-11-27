@@ -429,3 +429,24 @@ if(HARNESS_PE_WINE)
     set_tests_properties(wine_d3d12_xs_vk_validation_clean wine_d3d12_xs_vk_validation_control_reports
                          PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+
+# T4 negative control: the same test built without the copy must fail (exit 1).
+add_custom_command(
+    OUTPUT "${_d3_out}/d3d_t4_control.exe"
+    COMMAND ${_rt_cc} -DT4_CONTROL_NO_COPY -o "${_d3_out}/d3d_t4_control.exe"
+            "${_rt_src}/d3d12_xs/d3d_test.c" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+            -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/d3d_test.c" "${_rt_src}/tls/common.h" "${_d3_out}/d3d_test.exe"
+            "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture d3d12_xs/d3d_t4_control.exe"
+    VERBATIM)
+add_custom_target(d3d12_xs_t4_control ALL DEPENDS "${_d3_out}/d3d_t4_control.exe")
+add_dependencies(d3d12_xs_t4_control d3d12_xs_fixtures)
+add_test(NAME wine_d3d12_xs_t4_control_no_copy_fails
+         COMMAND "${_run_wine}" "${_wine_prefix}" fail-verdict - "${_d3_out}/d3d_t4_control.exe")
+set_tests_properties(wine_d3d12_xs_t4_control_no_copy_fails PROPERTIES SKIP_RETURN_CODE 77
+                     RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_d3d12_xs_t4_control_no_copy_fails PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()

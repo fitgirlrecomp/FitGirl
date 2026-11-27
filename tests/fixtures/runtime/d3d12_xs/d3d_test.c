@@ -32,6 +32,11 @@ typedef res_desc* (*getdesc_fn)(res_desc*, object*);
 static const unsigned char resource_iid[16] = {0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40,
                                                0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad};
 static unsigned char backing[65536];
+__declspec(dllimport) void* VirtualAlloc(void*, unsigned long long, DWORD, DWORD);
+typedef void (*exec_fn)(object*, unsigned, object**);
+typedef int (*qsignal_fn)(object*, object*, unsigned long long);
+typedef void (*copy_fn)(object*, object*, unsigned long long, object*, unsigned long long, unsigned long long);
+typedef int (*list_reset_fn)(object*, object*, void*);
 typedef int (*heap_create_fn)(object*, const unsigned*, const void*, void**);
 typedef unsigned long long (*handle_fn)(object*);
 typedef unsigned* (*heapdesc_fn)(unsigned*, object*);
@@ -155,6 +160,260 @@ void start(void) {
         pass &= ok("v17 heap start is the title's address", ((handle_fn)heap2->vtable[9])(heap2) == at2);
         pass &= ok("v17 heap Release -> 0 (memory stays the title's)", ((refcount_fn)heap2->vtable[2])(heap2) == 0);
         backing[0] = 1; /* still writable: not freed */
+    }
+    /* Regression (boot sig41): a non-shader-visible heap whose console address field holds
+       garbage (0xb) allocates its own memory instead of using that address. */
+    unsigned hg[8] = {0, 64, 0, 1, 0xb, 0, 0, 0};
+    object* heapg = 0;
+    pass &= ok("v17 heap with a garbage address field (flags 0)", ((heap_create_fn)dev->vtable[14])(dev, hg, heap_iid, (void**)&heapg) == 0 && heapg);
+    if (heapg) {
+        unsigned char* start = (unsigned char*)((handle_fn)heapg->vtable[9])(heapg);
+        pass &= ok("v17 ... ignores it: the heap start is its own, writable memory", start != (unsigned char*)0xb && start != 0);
+        if (start) start[64 * 32 - 1] = 1;
+        ((refcount_fn)heapg->vtable[2])(heapg);
+    }
+    /* v18 CreateShaderResourceView(null resource, desc, dest) on a view heap over test memory:
+       the destination slot's 32 guest bytes become zero (null descriptor, ADR-0001) and the
+       neighbouring slots stay untouched. */
+    {
+        static unsigned char views[32 * 8];
+        for (unsigned i = 0; i < sizeof views; ++i)
+            views[i] = 0xAB;
+        unsigned long long at3 = (unsigned long long)views;
+        unsigned hv[8] = {0, 8, 1, 1, (unsigned)at3, (unsigned)(at3 >> 32), sizeof views, 0};
+        object* heap3 = 0;
+        pass &= ok("v18 view heap over test memory", ((heap_create_fn)dev->vtable[14])(dev, hv, heap_iid, (void**)&heap3) == 0 && heap3);
+        if (heap3) {
+            /* D3D12_SHADER_RESOURCE_VIEW_DESC: R8G8B8A8_UNORM, TEXTURE2D, default mapping. */
+            unsigned srv[10] = {28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
+            ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, 0, srv, at3 + 3 * 32);
+            int zero = 1, kept = 1;
+            for (unsigned i = 0; i < 32; ++i)
+                zero &= views[3 * 32 + i] == 0;
+            for (unsigned i = 0; i < 32; ++i)
+                kept &= views[2 * 32 + i] == 0xAB && views[4 * 32 + i] == 0xAB;
+            pass &= ok("v18 null SRV: destination slot bytes are zero", zero);
+            pass &= ok("v18 null SRV: neighbouring slots unchanged", kept);
+            /* D3D12_UNORDERED_ACCESS_VIEW_DESC: R32_UINT, BUFFER. */
+            unsigned uav[10] = {42, 1, 0, 0, 16, 0, 0, 0, 0, 0};
+            ((void (*)(object*, const void*, const void*, const void*, unsigned long long))dev->vtable[19])(dev, 0, 0, uav, at3 + 5 * 32);
+            zero = 1;
+            for (unsigned i = 0; i < 32; ++i)
+                zero &= views[5 * 32 + i] == 0 && views[4 * 32 + i] == 0xAB && views[6 * 32 + i] == 0xAB;
+            pass &= ok("v18 null UAV: destination slot zero, neighbours unchanged", zero);
+            /* Console slot 70: SRV of memory described by a resource desc (64x64 R8G8B8A8_UNORM
+               Texture2D at the test buffer) and a view struct with the address at +0x28. */
+            unsigned long long rd[7] = {3, 64, 64 | (1ull << 32) | (1ull << 48), 28 | (1ull << 32), 0, 0, 0};
+            unsigned long long vx[8] = {28 | (4ull << 32), 0x1688, 0, 0, 0, (unsigned long long)backing, 0, 3ull << 32};
+            for (unsigned i = 0; i < 32; ++i)
+                views[6 * 32 + i] = 0xAB;
+            ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[70])(dev, rd, vx, at3 + 6 * 32);
+            zero = 1;
+            for (unsigned i = 0; i < 32; ++i)
+                zero &= views[6 * 32 + i] == 0 && views[5 * 32 + i] == 0 && views[7 * 32 + i] == 0xAB;
+            pass &= ok("v18 SRV at address (slot 70): guest slot zero, neighbours unchanged", zero);
+            /* Raw UAV of a placed buffer resource (the boot's first resource view). */
+            res_desc brd = {1, 0, sizeof backing, 1, 1, 1, 0, 1, 0, 1, 0};
+            object* buf = 0;
+            pass &= ok("v18 placed buffer for a UAV", ((placed_fn)dev->vtable[133])(dev, (unsigned long long)backing, &brd, 0xffffffffu, 0, resource_iid, (void**)&buf) == 0 && buf);
+            if (buf) {
+                /* R32_TYPELESS, BUFFER, FirstElement 0, NumElements = width / 4, RAW. */
+                unsigned raw[10] = {39, 1, 0, 0, sizeof backing / 4, 0, 0, 0, 1, 0};
+                for (unsigned i = 0; i < 32; ++i)
+                    views[7 * 32 + i] = 0xAB;
+                ((void (*)(object*, const void*, const void*, const void*, unsigned long long))dev->vtable[19])(dev, buf, 0, raw, at3 + 7 * 32);
+                zero = 1;
+                for (unsigned i = 0; i < 32; ++i)
+                    zero &= views[7 * 32 + i] == 0 && views[6 * 32 + i] == 0;
+                pass &= ok("v18 raw buffer UAV: guest slot zero, neighbours unchanged", zero);
+                pass &= ok("v18 placed buffer Release -> 0", ((refcount_fn)buf->vtable[2])(buf) == 0);
+            }
+            pass &= ok("v18 view heap Release -> 0", ((refcount_fn)heap3->vtable[2])(heap3) == 0);
+        }
+    }
+    /* v19 GetResourceAllocationInfo (slot 25): 16-byte struct through the return buffer in
+       rcx, `this` in rdx. Conservative upper bound: buffers to 64 KiB; a 256x256 RGBA8 texture
+       without mips is exactly its 128x128-block-aligned size; an invalid desc gives ~0. */
+    {
+        typedef unsigned long long* (*alloc_fn)(unsigned long long*, object*, unsigned, unsigned, const res_desc*);
+        unsigned long long info[2] = {0, 0};
+        res_desc b = {1, 0, 100000, 1, 1, 1, 0, 1, 0, 1, 0};
+        pass &= ok("v19 allocation info returns the buffer", ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &b) == info);
+        pass &= ok("v19 buffer: 128 KiB, 64 KiB aligned", info[0] == 131072 && info[1] == 65536);
+        res_desc t = {3, 4096, 256, 256, 1, 1, 28, 1, 0, 0, 0};
+        ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
+        pass &= ok("v19 256x256 RGBA8: 256 KiB, 64 KiB aligned", info[0] == 262144 && info[1] == 65536);
+        res_desc bad = {3, 0, 0, 256, 1, 1, 28, 1, 0, 0, 0};
+        ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &bad);
+        pass &= ok("v19 invalid desc: SizeInBytes = UINT64_MAX", info[0] == ~0ull);
+        /* v20 committed resource (console slot 127, CreateCommittedResource3 shape). */
+        typedef int (*committed_fn)(object*, const unsigned*, unsigned, const res_desc*, unsigned, const void*,
+                                    const void*, unsigned, const void*, const void*, void**);
+        const unsigned props[5] = {1, 0, 0, 1, 1};
+        object* cr = 0;
+        pass &= ok("v20 committed 256x256 RGBA8 texture", ((committed_fn)dev->vtable[127])(dev, props, 8, &t, 0, 0, 0, 0, 0, resource_iid, (void**)&cr) == 0 && cr);
+        if (cr) {
+            unsigned char* p = (unsigned char*)((gpuva_fn)cr->vtable[11])(cr);
+            p[0] = 1; p[262143] = 2; /* the whole bound is writable */
+            pass &= ok("v20 committed memory is 64 KiB aligned and writable", ((unsigned long long)p & 0xffff) == 0 && p[262143] == 2);
+            /* Texture2D SRV of it (the boot's first texture view) into a title-memory heap. */
+            static unsigned char tv[32 * 2];
+            for (unsigned i = 0; i < sizeof tv; ++i)
+                tv[i] = 0xAB;
+            unsigned th[8] = {0, 2, 1, 1, (unsigned)(unsigned long long)tv, (unsigned)((unsigned long long)tv >> 32), sizeof tv, 0};
+            object* theap = 0;
+            if (((heap_create_fn)dev->vtable[14])(dev, th, heap_iid, (void**)&theap) == 0 && theap) {
+                unsigned srv2d[10] = {28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, srv2d, (unsigned long long)tv + 32);
+                int z = 1;
+                for (unsigned i = 0; i < 32; ++i)
+                    z &= tv[32 + i] == 0 && tv[i] == 0xAB;
+                pass &= ok("v20 Texture2D SRV of the committed texture: slot written, neighbour kept", z);
+                ((refcount_fn)theap->vtable[2])(theap);
+            }
+            /* RTV of it into a CPU RTV heap the layer allocates (type 2, increment 128). */
+            unsigned rh[8] = {2, 4, 0, 1, 0, 0, 0, 0};
+            object* rheap = 0;
+            if (((heap_create_fn)dev->vtable[14])(dev, rh, heap_iid, (void**)&rheap) == 0 && rheap) {
+                unsigned char* base = (unsigned char*)((handle_fn)rheap->vtable[9])(rheap);
+                base[128] = 0xAB;
+                unsigned rtv[6] = {28, 4, 0, 0, 0, 0};
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[20])(dev, cr, rtv, (unsigned long long)base + 128);
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[20])(dev, 0, rtv, (unsigned long long)base + 256);
+                pass &= ok("v20 RTV of the committed texture and a null RTV", base[128] == 0);
+                ((refcount_fn)rheap->vtable[2])(rheap);
+            }
+            pass &= ok("v20 committed resource Release -> 0", ((refcount_fn)cr->vtable[2])(cr) == 0);
+        }
+    }
+    /* v21 root signature 1.1: a table (SRV x4 at t0, UAV at u0), 4 root constants at b0, a root
+       CBV at b1 and one static sampler. RTS0 size: 24 + 3*12 + (8 + 2*24) + 12 + 12 + 52 = 192;
+       blob = DXBC header 32 + offset 4 + part header 8 + 192 = 236. */
+    {
+        typedef int (*serialize_fn)(const void*, object**, object**);
+        typedef void* (*blob_ptr_fn)(object*);
+        typedef unsigned long long (*blob_size_fn)(object*);
+        typedef int (*rootsig_fn)(object*, unsigned, const void*, unsigned long long, const void*, void**);
+        static const unsigned char rootsig_iid[16] = {0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e,
+                                                      0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14};
+        serialize_fn ser = (serialize_fn)GetProcAddress(dll, "D3D12SerializeVersionedRootSignature");
+        unsigned ranges[12] = {0, 4, 0, 0, 0, 0xffffffffu, /* SRV t0-t3, append */
+                               1, 1, 0, 0, 0, 4};          /* UAV u0 at offset 4 */
+        struct { unsigned type; unsigned long long u[2]; unsigned vis; } params[3];
+        memset(params, 0, sizeof params);
+        params[0].type = 0; params[0].u[0] = 2; params[0].u[1] = (unsigned long long)ranges;
+        params[1].type = 1; params[1].u[0] = 0; params[1].u[1] = 4; /* b0 space 0, 4 values */
+        params[2].type = 2; params[2].u[0] = 1;                     /* b1 space 0 */
+        unsigned sampler[13] = {0x15, 1, 1, 1, 0, 16, 1, 0, 0, 0x7f7fffff, 0, 0, 0};
+        /* D3D12_VERSIONED_ROOT_SIGNATURE_DESC: Version, then the desc union at +8. */
+        struct { unsigned version; struct { unsigned np; const void* p; unsigned ns; const void* s; unsigned flags; } d; } vd =
+            {2, {3, params, 1, sampler, 1}};
+        object* blob = 0;
+        object* error = (object*)1;
+        pass &= ok("v21 serialize 1.1 root signature", ser && ser(&vd, &blob, &error) == 0 && blob && error == 0);
+        if (blob) {
+            const unsigned char* b = (const unsigned char*)((blob_ptr_fn)blob->vtable[3])(blob);
+            const unsigned long long n = ((blob_size_fn)blob->vtable[4])(blob);
+            const unsigned* rts = (const unsigned*)(b + 44);
+            pass &= ok("v21 blob: DXBC with one RTS0 part of 192 bytes, 236 in all",
+                       n == 236 && b[0] == 'D' && b[3] == 'C' && b[36] == 'R' && b[39] == '0' && *(const unsigned*)(b + 40) == 192);
+            pass &= ok("v21 RTS0 header: version 2, 3 params at 24, 1 sampler, flags 1",
+                       rts[0] == 2 && rts[1] == 3 && rts[2] == 24 && rts[3] == 1 && rts[5] == 1 && rts[4] == 192 - 52);
+            const unsigned table = rts[24 / 4 + 2] / 4; /* payload offset of parameter 0 */
+            pass &= ok("v21 table: 2 ranges after its header, UAV range intact",
+                       rts[table] == 2 && rts[table + 1] == rts[24 / 4 + 2] + 8 && rts[table + 2 + 6] == 1 && rts[table + 2 + 11] == 4);
+            object* rs = 0;
+            pass &= ok("v21 CreateRootSignature from the blob",
+                       ((rootsig_fn)dev->vtable[16])(dev, 0, b, n, rootsig_iid, (void**)&rs) == 0 && rs);
+            /* v22 compute pipeline (console slot 62): desc, 0, 0, riid, out. The bytecode is
+               recorded, not translated. */
+            if (rs) {
+                static const unsigned char pso_iid[16] = {0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c,
+                                                          0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45};
+                static const unsigned char code[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+                struct { void* rs; const void* cs; unsigned long long n; unsigned node; const void* c; unsigned long long cn; unsigned flags; } cd =
+                    {rs, code, sizeof code, 0, 0, 0, 0};
+                object* pso = 0;
+                pass &= ok("v22 compute pipeline (slot 62) records the shader",
+                           ((int (*)(object*, const void*, unsigned long long, unsigned long long, const void*, void**))dev->vtable[62])(dev, &cd, 0, 0, pso_iid, (void**)&pso) == 0 && pso);
+                if (pso) pass &= ok("v22 pipeline Release -> 0", ((refcount_fn)pso->vtable[2])(pso) == 0);
+            }
+            static const unsigned short rs_name[] = {'B', 'v', 'h', 0};
+            if (rs) pass &= ok("v21 SetName (ID3D12Object slot 6) -> S_OK", ((int (*)(object*, const unsigned short*))rs->vtable[6])(rs, rs_name) == 0);
+            if (rs) pass &= ok("v21 root signature Release -> 0", ((refcount_fn)rs->vtable[2])(rs) == 0);
+            pass &= ok("v21 blob Release -> 0", ((refcount_fn)blob->vtable[2])(blob) == 0);
+        }
+        vd.version = 9;
+        blob = 0;
+        pass &= ok("v21 unknown version: E_INVALIDARG", ser && ser(&vd, &blob, 0) == (int)0x80070057 && blob == 0);
+    }
+    /* v23 CreateQueryHeap (slot 39): a timestamp heap of 64 queries over a VkQueryPool. */
+    {
+        static const unsigned char qh_iid[16] = {0xae, 0x58, 0x96, 0x0d, 0x45, 0xed, 0x9e, 0x46,
+                                                 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4};
+        const unsigned qd[3] = {1, 64, 0};
+        object* qh = 0;
+        pass &= ok("v23 CreateQueryHeap(TIMESTAMP, 64)", ((int (*)(object*, const unsigned*, const void*, void**))dev->vtable[39])(dev, qd, qh_iid, (void**)&qh) == 0 && qh);
+        if (qh) pass &= ok("v23 query heap Release -> 0", ((refcount_fn)qh->vtable[2])(qh) == 0);
+        /* v24 CreateCommandSignature (slot 41): one DISPATCH argument, stride 12. */
+        static const unsigned char cs_iid[16] = {0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f,
+                                                 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1};
+        const unsigned dispatch_arg[4] = {2, 0, 0, 0};
+        struct { unsigned stride, n; const unsigned* args; unsigned node; } sd = {12, 1, dispatch_arg, 0};
+        object* sig = 0;
+        pass &= ok("v24 CreateCommandSignature(DISPATCH)", ((int (*)(object*, const void*, const void*, const void*, void**))dev->vtable[41])(dev, &sd, 0, cs_iid, (void**)&sig) == 0 && sig);
+        if (sig) pass &= ok("v24 command signature Release -> 0", ((refcount_fn)sig->vtable[2])(sig) == 0);
+    }
+    /* T3/T4: the GPU copies one buffer to another through ExecuteCommandLists, the fence is
+       signalled by the GPU, and the CPU compares the bytes. Three full cycles reuse the
+       allocator and the list (Reset), with a different pattern each time. */
+    {
+        enum { N = 65536 };
+        unsigned* srcm = (unsigned*)VirtualAlloc(0, N, 0x3000, 4);
+        unsigned* dstm = (unsigned*)VirtualAlloc(0, N, 0x3000, 4);
+        res_desc bd = {1, 0, N, 1, 1, 1, 0, 1, 0, 1, 0};
+        object *rs = 0, *rd = 0, *q2 = 0, *f2 = 0, *al2 = 0, *l2 = 0;
+        queue_desc qd2 = {0, 0, 0, 1};
+        unsigned ldesc[4] = {0, 2, 1, 0};
+        int setup = srcm && dstm &&
+            ((placed_fn)dev->vtable[133])(dev, (unsigned long long)srcm, &bd, 0, 0, resource_iid, (void**)&rs) == 0 &&
+            ((placed_fn)dev->vtable[133])(dev, (unsigned long long)dstm, &bd, 0, 0, resource_iid, (void**)&rd) == 0 &&
+            ((queue_fn)dev->vtable[8])(dev, &qd2, queue_iid, (void**)&q2) == 0 &&
+            ((fence_create_fn)dev->vtable[36])(dev, 0, 0, fence_iid, (void**)&f2) == 0 &&
+            ((alloc_create_fn)dev->vtable[9])(dev, 0, allocator_iid, (void**)&al2) == 0 &&
+            ((list_create_fn)dev->vtable[73])(dev, ldesc, al2, 0, list_iid, (void**)&l2) == 0;
+        pass &= ok("t3 objects for GPU execution", setup);
+        HANDLE ev = event();
+        for (unsigned cycle = 1; setup && cycle <= 3; ++cycle) {
+            for (unsigned i = 0; i < N / 4; ++i) { srcm[i] = i * 2654435761u + cycle; dstm[i] = 0; }
+            if (cycle > 1) {
+                pass &= ok("t3 allocator Reset after the GPU finished", ((reset_fn)al2->vtable[8])(al2) == 0);
+                pass &= ok("t3 list Reset on the allocator", ((list_reset_fn)l2->vtable[10])(l2, al2, 0) == 0);
+            }
+#ifndef T4_CONTROL_NO_COPY
+            ((copy_fn)l2->vtable[15])(l2, rd, 0, rs, 0, N);
+#endif
+            pass &= ok("t3 Close", ((reset_fn)l2->vtable[9])(l2) == 0);
+            ((exec_fn)q2->vtable[10])(q2, 1, &l2);
+            pass &= ok("t3 queue Signal (GPU)", ((qsignal_fn)q2->vtable[14])(q2, f2, cycle) == 0);
+            pass &= ok("t3 fence reaches the cycle value",
+                       ((on_completion_fn)f2->vtable[9])(f2, cycle, ev) == 0 && WaitForSingleObject(ev, TIMEOUT_MS) == 0 &&
+                       ((completed_fn)f2->vtable[8])(f2) >= cycle);
+            int same = 1;
+            for (unsigned i = 0; i < N / 4; ++i) same &= dstm[i] == srcm[i];
+            put("t4 cycle "); put_int((long)cycle); put(": ");
+            pass &= ok("GPU copy equals the source bytes", same);
+            /* the event is manual-reset: re-arm it for the next cycle */
+            CloseHandle(ev);
+            ev = event();
+        }
+        CloseHandle(ev);
+        if (l2) ((refcount_fn)l2->vtable[2])(l2);
+        if (al2) ((refcount_fn)al2->vtable[2])(al2);
+        if (f2) ((refcount_fn)f2->vtable[2])(f2);
+        if (q2) ((refcount_fn)q2->vtable[2])(q2);
+        if (rs) ((refcount_fn)rs->vtable[2])(rs);
+        if (rd) ((refcount_fn)rd->vtable[2])(rd);
     }
     finish(1, pass);
 }

@@ -12,7 +12,7 @@
 //       The title passes no adapter, a parameter block and the device interface id
 //       {5405c344-d457-444e-b4dd-2366e45aee39}. The block is logged (first 0x60 bytes). The
 //       device is a COM object whose methods are all diagnostic slots for now.
-//   D3D12SerializeVersionedRootSignature   diagnostic stub (not reached yet).
+//   D3D12SerializeVersionedRootSignature   the public DXBC/RTS0 blob (rootsig.cpp).
 //
 // Device methods (slot = index in the vtable; the order matches the public ID3D12Device as far
 // as the title's arguments show):
@@ -22,6 +22,25 @@
 //      this layer emulates (hypothesis): DEFAULT -> NOT_AVAILABLE/L0, UPLOAD -> WRITE_COMBINE/L0,
 //      READBACK -> WRITE_BACK/L0, type CUSTOM, node masks = nodeMask. Other heap types:
 //      E_INVALIDARG is not possible (no HRESULT), so they stop with a diagnostic.
+//   16 CreateRootSignature(nodeMask, blob, size, riid, out): rootsig.cpp (DXBC/RTS0 blobs).
+//   18 CreateShaderResourceView(resource, desc, CPU handle by value),
+//   19 CreateUnorderedAccessView(resource, counter, desc, CPU handle),
+//   20 CreateRenderTargetView and 21 CreateDepthStencilView(resource, desc, CPU handle):
+//      views.cpp. Canonical entries (null or of this layer's resources); guest bytes zero.
+//   25 GetResourceAllocationInfo(visibleMask, count, descs) -> D3D12_RESOURCE_ALLOCATION_INFO by
+//      value (return buffer in rcx, `this` in rdx): allocation.cpp, an estimate of the console's
+//      tiled size (64 KiB swizzle blocks; checked only against the title's render-target budget).
+//  127 console: committed resource, the 10-argument CreateCommittedResource3 shape
+//      (heap props, heap flags, desc, state, clear, protected session, castable count and list,
+//      riid, out): resource.cpp. The layer allocates resource_bound_bytes(desc).
+//   27 CreateCommittedResource (public, 7 arguments): the slot 127 path (resource.cpp).
+//   39 CreateQueryHeap(desc, riid, out): query.cpp (VkQueryPool; occlusion and timestamps).
+//   41 CreateCommandSignature(desc, root signature, riid, out): command_signature.cpp (desc
+//      recorded; ExecuteIndirect not implemented).
+//   62 console: compute pipeline (D3D12_COMPUTE_PIPELINE_STATE_DESC*, 0, 0, riid, out):
+//      pipeline.cpp. Desc and bytecode recorded; shaders are not translated (cannot run).
+//   70 console: SRV of memory described by (resource desc, view struct with the GPU address,
+//      CPU handle): views.cpp. Canonical entry only (no AMD guest encoding).
 
 #include <stdint.h>
 
@@ -277,6 +296,106 @@ HRESULT device_placed_resource_x(const Object* self, uint64_t address,
     return d3d::create_placed_resource_at(address, desc, state, clear, riid, out);
 }
 
+// Slot 18: (resource, desc, dest) with the CPU handle by value; returns nothing.
+void device_create_srv(const Object* self, const void* resource, const void* desc, uint64_t dest) {
+    (void)self;
+    d3d::create_shader_resource_view(resource, desc, dest, __builtin_return_address(0));
+}
+
+// Slot 19: (resource, counter resource, desc, CPU handle by value on the stack).
+void device_create_uav(const Object* self, const void* resource, const void* counter,
+                       const void* desc, uint64_t dest) {
+    (void)self;
+    d3d::create_unordered_access_view(resource, counter, desc, dest, __builtin_return_address(0));
+}
+
+// Console slot 70: SRV of title memory described by a resource desc (views.cpp).
+void device_create_srv_at_address(const Object* self, const d3d::ResourceDesc* resource_desc,
+                                  const void* view, uint64_t dest) {
+    (void)self;
+    d3d::create_srv_at_address(resource_desc, view, dest, __builtin_return_address(0));
+}
+
+// Slot 25: D3D12_RESOURCE_ALLOCATION_INFO by value (16 bytes: return buffer in rcx, `this` in
+// rdx), then visibleMask, count, descs.
+void* device_allocation_info(void* ret, const Object* self, uint32_t visible_mask, uint32_t count,
+                             const d3d::ResourceDesc* descs) {
+    (void)self;
+    return d3d::get_resource_allocation_info(ret, visible_mask, count, descs,
+                                             __builtin_return_address(0));
+}
+
+// Console slot 127: committed resource, CreateCommittedResource3 argument shape (resource.cpp).
+HRESULT device_committed_resource(const Object* self, const uint32_t* heap_properties,
+                                  uint32_t heap_flags, const d3d::ResourceDesc* desc,
+                                  uint32_t initial_state, const void* clear,
+                                  const void* protected_session, uint32_t castable_count,
+                                  const void* castable_formats, const void* riid, void** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 127, "CreateCommittedResource (console slot 127)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(desc), heap_flags,
+             initial_state);
+    return d3d::create_committed_resource(heap_properties, heap_flags, desc, initial_state, clear,
+                                          protected_session, castable_count, castable_formats,
+                                          riid, out, __builtin_return_address(0));
+}
+
+// Slots 20 and 21: (resource, desc, CPU handle by value).
+void device_create_rtv(const Object* self, const void* resource, const void* desc, uint64_t dest) {
+    (void)self;
+    d3d::create_render_target_view(resource, desc, dest, __builtin_return_address(0));
+}
+void device_create_dsv(const Object* self, const void* resource, const void* desc, uint64_t dest) {
+    (void)self;
+    d3d::create_depth_stencil_view(resource, desc, dest, __builtin_return_address(0));
+}
+
+// Slot 16: CreateRootSignature(nodeMask, blob, size, riid, out) (rootsig.cpp).
+HRESULT device_create_root_signature(const Object* self, uint32_t node_mask, const void* blob,
+                                     uint64_t size, const void* riid, void** out) {
+    (void)self;
+    return d3d::create_root_signature(node_mask, blob, size, riid, out,
+                                      __builtin_return_address(0));
+}
+
+// Console slot 62: compute pipeline (desc, 0, 0, riid, out) (pipeline.cpp).
+HRESULT device_compute_pipeline_x(const Object* self, const void* desc, uint64_t arg2,
+                                  uint64_t arg3, const void* riid, void** out) {
+    (void)self;
+    return d3d::create_compute_pipeline_x(desc, arg2, arg3, riid, out,
+                                          __builtin_return_address(0));
+}
+
+// Slot 39: CreateQueryHeap(desc, riid, out) (query.cpp).
+HRESULT device_create_query_heap(const Object* self, const uint32_t* desc, const void* riid,
+                                 void** out) {
+    (void)self;
+    return d3d::create_query_heap(desc, riid, out, __builtin_return_address(0));
+}
+
+// Slot 27: the public CreateCommittedResource(heap props, heap flags, desc, state, clear, riid,
+// out): the slot 127 path without protected session or castable formats (resource.cpp).
+HRESULT device_committed_resource_public(const Object* self, const uint32_t* heap_properties,
+                                         uint32_t heap_flags, const d3d::ResourceDesc* desc,
+                                         uint32_t initial_state, const void* clear,
+                                         const void* riid, void** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 27, "CreateCommittedResource", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(desc), heap_flags, initial_state);
+    return d3d::create_committed_resource(heap_properties, heap_flags, desc, initial_state, clear,
+                                          nullptr, 0, nullptr, riid, out,
+                                          __builtin_return_address(0));
+}
+
+// Slot 41: CreateCommandSignature(desc, root signature, riid, out) (command_signature.cpp).
+HRESULT device_create_command_signature(const Object* self, const void* desc,
+                                        const void* root_signature, const void* riid,
+                                        void** out) {
+    (void)self;
+    return d3d::create_command_signature(desc, root_signature, riid, out,
+                                         __builtin_return_address(0));
+}
+
 HRESULT device_create_fence(const Object* self, uint64_t initial, uint32_t flags, const void* riid,
                             void** out) {
     static constinit uint64_t calls = 0;
@@ -291,12 +410,26 @@ namespace d3d {
 Object* device() {
     return &g_device;
 }
+
+HRESULT object_set_name(Object* self, const wchar_t* name) {
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 32))
+        Line()
+            .str("d3d12_xs.dll: SetName ")
+            .str(self != nullptr && self->magic == rt::com::kObjectMagic ? self->name : "?")
+            .kv("object", reinterpret_cast<uint64_t>(self))
+            .str(" name=")
+            .wstr(name)
+            .emit();
+    return kOk;
+}
 } // namespace d3d
 
 namespace {
 
 void setup() {
     init_vtable(g_vt_device);
+    g_vt_device[6] = reinterpret_cast<void*>(&d3d::object_set_name);
     g_vt_device[36] = reinterpret_cast<void*>(&device_create_fence);
     d3d::fence_setup();
     g_vt_device[9] = reinterpret_cast<void*>(&device_create_allocator);
@@ -305,6 +438,18 @@ void setup() {
     g_vt_device[15] = reinterpret_cast<void*>(&descriptor_increment);
     g_vt_device[133] = reinterpret_cast<void*>(&device_placed_resource_x);
     g_vt_device[14] = reinterpret_cast<void*>(&device_create_heap);
+    g_vt_device[18] = reinterpret_cast<void*>(&device_create_srv);
+    g_vt_device[19] = reinterpret_cast<void*>(&device_create_uav);
+    g_vt_device[20] = reinterpret_cast<void*>(&device_create_rtv);
+    g_vt_device[21] = reinterpret_cast<void*>(&device_create_dsv);
+    g_vt_device[70] = reinterpret_cast<void*>(&device_create_srv_at_address);
+    g_vt_device[25] = reinterpret_cast<void*>(&device_allocation_info);
+    g_vt_device[127] = reinterpret_cast<void*>(&device_committed_resource);
+    g_vt_device[16] = reinterpret_cast<void*>(&device_create_root_signature);
+    g_vt_device[62] = reinterpret_cast<void*>(&device_compute_pipeline_x);
+    g_vt_device[39] = reinterpret_cast<void*>(&device_create_query_heap);
+    g_vt_device[27] = reinterpret_cast<void*>(&device_committed_resource_public);
+    g_vt_device[41] = reinterpret_cast<void*>(&device_create_command_signature);
     d3d::heap_setup();
     d3d::resource_setup();
     g_vt_device[78] = reinterpret_cast<void*>(&set_frame_interval);
@@ -313,8 +458,10 @@ void setup() {
     g_vt_device[8] = reinterpret_cast<void*>(&create_command_queue);
     g_vt_device[48] = reinterpret_cast<void*>(&create_command_queue_x);
     init_vtable(g_vt_queue);
+    g_vt_queue[6] = reinterpret_cast<void*>(&d3d::object_set_name);
     g_vt_queue[1] = reinterpret_cast<void*>(&queue_add_ref);
     g_vt_queue[2] = reinterpret_cast<void*>(&queue_release);
+    d3d::queue_setup(g_vt_queue);
     g_vt_device[26] = reinterpret_cast<void*>(&get_custom_heap_properties);
 }
 
@@ -373,4 +520,9 @@ HRESULT D3D12XboxCreateDevice(void* adapter, const void* params, const void* rii
 
 } // extern "C"
 
-RT_STUB("d3d12_xs.dll", D3D12SerializeVersionedRootSignature)
+// D3D12SerializeVersionedRootSignature(desc, blob, error blob): rootsig.cpp.
+extern "C" HRESULT D3D12SerializeVersionedRootSignature(const void* desc, void** blob,
+                                                         void** error) {
+    return d3d::serialize_versioned_root_signature(desc, blob, error,
+                                                   __builtin_return_address(0));
+}

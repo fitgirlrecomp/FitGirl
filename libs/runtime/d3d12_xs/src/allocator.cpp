@@ -38,7 +38,9 @@ uint32_t allocator_release(CommandAllocator* a) {
     const uint32_t left = __atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
         const auto& b = vkb::get();
-        b.destroy_command_pool(b.device, a->pool, nullptr);
+        b.destroy_command_pool(b.device, a->pool, nullptr); // frees its command buffers too
+        if (a->buffers != nullptr)
+            HeapFree(GetProcessHeap(), 0, a->buffers);
         HeapFree(GetProcessHeap(), 0, a);
     }
     return left;
@@ -55,13 +57,46 @@ HRESULT allocator_reset(CommandAllocator* a) {
     log_call(&a->header, 8, "Reset", &calls, __builtin_return_address(0));
     const auto& b = vkb::get();
     const VkResult r = b.reset_command_pool(b.device, a->pool, 0);
+    if (r == VK_SUCCESS)
+        a->used = 0; // every buffer is back in the initial state and reusable
     return r == VK_SUCCESS ? kOk : kFail;
 }
 
 } // namespace
 
+VkCommandBuffer allocator_take(CommandAllocator* a) {
+    if (a->used < a->count)
+        return a->buffers[a->used++];
+    if (a->count == a->capacity) {
+        const uint32_t cap = a->capacity == 0 ? 4 : a->capacity * 2;
+        auto* grown = static_cast<VkCommandBuffer*>(
+            HeapAlloc(GetProcessHeap(), 0, sizeof(VkCommandBuffer) * cap));
+        if (grown == nullptr)
+            return VK_NULL_HANDLE;
+        for (uint32_t i = 0; i < a->count; ++i)
+            grown[i] = a->buffers[i];
+        if (a->buffers != nullptr)
+            HeapFree(GetProcessHeap(), 0, a->buffers);
+        a->buffers = grown;
+        a->capacity = cap;
+    }
+    const auto& b = vkb::get();
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = a->pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (b.allocate_command_buffers(b.device, &ai, &cb) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    a->buffers[a->count++] = cb;
+    a->used = a->count;
+    return cb;
+}
+
 void allocator_setup() {
     init_vtable(g_vt_allocator);
+    g_vt_allocator[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_allocator[1] = reinterpret_cast<void*>(&allocator_add_ref);
     g_vt_allocator[2] = reinterpret_cast<void*>(&allocator_release);
     g_vt_allocator[7] = reinterpret_cast<void*>(&allocator_get_device);
@@ -105,8 +140,15 @@ HRESULT create_command_allocator(uint32_t type, const void* riid, void** out) {
         b.destroy_command_pool(b.device, pool, nullptr);
         return kOutOfMemory;
     }
-    *a = CommandAllocator{
-        {g_vt_allocator, "d3d12_xs.dll", "ID3D12CommandAllocator", &kAllocatorIid}, type, pool, 1};
+    *a =
+        CommandAllocator{{g_vt_allocator, "d3d12_xs.dll", "ID3D12CommandAllocator", &kAllocatorIid},
+                         type,
+                         pool,
+                         1,
+                         nullptr,
+                         0,
+                         0,
+                         0};
     *out = a;
     return kOk;
 }

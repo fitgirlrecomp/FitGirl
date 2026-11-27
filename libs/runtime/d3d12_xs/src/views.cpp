@@ -1,0 +1,328 @@
+// View creation: ID3D12Device::CreateShaderResourceView (device slot 18),
+// CreateUnorderedAccessView (19), CreateRenderTargetView (20) and CreateDepthStencilView (21),
+// public order. The title's SRV wrapper (exe+0x140164ee0)
+// calls (resource, desc, dest) and then writes back the descriptor's cache lines with clwb, so
+// the console GPU reads the bytes the call leaves in the heap memory.
+//
+// ADR-0001: a view call writes three things.
+//   1. Guest bytes at `dest` (`increment` bytes; AMD hardware descriptor format, ASSUMED).
+//   2. The canonical entry of the slot (objects.hpp CanonicalDescriptor).
+//   3. The host descriptor: not built yet (no host descriptor heap exists until shaders run).
+//
+// Implemented: resource == null, the null descriptor. Guest bytes: all zero (ASSUMED: AMD treats
+// an all-zero resource descriptor as invalid and reads through it return zero; not checked on
+// AMD hardware). Host plan: a robustness2 null descriptor, which the T4 test
+// tests/gpu/null_descriptor shows reads zero for all six descriptor types on the target host.
+// That test also shows the NVIDIA null *image* descriptors are not zero bytes (ffffffff), so a
+// zeroed host heap is not a heap of null descriptors; the host side has to write them.
+// Also implemented: views of this layer's resources, buffer and texture (canonical entry with
+// the resource, its address and desc; guest bytes zero: AMD buffer and texture descriptors are
+// not encoded). Not implemented: default views (null desc), UAV counters. They stop with a
+// diagnostic instead of pretending.
+//
+// Console slot 70 (exe+0x144ecc800, called from the texture-view builder at exe+0x144ecc510
+// when a texture has no D3D resource object): (const D3D12_RESOURCE_DESC*, view struct, dest).
+// The builder writes the resource desc with the public field layout (Dimension 3, Width, Height,
+// DepthOrArraySize, MipLevels, Format, SampleDesc.Count = 1 << n, Flags) into exactly 56 bytes
+// of its frame, and the view struct into 64 zeroed bytes: the SRV desc (40), the texture's GPU
+// virtual address at +0x28 (exe+0x144ecc8f0: the resource's GetGPUVirtualAddress, or its
+// address remapped through a title range table), and a u32 at +0x3c (3, or another value from
+// texture flags; meaning unknown). Recorded: the canonical entry, with both structs and the
+// address. Guest bytes: zero, because AMD texture descriptors are not encoded here (known gap:
+// a title that reads the bytes back would see a null descriptor).
+//
+// View descs: the public layouts (SRV/UAV 40 bytes, RTV/DSV 24). The title's first SRV calls confirm the SRV
+// header (Format, ViewDimension, Shader4ComponentMapping = 0x1688, the D3D12 default mapping).
+//   D3D12_SHADER_RESOURCE_VIEW_DESC:  Format, ViewDimension, Shader4ComponentMapping, union @16.
+//   D3D12_UNORDERED_ACCESS_VIEW_DESC: Format, ViewDimension, union @8 (Buffer: FirstElement,
+//                                     NumElements, StructureByteStride, CounterOffsetInBytes,
+//                                     Flags).
+//   D3D12_RENDER_TARGET_VIEW_DESC:    Format, ViewDimension, union @8 (16 bytes).
+//   D3D12_DEPTH_STENCIL_VIEW_DESC:    Format, ViewDimension, Flags, union @12 (12 bytes).
+#include <rt/diag.hpp>
+
+#include "objects.hpp"
+#include "stats.hpp"
+
+namespace d3d {
+namespace {
+
+using rt::Line;
+
+constexpr uint32_t kViewDescBytes = 40; // the largest public view desc
+
+enum class ViewType { srv, uav, rtv, dsv };
+
+struct ViewCall {
+    const char* name; // for diagnostics
+    ViewType type;
+    uint32_t desc_bytes; // public desc size: SRV/UAV 40, RTV/DSV 24
+    DescriptorKind null_kind;
+    DescriptorKind buffer_kind;  // RTV/DSV: same as texture_kind
+    DescriptorKind texture_kind;
+};
+constexpr ViewCall kSrv{"CreateShaderResourceView", ViewType::srv, 40, DescriptorKind::null_srv,
+                        DescriptorKind::srv_buffer, DescriptorKind::srv_texture};
+constexpr ViewCall kUav{"CreateUnorderedAccessView", ViewType::uav, 40, DescriptorKind::null_uav,
+                        DescriptorKind::uav_buffer, DescriptorKind::uav_texture};
+constexpr ViewCall kRtv{"CreateRenderTargetView", ViewType::rtv, 24, DescriptorKind::null_rtv,
+                        DescriptorKind::rtv, DescriptorKind::rtv};
+constexpr ViewCall kDsv{"CreateDepthStencilView", ViewType::dsv, 24, DescriptorKind::null_dsv,
+                        DescriptorKind::dsv, DescriptorKind::dsv};
+
+// The resource dimension (1 buffer, 2/3/4 texture 1D/2D/3D) a view dimension needs; 0 unknown.
+//   SRV: 1 BUFFER, 2/3 TEXTURE1D(ARRAY), 4-7 TEXTURE2D(ARRAY, MS, MSARRAY), 8 TEXTURE3D,
+//        9/10 TEXTURECUBE(ARRAY), 11 RAYTRACING_ACCELERATION_STRUCTURE.
+//   UAV, RTV: 1 BUFFER, 2/3 TEXTURE1D(ARRAY), 4/5 TEXTURE2D(ARRAY), 6/7 TEXTURE2DMS(ARRAY),
+//        8 TEXTURE3D.
+//   DSV: 1/2 TEXTURE1D(ARRAY), 3/4 TEXTURE2D(ARRAY), 5/6 TEXTURE2DMS(ARRAY).
+uint32_t resource_dimension_for(const ViewCall& v, uint32_t view_dim) {
+    if (v.type == ViewType::dsv) {
+        if (view_dim == 1 || view_dim == 2)
+            return 2;
+        return view_dim >= 3 && view_dim <= 6 ? 3 : 0;
+    }
+    const bool srv = v.type == ViewType::srv;
+    if (view_dim == 1 || (srv && view_dim == 11))
+        return 1;
+    if (view_dim == 2 || view_dim == 3)
+        return 2;
+    if ((view_dim >= 4 && view_dim <= 7) || (srv && (view_dim == 9 || view_dim == 10)))
+        return 3;
+    if (view_dim == 8)
+        return 4;
+    return 0;
+}
+
+// The Buffer member of the SRV/UAV desc union.
+struct BufferView {
+    uint64_t first_element;
+    uint32_t num_elements;
+    uint32_t stride;
+    uint32_t flags; // D3D12_BUFFER_SRV/UAV_FLAG_RAW = 1
+};
+BufferView buffer_view(const ViewCall& v, const uint8_t* desc) {
+    BufferView b{};
+    const uint32_t at = v.type == ViewType::srv ? 16 : 8;
+    __builtin_memcpy(&b.first_element, desc + at, 8);
+    __builtin_memcpy(&b.num_elements, desc + at + 8, 4);
+    __builtin_memcpy(&b.stride, desc + at + 12, 4);
+    __builtin_memcpy(&b.flags, desc + 32, 4); // SRV: +16+16; UAV: +8+24 (after CounterOffset)
+    return b;
+}
+
+void log_view(const ViewCall& v, uint64_t n, const void* resource, const void* desc,
+              uint64_t dest, const HeapSlot& slot, void* caller) {
+    Line l;
+    l.str("d3d12_xs.dll: ")
+        .str(v.name)
+        .str(" #")
+        .dec(n)
+        .kv("resource", reinterpret_cast<uint64_t>(resource))
+        .kv("dest", dest)
+        .kv("heap_type", slot.heap_type)
+        .kv("index", slot.index)
+        .kv("caller", reinterpret_cast<uint64_t>(caller));
+    if (desc != nullptr) {
+        const auto* w = static_cast<const uint32_t*>(desc);
+        l.kv("format", w[0]).kv("dimension", w[1]);
+        if (v.type == ViewType::srv || v.type == ViewType::dsv)
+            l.kv(v.type == ViewType::srv ? "mapping" : "dsv_flags", w[2]);
+        l.str(" desc=");
+        const auto* b = static_cast<const uint8_t*>(desc);
+        for (uint32_t i = 0; i < v.desc_bytes; ++i)
+            l.hex_digits(b[i], 2);
+    }
+    l.emit();
+}
+
+[[noreturn]] void unsupported(const ViewCall& v, const char* why, const void* resource,
+                              const void* desc, uint64_t dest, void* caller) {
+    Line().str("d3d12_xs.dll: ").str(v.name).str(": ").str(why).str(", not implemented")
+        .kv("resource", reinterpret_cast<uint64_t>(resource))
+        .kv("desc", reinterpret_cast<uint64_t>(desc))
+        .kv("dest", dest)
+        .emit();
+    rt::stub("d3d12_xs.dll", "ID3D12Device::Create*View(unsupported view)", caller,
+             reinterpret_cast<uint64_t>(resource), reinterpret_cast<uint64_t>(desc), dest, 0);
+}
+
+void write_null_view(const ViewCall& v, const void* desc, const HeapSlot& slot) {
+    for (uint32_t i = 0; i < slot.increment; ++i)
+        slot.guest[i] = 0;
+    CanonicalDescriptor* c = slot.canonical;
+    *c = CanonicalDescriptor{};
+    c->kind = v.null_kind;
+    c->resource = nullptr;
+    __builtin_memcpy(c->view_desc, desc, v.desc_bytes);
+    stats::add(stats::kViewsNull);
+}
+
+// A view of one of our resources. The view dimension must suit the resource dimension (a
+// mismatch is logged, as the D3D12 debug layer would report it, and recorded as passed). Raw
+// and structured buffer views are range-checked against the resource width (typed views would
+// need the format size: not checked).
+void write_resource_view(const ViewCall& v, const void* resource, const void* desc,
+                         uint64_t dest, const HeapSlot& slot, void* caller) {
+    uint64_t address = 0;
+    ResourceDesc rd{};
+    if (!resource_info(resource, &address, &rd))
+        unsupported(v, "resource is not one of this layer's resources", resource, desc, dest,
+                    caller);
+    const uint32_t view_dim = static_cast<const uint32_t*>(desc)[1];
+    const uint32_t wants = resource_dimension_for(v, view_dim);
+    if (wants == 0)
+        unsupported(v, "unknown view dimension", resource, desc, dest, caller);
+    if (wants != rd.dimension)
+        Line().str("d3d12_xs.dll: ").str(v.name)
+            .str(": view dimension does not suit the resource (D3D12 would reject it)")
+            .kv("view_dim", view_dim)
+            .kv("resource_dim", rd.dimension)
+            .emit();
+    if (wants == 1 && (v.type == ViewType::srv || v.type == ViewType::uav)) {
+        const BufferView b = buffer_view(v, static_cast<const uint8_t*>(desc));
+        const uint32_t element = (b.flags & 1) != 0 ? 4 : b.stride;
+        if (element != 0 && (b.first_element + b.num_elements) * element > rd.width)
+            Line().str("d3d12_xs.dll: ").str(v.name)
+                .str(": buffer view past the end of its resource (D3D12 would reject it)")
+                .kv("first", b.first_element)
+                .kv("count", b.num_elements)
+                .kv("element", element)
+                .kv("width", rd.width)
+                .emit();
+    }
+    for (uint32_t i = 0; i < slot.increment; ++i)
+        slot.guest[i] = 0;
+    CanonicalDescriptor* c = slot.canonical;
+    *c = CanonicalDescriptor{};
+    c->kind = wants == 1 ? v.buffer_kind : v.texture_kind;
+    c->resource = resource;
+    c->address = address;
+    __builtin_memcpy(c->view_desc, desc, v.desc_bytes);
+    __builtin_memcpy(c->resource_desc, &rd, sizeof rd);
+    stats::add(wants == 1 ? stats::kViewsBuffer : stats::kViewsTexture);
+}
+
+// Shared path of slots 18 and 19.
+void create_view(const ViewCall& v, uint64_t* calls, const void* resource, const void* counter,
+                 const void* desc, uint64_t dest, void* caller) {
+    HeapSlot slot{};
+    if (!heap_locate(dest, &slot)) {
+        Line().str("d3d12_xs.dll: ").str(v.name).str(" destination is in no descriptor heap")
+            .kv("dest", dest)
+            .emit();
+        rt::stub("d3d12_xs.dll", "ID3D12Device::Create*View(dest outside heaps)", caller,
+                 reinterpret_cast<uint64_t>(resource), reinterpret_cast<uint64_t>(desc), dest, 0);
+    }
+    const uint64_t n = rt::bump(calls);
+    if (rt::should_log(n, 16))
+        log_view(v, n, resource, desc, dest, slot, caller);
+    if (counter != nullptr)
+        unsupported(v, "UAV counter resource", resource, desc, dest, caller);
+    if (resource == nullptr) {
+        if (desc == nullptr) {
+            // D3D12 requires a desc for a null view (it names the view dimension).
+            Line().str("d3d12_xs.dll: ").str(v.name).str("(null, null desc) is invalid, ignored")
+                .kv("dest", dest)
+                .emit();
+            return;
+        }
+        write_null_view(v, desc, slot);
+        return;
+    }
+    if (desc == nullptr)
+        unsupported(v, "default view (null desc)", resource, desc, dest, caller);
+    write_resource_view(v, resource, desc, dest, slot, caller);
+}
+
+void hex_bytes(Line& l, const char* key, const void* p, uint32_t n) {
+    l.str(" ").str(key).str("=");
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (uint32_t i = 0; i < n; ++i)
+        l.hex_digits(b[i], 2);
+}
+
+} // namespace
+
+void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t dest,
+                           void* caller) {
+    HeapSlot slot{};
+    if (!heap_locate(dest, &slot) || rd == nullptr || view == nullptr) {
+        Line()
+            .str("d3d12_xs.dll: slot 70 (SRV at address): bad destination or null struct")
+            .kv("dest", dest)
+            .kv("resource_desc", reinterpret_cast<uint64_t>(rd))
+            .kv("view", reinterpret_cast<uint64_t>(view))
+            .emit();
+        rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 70 (SRV at address)", caller,
+                 reinterpret_cast<uint64_t>(rd), reinterpret_cast<uint64_t>(view), dest, 0);
+    }
+    const auto* v = static_cast<const uint8_t*>(view);
+    uint64_t address = 0;
+    uint32_t extra = 0;
+    __builtin_memcpy(&address, v + 0x28, 8);
+    __builtin_memcpy(&extra, v + 0x3c, 4);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16)) {
+        const auto* w = static_cast<const uint32_t*>(view);
+        Line l;
+        l.str("d3d12_xs.dll: SRV at address (slot 70) #")
+            .dec(n)
+            .kv("dest", dest)
+            .kv("index", slot.index)
+            .kv("address", address)
+            .kv("extra", extra)
+            .kv("dim", rd->dimension)
+            .kv("width", rd->width)
+            .kv("height", rd->height)
+            .kv("depth_or_array", rd->depth_or_array_size)
+            .kv("mips", rd->mip_levels)
+            .kv("format", rd->format)
+            .kv("samples", rd->sample_count)
+            .kv("flags", rd->flags)
+            .kv("view_format", w[0])
+            .kv("view_dim", w[1])
+            .kv("mapping", w[2])
+            .kv("caller", reinterpret_cast<uint64_t>(caller));
+        hex_bytes(l, "view", view, 64);
+        hex_bytes(l, "rdesc", rd, sizeof(ResourceDesc));
+        l.emit();
+    }
+    for (uint32_t i = 0; i < slot.increment; ++i)
+        slot.guest[i] = 0;
+    CanonicalDescriptor* c = slot.canonical;
+    *c = CanonicalDescriptor{};
+    c->kind = DescriptorKind::srv_at_address;
+    c->extra = extra;
+    c->address = address;
+    __builtin_memcpy(c->view_desc, view, kViewDescBytes);
+    __builtin_memcpy(c->resource_desc, rd, sizeof(ResourceDesc));
+    stats::add(stats::kViewsAtAddress);
+}
+
+void create_shader_resource_view(const void* resource, const void* desc, uint64_t dest,
+                                 void* caller) {
+    static constinit uint64_t calls = 0;
+    create_view(kSrv, &calls, resource, nullptr, desc, dest, caller);
+}
+
+void create_unordered_access_view(const void* resource, const void* counter, const void* desc,
+                                  uint64_t dest, void* caller) {
+    static constinit uint64_t calls = 0;
+    create_view(kUav, &calls, resource, counter, desc, dest, caller);
+}
+
+void create_render_target_view(const void* resource, const void* desc, uint64_t dest,
+                               void* caller) {
+    static constinit uint64_t calls = 0;
+    create_view(kRtv, &calls, resource, nullptr, desc, dest, caller);
+}
+
+void create_depth_stencil_view(const void* resource, const void* desc, uint64_t dest,
+                               void* caller) {
+    static constinit uint64_t calls = 0;
+    create_view(kDsv, &calls, resource, nullptr, desc, dest, caller);
+}
+
+} // namespace d3d

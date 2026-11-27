@@ -16,6 +16,10 @@ enum Counter : unsigned {
     kFenceWaitsBlocking,
     kFenceWaitThreads, // SetEventOnCompletion that needed a waiter thread
     kQueueSubmits,     // vkQueueSubmit calls (none yet)
+    kViewsNull,        // views created with a null resource (null descriptors)
+    kViewsAtAddress,   // console slot 70 views (canonical only, no guest encoding)
+    kViewsBuffer,      // SRV/UAV of a buffer resource (canonical only, no guest encoding)
+    kViewsTexture,     // SRV/UAV of a texture resource (canonical only, no guest encoding)
     kCount
 };
 

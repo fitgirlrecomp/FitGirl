@@ -7,8 +7,11 @@
 // memory of NumDescriptors * increment bytes. CPU and GPU handles are both the address (unified
 // memory, as the title expects).
 //
-// Status: memory and handles only. Translating what the title writes into Vulkan descriptors
-// (once per write) is the descriptor work still to do; nothing reads these bytes yet.
+// Descriptors (ADR-0001): every heap also has a canonical table, one CanonicalDescriptor per
+// slot (objects.hpp), filled by the view-creation calls (views.cpp), and live heaps are
+// registered so a CPU handle can be mapped back to its heap and slot (heap_locate). The table is
+// committed virtual memory: the host only backs the pages a write touches. Host (Vulkan)
+// descriptors are not built yet; nothing on the GPU reads these heaps yet.
 //
 // Slots (public; IUnknown 0-2, ID3D12Object 3-6, ID3D12DeviceChild 7):
 //    7 GetDevice   8 GetDesc -> D3D12_DESCRIPTOR_HEAP_DESC by value (16 bytes: return buffer in
@@ -29,6 +32,10 @@ __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 __declspec(dllimport) void* VirtualAlloc(void*, size_t, rt::DWORD, rt::DWORD);
 __declspec(dllimport) rt::BOOL VirtualFree(void*, size_t, rt::DWORD);
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+__declspec(dllimport) void AcquireSRWLockShared(void*);
+__declspec(dllimport) void ReleaseSRWLockShared(void*);
 }
 
 namespace d3d {
@@ -58,7 +65,36 @@ struct DescriptorHeap {
     uint64_t bytes;
     bool owned; // memory allocated here (else the title's)
     uint32_t refs;
+    uint32_t increment;
+    CanonicalDescriptor* canonical; // desc.count entries
 };
+
+// Live heaps, for heap_locate. The title creates a handful of heaps, so a short array suffices;
+// creating more than kMaxHeaps live heaps stops with a diagnostic.
+constexpr uint32_t kMaxHeaps = 256;
+constinit DescriptorHeap* g_heaps[kMaxHeaps] = {};
+constinit void* g_heaps_lock = nullptr;
+
+void register_heap(DescriptorHeap* h) {
+    AcquireSRWLockExclusive(&g_heaps_lock);
+    for (auto& slot : g_heaps)
+        if (slot == nullptr) {
+            slot = h;
+            ReleaseSRWLockExclusive(&g_heaps_lock);
+            return;
+        }
+    ReleaseSRWLockExclusive(&g_heaps_lock);
+    rt::stub("d3d12_xs.dll", "ID3D12Device::CreateDescriptorHeap(more than 256 live heaps)",
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(h), 0, 0, 0);
+}
+
+void unregister_heap(DescriptorHeap* h) {
+    AcquireSRWLockExclusive(&g_heaps_lock);
+    for (auto& slot : g_heaps)
+        if (slot == h)
+            slot = nullptr;
+    ReleaseSRWLockExclusive(&g_heaps_lock);
+}
 
 uint32_t heap_add_ref(DescriptorHeap* h) {
     return __atomic_add_fetch(&h->refs, 1, __ATOMIC_RELAXED);
@@ -67,6 +103,8 @@ uint32_t heap_add_ref(DescriptorHeap* h) {
 uint32_t heap_release(DescriptorHeap* h) {
     const uint32_t left = __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
+        unregister_heap(h);
+        VirtualFree(h->canonical, 0, 0x8000 /* MEM_RELEASE */);
         if (h->owned)
             VirtualFree(h->memory, 0, 0x8000 /* MEM_RELEASE */);
         HeapFree(GetProcessHeap(), 0, h);
@@ -95,8 +133,31 @@ uint64_t heap_gpu_start(DescriptorHeap* h) {
 
 } // namespace
 
+bool heap_locate(uint64_t cpu_handle, HeapSlot* out) {
+    bool found = false;
+    AcquireSRWLockShared(&g_heaps_lock);
+    for (DescriptorHeap* h : g_heaps) {
+        if (h == nullptr)
+            continue;
+        const uint64_t base = reinterpret_cast<uint64_t>(h->memory);
+        if (cpu_handle < base || cpu_handle - base >= h->bytes)
+            continue;
+        const uint64_t offset = cpu_handle - base;
+        if (offset % h->increment != 0)
+            break;
+        const auto index = static_cast<uint32_t>(offset / h->increment);
+        *out = HeapSlot{h->memory + offset, h->canonical + index, index, h->desc.type,
+                        h->increment};
+        found = true;
+        break;
+    }
+    ReleaseSRWLockShared(&g_heaps_lock);
+    return found;
+}
+
 void heap_setup() {
     init_vtable(g_vt_heap);
+    g_vt_heap[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_heap[1] = reinterpret_cast<void*>(&heap_add_ref);
     g_vt_heap[2] = reinterpret_cast<void*>(&heap_release);
     g_vt_heap[7] = reinterpret_cast<void*>(&heap_get_device);
@@ -126,7 +187,19 @@ HRESULT create_descriptor_heap(const void* desc_in, uint32_t increment, const vo
     const uint64_t bytes = static_cast<uint64_t>(desc.count) * increment;
     if (desc.count == 0 || bytes == 0)
         return kInvalidArg;
-    const bool owned = x.address == 0;
+    // The address field is only meaningful for shader-visible heaps: every title-memory heap seen
+    // so far has flags 1, and a non-shader-visible one (flags 0) came with 0xb there (boot
+    // sig41), i.e. uninitialized. Such values, and misaligned ones, are ignored (logged) and the
+    // heap allocates its own memory.
+    const bool usable_address = x.address != 0 && (desc.flags & 1) != 0 && (x.address & 63) == 0;
+    if (x.address != 0 && !usable_address)
+        Line()
+            .str("d3d12_xs.dll: descriptor heap address field ignored")
+            .kv("address", x.address)
+            .kv("flags", desc.flags)
+            .kv("type", desc.type)
+            .emit();
+    const bool owned = !usable_address;
     if (!owned && x.size != 0 && x.size < bytes) {
         Line()
             .str("d3d12_xs.dll: descriptor heap memory smaller than its descriptors")
@@ -139,14 +212,28 @@ HRESULT create_descriptor_heap(const void* desc_in, uint32_t increment, const vo
                       : reinterpret_cast<uint8_t*>(x.address);
     if (mem == nullptr)
         return kOutOfMemory;
+    const uint64_t canonical_bytes = static_cast<uint64_t>(desc.count) * sizeof(CanonicalDescriptor);
+    auto* canonical = static_cast<CanonicalDescriptor*>(
+        VirtualAlloc(nullptr, canonical_bytes, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04));
     auto* h = static_cast<DescriptorHeap*>(HeapAlloc(GetProcessHeap(), 0, sizeof(DescriptorHeap)));
-    if (h == nullptr) {
+    if (h == nullptr || canonical == nullptr) {
         if (owned)
             VirtualFree(mem, 0, 0x8000);
+        if (canonical != nullptr)
+            VirtualFree(canonical, 0, 0x8000);
+        if (h != nullptr)
+            HeapFree(GetProcessHeap(), 0, h);
         return kOutOfMemory;
     }
-    *h = DescriptorHeap{
-        {g_vt_heap, "d3d12_xs.dll", "ID3D12DescriptorHeap", &kHeapIid}, desc, mem, bytes, owned, 1};
+    *h = DescriptorHeap{{g_vt_heap, "d3d12_xs.dll", "ID3D12DescriptorHeap", &kHeapIid},
+                        desc,
+                        mem,
+                        bytes,
+                        owned,
+                        1,
+                        increment,
+                        canonical};
+    register_heap(h);
     static constinit uint64_t created = 0;
     if (rt::should_log(rt::bump(&created), 64))
         Line()
@@ -157,6 +244,7 @@ HRESULT create_descriptor_heap(const void* desc_in, uint32_t increment, const vo
             .kv("flags", desc.flags)
             .kv("bytes", bytes)
             .kv("at", reinterpret_cast<uint64_t>(mem))
+            .kv("canonical_bytes", canonical_bytes)
             .str(owned ? " (allocated)" : " (title memory)")
             .emit();
     *out = h;

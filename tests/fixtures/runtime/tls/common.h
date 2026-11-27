@@ -25,8 +25,15 @@ void* memset(void* dst, int c, unsigned long long n) {
 static char out_buf[4096];
 static unsigned out_len;
 
+static void flush(void);
+/* Buffered stdout; a full buffer is written out, never dropped (it used to truncate silently
+   at 4096 bytes). */
 static void put(const char* s) {
-    while (*s && out_len < sizeof out_buf) out_buf[out_len++] = *s++;
+    while (*s) {
+        if (out_len == sizeof out_buf)
+            flush();
+        out_buf[out_len++] = *s++;
+    }
 }
 static void put_int(long v) {
     char tmp[24];

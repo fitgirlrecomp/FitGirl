@@ -7,9 +7,16 @@ set(_d3_args
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/resource.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/descriptor_heap.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/queue.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/views.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/allocation.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/rootsig.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/pipeline.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/query.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/command_signature.cpp"
                             "${HARNESS_RUNTIME_COMMON}/src/com.cpp"
                     INCLUDES "${HARNESS_RUNTIME_VK_INCLUDE}"
-                    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
+                    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/formats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
                     DEF "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_xs.def")
 harness_runtime_dll(d3d12_xs d3d12_xs ${_d3_args})
 # Negative control for the validation-layer test: records a barrier into a closed list.

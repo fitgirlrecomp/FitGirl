@@ -20,6 +20,10 @@ struct Backend {
     bool timeline_semaphore = false;
     bool buffer_device_address = false;
     bool swapchain = false;
+    bool external_memory_host = false; // VK_EXT_external_memory_host enabled
+    uint64_t host_pointer_alignment = 0;
+    VkPhysicalDeviceMemoryProperties memory{};
+    void* queue_lock = nullptr; // SRWLOCK: vkQueueSubmit2 needs external synchronization
 
     PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
     PFN_vkGetDeviceProcAddr get_device_proc = nullptr;
@@ -39,6 +43,18 @@ struct Backend {
     PFN_vkEndCommandBuffer end_command_buffer = nullptr;
     PFN_vkResetCommandBuffer reset_command_buffer = nullptr;
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
+    PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
+    PFN_vkQueueSubmit2 queue_submit2 = nullptr;
+    PFN_vkCmdCopyBuffer cmd_copy_buffer = nullptr;
+    PFN_vkCreateBuffer create_buffer = nullptr;
+    PFN_vkDestroyBuffer destroy_buffer = nullptr;
+    PFN_vkAllocateMemory allocate_memory = nullptr;
+    PFN_vkFreeMemory free_memory = nullptr;
+    PFN_vkBindBufferMemory bind_buffer_memory = nullptr;
+    PFN_vkGetBufferMemoryRequirements buffer_memory_requirements = nullptr;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_properties = nullptr;
+    PFN_vkCreateQueryPool create_query_pool = nullptr;
+    PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
 };
 
 // Creates the instance and the device once; later calls return the same result. Logs each step
@@ -46,5 +62,8 @@ struct Backend {
 bool init();
 
 const Backend& get();
+
+// Submits under the queue lock. Returns the VkResult.
+VkResult submit(const VkSubmitInfo2* infos, uint32_t count);
 
 } // namespace vkb

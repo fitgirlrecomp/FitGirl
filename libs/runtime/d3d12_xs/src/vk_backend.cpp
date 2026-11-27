@@ -165,12 +165,38 @@ bool create() {
     enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enable12.timelineSemaphore = f12.timelineSemaphore;
     enable12.bufferDeviceAddress = f12.bufferDeviceAddress;
+    VkPhysicalDeviceVulkan13Features enable13{};
+    enable13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    enable13.synchronization2 = VK_TRUE;
+    enable12.pNext = &enable13;
     VkPhysicalDeviceFeatures2 enable2{};
     enable2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     enable2.pNext = &enable12;
 
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
-    const char* device_ext[] = {"VK_KHR_swapchain"};
+    b.external_memory_host =
+        has_device_extension(enum_dev_ext, b.physical, "VK_EXT_external_memory_host");
+    const char* device_ext[2];
+    uint32_t n_ext = 0;
+    if (b.swapchain)
+        device_ext[n_ext++] = "VK_KHR_swapchain";
+    if (b.external_memory_host)
+        device_ext[n_ext++] = "VK_EXT_external_memory_host";
+    auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        gip(b.instance, "vkGetPhysicalDeviceProperties2"));
+    auto get_mem = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        gip(b.instance, "vkGetPhysicalDeviceMemoryProperties"));
+    if (get_mem)
+        get_mem(b.physical, &b.memory);
+    if (b.external_memory_host && get_props2) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{};
+        hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &hp;
+        get_props2(b.physical, &p2);
+        b.host_pointer_alignment = hp.minImportedHostPointerAlignment;
+    }
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{};
     qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -182,7 +208,7 @@ bool create() {
     dci.pNext = &enable2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = b.swapchain ? 1 : 0;
+    dci.enabledExtensionCount = n_ext;
     dci.ppEnabledExtensionNames = device_ext;
     r = create_device(b.physical, &dci, nullptr, &b.device);
     if (r != VK_SUCCESS) {
@@ -201,6 +227,8 @@ bool create() {
         .kv("timeline", b.timeline_semaphore)
         .kv("bda", b.buffer_device_address)
         .kv("swapchain", b.swapchain)
+        .kv("external_memory_host", b.external_memory_host)
+        .kv("host_align", b.host_pointer_alignment)
         .emit();
     auto dp = [&](const char* name) {
         return b.get_device_proc(b.device, name);
@@ -221,7 +249,29 @@ bool create() {
     LOAD(end_command_buffer, PFN_vkEndCommandBuffer, "vkEndCommandBuffer");
     LOAD(reset_command_buffer, PFN_vkResetCommandBuffer, "vkResetCommandBuffer");
     LOAD(cmd_pipeline_barrier, PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier");
+    LOAD(cmd_pipeline_barrier2, PFN_vkCmdPipelineBarrier2, "vkCmdPipelineBarrier2");
+    LOAD(queue_submit2, PFN_vkQueueSubmit2, "vkQueueSubmit2");
+    LOAD(cmd_copy_buffer, PFN_vkCmdCopyBuffer, "vkCmdCopyBuffer");
+    LOAD(create_buffer, PFN_vkCreateBuffer, "vkCreateBuffer");
+    LOAD(destroy_buffer, PFN_vkDestroyBuffer, "vkDestroyBuffer");
+    LOAD(allocate_memory, PFN_vkAllocateMemory, "vkAllocateMemory");
+    LOAD(free_memory, PFN_vkFreeMemory, "vkFreeMemory");
+    LOAD(bind_buffer_memory, PFN_vkBindBufferMemory, "vkBindBufferMemory");
+    LOAD(buffer_memory_requirements, PFN_vkGetBufferMemoryRequirements,
+         "vkGetBufferMemoryRequirements");
+    LOAD(create_query_pool, PFN_vkCreateQueryPool, "vkCreateQueryPool");
+    LOAD(destroy_query_pool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
+    if (b.external_memory_host)
+        LOAD(host_pointer_properties, PFN_vkGetMemoryHostPointerPropertiesEXT,
+             "vkGetMemoryHostPointerPropertiesEXT");
 #undef LOAD
+    if (!b.cmd_pipeline_barrier2 || !b.queue_submit2 || !b.cmd_copy_buffer || !b.create_buffer ||
+        !b.destroy_buffer || !b.allocate_memory || !b.free_memory || !b.bind_buffer_memory ||
+        !b.buffer_memory_requirements || (b.external_memory_host && !b.host_pointer_properties) ||
+        !b.create_query_pool || !b.destroy_query_pool) {
+        rt::Line().str("d3d12_xs.dll: vulkan: submission or buffer entry points missing").emit();
+        return false;
+    }
     if (!b.allocate_command_buffers || !b.free_command_buffers || !b.begin_command_buffer ||
         !b.end_command_buffer || !b.reset_command_buffer || !b.cmd_pipeline_barrier) {
         rt::Line().str("d3d12_xs.dll: vulkan: command buffer entry points missing").emit();
@@ -250,6 +300,13 @@ bool init() {
 
 const Backend& get() {
     return g_backend;
+}
+
+VkResult submit(const VkSubmitInfo2* infos, uint32_t count) {
+    AcquireSRWLockExclusive(&g_backend.queue_lock);
+    const VkResult r = g_backend.queue_submit2(g_backend.queue, count, infos, VK_NULL_HANDLE);
+    ReleaseSRWLockExclusive(&g_backend.queue_lock);
+    return r;
 }
 
 } // namespace vkb

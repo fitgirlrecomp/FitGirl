@@ -5,6 +5,11 @@
 //    7   GetDevice(riid, void**)
 //    8   GetType() -> D3D12_COMMAND_LIST_TYPE
 //    9   Close()            vkEndCommandBuffer (the title calls it right after creation)
+//   10   Reset(allocator, pso)  takes a command buffer from the allocator (allocator.cpp keeps
+//          them for reuse after its own Reset) and begins it; an initial pso stops (not yet)
+//   15   CopyBufferRegion(dst, dstOffset, src, srcOffset, bytes)   slot ASSUMED from the public
+//          order (the title has not called it yet); vkCmdCopyBuffer between the resources'
+//          imported title memory
 //  131/132 console pipeline syncs (0x418/0x420), arguments (u64, u64, u64, mask on the stack),
 //          e.g. (0x700000, 0, 0, 0xffffffffff00) and (0xc3c0, 0x80020000, 0, 0xffffffffff00).
 //          Hypothesis: cache flush / wait operations. Recorded as a full memory barrier
@@ -100,6 +105,20 @@ HRESULT list_close(CommandList* l) {
     }
     const auto& b = vkb::get();
     stats::add(stats::kListsClosed);
+    // Make the list's writes visible to the host once the queue's fence signals: the title
+    // reads results through its own (imported) memory. Conservative, like the syncs.
+    VkMemoryBarrier2 mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &mb;
+    b.cmd_pipeline_barrier2(l->cb, &dep);
+    stats::add(stats::kFullBarriers);
     const VkResult r = b.end_command_buffer(l->cb);
     l->recording = false;
     if (r != VK_SUCCESS) {
@@ -147,16 +166,72 @@ void list_sync_132(CommandList* l, uint64_t a, uint64_t b, uint64_t c, uint64_t 
     full_barrier(l);
 }
 
+bool begin(CommandList* l) {
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkb::get().begin_command_buffer(l->cb, &bi) != VK_SUCCESS)
+        return false;
+    l->recording = true;
+    return true;
+}
+
+HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 10, "Reset", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(allocator), reinterpret_cast<uint64_t>(pso));
+    if (allocator == nullptr)
+        return kInvalidArg;
+    if (l->recording) {
+        Line()
+            .str("d3d12_xs.dll: Reset on a list still recording")
+            .kv("list", reinterpret_cast<uint64_t>(l))
+            .emit();
+        return kFail;
+    }
+    if (pso != nullptr)
+        rt::stub("d3d12_xs.dll", "ID3D12GraphicsCommandList::Reset(initial pipeline state)",
+                 __builtin_return_address(0), reinterpret_cast<uint64_t>(l),
+                 reinterpret_cast<uint64_t>(allocator), reinterpret_cast<uint64_t>(pso), 0);
+    const VkCommandBuffer cb = allocator_take(allocator);
+    if (cb == VK_NULL_HANDLE)
+        return kOutOfMemory;
+    l->allocator = allocator;
+    l->cb = cb;
+    return begin(l) ? kOk : kFail;
+}
+
+void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, void* src,
+                             uint64_t src_offset, uint64_t bytes) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 15, "CopyBufferRegion", &calls, __builtin_return_address(0), dst_offset,
+             src_offset, bytes);
+    VkBuffer vd{}, vs{};
+    uint64_t od = 0, os = 0;
+    if (!l->recording || !resource_vk_buffer(dst, &vd, &od) || !resource_vk_buffer(src, &vs, &os)) {
+        Line()
+            .str("d3d12_xs.dll: CopyBufferRegion not recorded (closed list or unbacked resource)")
+            .kv("dst", reinterpret_cast<uint64_t>(dst))
+            .kv("src", reinterpret_cast<uint64_t>(src))
+            .emit();
+        return;
+    }
+    VkBufferCopy c{os + src_offset, od + dst_offset, bytes};
+    vkb::get().cmd_copy_buffer(l->cb, vs, vd, 1, &c);
+}
+
 } // namespace
 
 void list_setup() {
     init_vtable(g_vt_list);
+    g_vt_list[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_list[0] = reinterpret_cast<void*>(&list_query_interface);
     g_vt_list[1] = reinterpret_cast<void*>(&list_add_ref);
     g_vt_list[2] = reinterpret_cast<void*>(&list_release);
     g_vt_list[7] = reinterpret_cast<void*>(&list_get_device);
     g_vt_list[8] = reinterpret_cast<void*>(&list_get_type);
     g_vt_list[9] = reinterpret_cast<void*>(&list_close);
+    g_vt_list[10] = reinterpret_cast<void*>(&list_reset);
+    g_vt_list[15] = reinterpret_cast<void*>(&list_copy_buffer_region);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
 }
@@ -185,32 +260,22 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
                  reinterpret_cast<uint64_t>(pso), 0);
     const auto* d = static_cast<const uint32_t*>(desc);
     const auto& b = vkb::get();
-    VkCommandBufferAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = allocator->pool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    VkResult r = b.allocate_command_buffers(b.device, &ai, &cb);
-    if (r != VK_SUCCESS) {
-        Line()
-            .str("d3d12_xs.dll: vkAllocateCommandBuffers")
-            .kv("VkResult", static_cast<uint32_t>(r))
-            .emit();
+    VkCommandBuffer cb = allocator_take(allocator);
+    if (cb == VK_NULL_HANDLE) {
+        Line().str("d3d12_xs.dll: no command buffer from the allocator").emit();
         return kOutOfMemory;
     }
+    VkResult r = VK_SUCCESS;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     r = b.begin_command_buffer(cb, &bi);
-    if (r != VK_SUCCESS) {
-        b.free_command_buffers(b.device, allocator->pool, 1, &cb);
-        return kFail;
-    }
+    if (r != VK_SUCCESS)
+        return kFail; // the buffer stays with the allocator
     auto* l = static_cast<CommandList*>(
         HeapAlloc(GetProcessHeap(), kHeapZeroMemory, sizeof(CommandList)));
     if (l == nullptr) {
         b.end_command_buffer(cb);
-        b.free_command_buffers(b.device, allocator->pool, 1, &cb);
+
         return kOutOfMemory;
     }
     l->vtable = g_vt_list;

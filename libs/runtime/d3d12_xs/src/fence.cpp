@@ -157,8 +157,16 @@ HRESULT signal(Fence* f, uint64_t value) {
 
 } // namespace
 
+VkSemaphore fence_semaphore(void* fence) {
+    auto* f = static_cast<Fence*>(fence);
+    if (f == nullptr || f->header.magic != rt::com::kObjectMagic || f->header.vtable != g_vt_fence)
+        return VK_NULL_HANDLE;
+    return f->semaphore;
+}
+
 void fence_setup() {
     init_vtable(g_vt_fence);
+    g_vt_fence[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_fence[1] = reinterpret_cast<void*>(&fence_add_ref);
     g_vt_fence[2] = reinterpret_cast<void*>(&fence_release);
     g_vt_fence[7] = reinterpret_cast<void*>(&get_device);

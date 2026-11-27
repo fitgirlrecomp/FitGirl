@@ -80,3 +80,11 @@ set_tests_properties(scripts_ro_exec PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 add_test(NAME memread_smoke
          COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_memread_smoke.sh" $<TARGET_FILE:memread-bench>)
 set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK gpu)
+
+# E3b smoke run with its K2 negative control (bench/memread).
+add_test(NAME memread_smoke
+         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_memread_smoke.sh" $<TARGET_FILE:memread-bench>)
+set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK gpu)
+
+# T4: null descriptors read zero (ADR-0001), under the validation layer with controls.
+add_subdirectory(gpu/null_descriptor)

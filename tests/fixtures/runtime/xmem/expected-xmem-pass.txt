@@ -25,4 +25,7 @@ x11 2 MiB-page commit is 2 MiB aligned above 4 GiB observed=1 expected=1 ok
 x11 last word writable observed=1 expected=1 ok
 x12 32-bit commit below 4 GiB observed=1 expected=1 ok
 x13 reserving over an allocation fails with a host error observed=1 expected=1 ok
+x14 XMemAllocDefault 64 MiB: 64 KiB aligned, zeroed observed=1 expected=1 ok
+x14 XMemFreeDefault releases the region observed=1 expected=1 ok
+x15 XMemAllocDefault 100 bytes: zeroed observed=1 expected=1 ok
 result PASS
