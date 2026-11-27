@@ -1,0 +1,5 @@
+LIBRARY kernelbase.dll
+EXPORTS
+    MapViewOfFile3
+    UnmapViewOfFile2
+    VirtualAlloc2

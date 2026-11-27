@@ -1,0 +1,19 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateEventW
+    CreateThread
+    ExitProcess
+    GetStdHandle
+    SetEvent
+    WaitForSingleObject
+    WriteFile
+    FreeLibrary
+    GetProcAddress
+    LoadLibraryW
+    VirtualFree
+    VirtualQuery
+    CreateFileMappingW
+    GetLastError
+    GetModuleHandleW
+    GetModuleFileNameW

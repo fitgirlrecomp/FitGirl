@@ -1,0 +1,431 @@
+# Runtime test programs (own sources in tests/fixtures/runtime), built as PE32+ and run
+# under Wine by tests/runtime/run_wine.sh. Included from tests/CMakeLists.txt after
+# PeFixtures.cmake (reuses HARNESS_PE_CLANG).
+
+find_program(HARNESS_LLVM_DLLTOOL NAMES llvm-dlltool-19 llvm-dlltool HINTS /usr/lib/llvm-19/bin
+             REQUIRED)
+
+set(_rt_src "${CMAKE_SOURCE_DIR}/tests/fixtures/runtime")
+set(_rt_out "${CMAKE_BINARY_DIR}/fixtures/runtime")
+set(_rt_cc "${HARNESS_PE_CLANG}" --target=x86_64-pc-windows-msvc -fuse-ld=lld -nostdlib
+           -ffreestanding -fno-stack-protector -mno-stack-arg-probe -O1 -Wl,/Brepro)
+
+add_custom_command(
+    OUTPUT "${_rt_out}/kernel32.lib"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_rt_out}"
+    COMMAND "${HARNESS_LLVM_DLLTOOL}" -m i386:x86-64 -d "${_rt_src}/tls/kernel32.def"
+            -l "${_rt_out}/kernel32.lib"
+    DEPENDS "${_rt_src}/tls/kernel32.def"
+    COMMENT "Import library kernel32.lib (from tls/kernel32.def)"
+    VERBATIM)
+
+# harness_tls_variant(<variant> <extra cflags...>): tlsfix.dll + tls_test.exe in one directory.
+function(harness_tls_variant variant)
+    set(out "${_rt_out}/tls-${variant}")
+    add_custom_command(
+        OUTPUT "${out}/tlsfix.dll" "${out}/tlsfix.lib"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}"
+        COMMAND ${_rt_cc} ${ARGN} -shared -o "${out}/tlsfix.dll" "${_rt_src}/tls/tlsfix.c"
+                -Wl,/entry:_DllMainCRTStartup "-Wl,/implib:${out}/tlsfix.lib"
+        DEPENDS "${_rt_src}/tls/tlsfix.c"
+        COMMENT "Runtime fixture tls-${variant}/tlsfix.dll"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${out}/tls_test.exe"
+        COMMAND ${_rt_cc} -o "${out}/tls_test.exe" "${_rt_src}/tls/tls_test.c"
+                "${out}/tlsfix.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+                -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/tls/tls_test.c" "${out}/tlsfix.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture tls-${variant}/tls_test.exe"
+        VERBATIM)
+    set(HARNESS_TLS_OUTPUTS ${HARNESS_TLS_OUTPUTS} "${out}/tls_test.exe" "${out}/tlsfix.dll"
+        PARENT_SCOPE)
+endfunction()
+
+set(HARNESS_TLS_OUTPUTS)
+harness_tls_variant(implicit)                       # __declspec(thread) variable
+harness_tls_variant(control-shared -DTLS_CONTROL_SHARED) # negative control: plain global
+add_custom_target(runtime_fixtures ALL DEPENDS ${HARNESS_TLS_OUTPUTS})
+
+# Same private prefix as pe_runtime_layout (tests/CMakeLists.txt).
+set(_wine_prefix "${CMAKE_BINARY_DIR}/pe-test-prefix")
+add_test(NAME wine_tls_per_thread
+         COMMAND "${CMAKE_SOURCE_DIR}/tests/runtime/run_wine.sh" "${_wine_prefix}" 0
+                 "${_rt_src}/tls/expected-pass.txt" "${_rt_out}/tls-implicit/tls_test.exe")
+# The control must FAIL (exit 1): a shared global cannot give each thread its own value.
+add_test(NAME wine_tls_control_shared_fails
+         COMMAND "${CMAKE_SOURCE_DIR}/tests/runtime/run_wine.sh" "${_wine_prefix}" 1 -
+                 "${_rt_out}/tls-control-shared/tls_test.exe")
+set_tests_properties(wine_tls_per_thread wine_tls_control_shared_fails PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_tls_per_thread wine_tls_control_shared_fails PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# --- Diagnostic stub DLLs (cmake/StubDll.cmake) --------------------------------------------
+include(${CMAKE_SOURCE_DIR}/cmake/StubDll.cmake)
+set(_stub_out "${_rt_out}/stub")
+harness_stub_dll(DLL stubfix.dll SPEC "${_rt_src}/stub/stubfix.spec" OUTPUT_DIR "${_stub_out}"
+                 KERNEL32_LIB "${_rt_out}/kernel32.lib" DLL_VAR _stub_dll IMPLIB_VAR _stub_lib)
+set(_stub_outputs "${_stub_dll}")
+foreach(probe load name ordinal assumed args)
+    add_custom_command(
+        OUTPUT "${_stub_out}/probe_${probe}.exe"
+        COMMAND ${_rt_cc} -o "${_stub_out}/probe_${probe}.exe" "${_rt_src}/stub/probe_${probe}.c"
+                "${_stub_lib}" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/stub/probe_${probe}.c" "${_rt_src}/stub/probe_common.h" "${_stub_lib}"
+                "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture stub/probe_${probe}.exe"
+        VERBATIM)
+    list(APPEND _stub_outputs "${_stub_out}/probe_${probe}.exe")
+endforeach()
+add_custom_target(stub_fixtures ALL DEPENDS ${_stub_outputs})
+
+set(_run_wine "${CMAKE_SOURCE_DIR}/tests/runtime/run_wine.sh")
+set(_loaded "${_rt_src}/stub/expected-loaded.txt")
+# Control: importing a stub without calling it loads and exits 0, with no stub message.
+add_test(NAME wine_stub_import_only
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_loaded}" "${_stub_out}/probe_load.exe")
+add_test(NAME wine_stub_call_by_name
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE} "${_loaded}"
+                 "${_stub_out}/probe_name.exe" "harness-stub: stubfix.dll!alpha called")
+add_test(NAME wine_stub_call_by_ordinal
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE} "${_loaded}"
+                 "${_stub_out}/probe_ordinal.exe" "harness-stub: stubfix.dll!#7 called")
+# Exploratory stub: returns its configured value and logs the assumption on every call.
+add_test(NAME wine_stub_assumed_return
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
+                 "${_rt_src}/stub/expected-assumed.txt" "${_stub_out}/probe_assumed.exe"
+                 "harness-stub: stubfix.dll!gamma returning 0x000000000000002a (ASSUMED")
+# Control for the register log: known arguments must appear as rcx, rdx, r8, r9.
+add_test(NAME wine_stub_logs_arguments
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE} "${_loaded}"
+                 "${_stub_out}/probe_args.exe"
+                 "rcx=0x0000000000001111 rdx=0x2222000000000000 r8=0x0000000000003000 r9=0x0000000000000004")
+set(_stub_tests wine_stub_import_only wine_stub_call_by_name wine_stub_call_by_ordinal
+    wine_stub_assumed_return wine_stub_logs_arguments)
+set_tests_properties(${_stub_tests} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix
+                     TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(${_stub_tests} PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# --- TLS callbacks and TLS in a DLL loaded with LoadLibraryW ---------------------------------
+set(_tls_extra_tests)
+foreach(variant cb cb-control-none)
+    set(out "${_rt_out}/tls-${variant}")
+    set(flags)
+    if(variant STREQUAL "cb-control-none")
+        set(flags -DTLS_NO_CALLBACKS)
+    endif()
+    add_custom_command(
+        OUTPUT "${out}/tlscb.dll" "${out}/tlscb.lib"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}"
+        COMMAND ${_rt_cc} ${flags} -shared -o "${out}/tlscb.dll" "${_rt_src}/tls/tlscb.c"
+                -Wl,/entry:_DllMainCRTStartup "-Wl,/implib:${out}/tlscb.lib"
+        DEPENDS "${_rt_src}/tls/tlscb.c"
+        COMMENT "Runtime fixture tls-${variant}/tlscb.dll"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${out}/tls_cb_test.exe"
+        COMMAND ${_rt_cc} -o "${out}/tls_cb_test.exe" "${_rt_src}/tls/tls_cb_test.c"
+                "${out}/tlscb.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+                -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/tls/tls_cb_test.c" "${_rt_src}/tls/common.h" "${out}/tlscb.lib"
+                "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture tls-${variant}/tls_cb_test.exe"
+        VERBATIM)
+    list(APPEND HARNESS_TLS_EXTRA "${out}/tls_cb_test.exe" "${out}/tlscb.dll")
+endforeach()
+foreach(variant implicit control-shared)
+    set(out "${_rt_out}/tls-${variant}")
+    add_custom_command(
+        OUTPUT "${out}/tls_dyn_test.exe"
+        COMMAND ${_rt_cc} -o "${out}/tls_dyn_test.exe" "${_rt_src}/tls/tls_dyn_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/tls/tls_dyn_test.c" "${_rt_src}/tls/common.h"
+                "${_rt_out}/kernel32.lib" "${out}/tlsfix.dll"
+        COMMENT "Runtime fixture tls-${variant}/tls_dyn_test.exe"
+        VERBATIM)
+    list(APPEND HARNESS_TLS_EXTRA "${out}/tls_dyn_test.exe")
+endforeach()
+add_custom_target(runtime_tls_extra_fixtures ALL DEPENDS ${HARNESS_TLS_EXTRA})
+
+add_test(NAME wine_tls_callbacks
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/tls/expected-cb-pass.txt"
+                 "${_rt_out}/tls-cb/tls_cb_test.exe")
+# Control: without callbacks the attach/detach counts stay 0, so the test must FAIL.
+add_test(NAME wine_tls_callbacks_control_none_fails
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 -
+                 "${_rt_out}/tls-cb-control-none/tls_cb_test.exe")
+add_test(NAME wine_tls_loadlibrary
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/tls/expected-dyn-pass.txt"
+                 "${_rt_out}/tls-implicit/tls_dyn_test.exe")
+# Control: the shared-global DLL loaded dynamically must FAIL the same checks.
+add_test(NAME wine_tls_loadlibrary_control_shared_fails
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 -
+                 "${_rt_out}/tls-control-shared/tls_dyn_test.exe")
+set(_tls_extra_tests wine_tls_callbacks wine_tls_callbacks_control_none_fails
+    wine_tls_loadlibrary wine_tls_loadlibrary_control_shared_fails)
+set_tests_properties(${_tls_extra_tests} PROPERTIES SKIP_RETURN_CODE 77
+                     RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(${_tls_extra_tests} PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# --- Placeholder contract of the host and our xmem.dll (libs/runtime/xmem) -----------------
+# placeholder_test: VirtualAlloc2 / MapViewOfFile3 / UnmapViewOfFile2 behaviour that xmem.dll
+# relies on; the control reserves without MEM_RESERVE_PLACEHOLDER and must fail.
+# xmem_test: our xmem.dll; the control runs it against the fault-injected DLL and must fail.
+# xmem_stub: an unimplemented export must log and exit with the stub code.
+set(_xm_src "${_rt_src}/xmem")
+set(_xm_out "${_rt_out}/xmem")
+set(_xm_ctl "${_rt_out}/xmem-control")
+set(_xm_dll "${CMAKE_BINARY_DIR}/runtime/xmem")
+set(_xm_fault "${CMAKE_BINARY_DIR}/runtime/xmem-fault")
+set(_xm_outputs)
+foreach(variant test control)
+    set(flags)
+    if(variant STREQUAL "control")
+        set(flags -DXMEM_CONTROL_NO_PLACEHOLDER)
+    endif()
+    add_custom_command(
+        OUTPUT "${_xm_out}/placeholder_${variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_out}"
+        COMMAND ${_rt_cc} ${flags} -o "${_xm_out}/placeholder_${variant}.exe"
+                "${_xm_src}/placeholder_test.c" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+                -Wl,/subsystem:console
+        DEPENDS "${_xm_src}/placeholder_test.c" "${_rt_src}/tls/common.h"
+                "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture xmem/placeholder_${variant}.exe"
+        VERBATIM)
+    list(APPEND _xm_outputs "${_xm_out}/placeholder_${variant}.exe")
+endforeach()
+# dir, exe name, DLL directory, extra cflags
+function(harness_xmem_program dir exe dll_dir)
+    add_custom_command(
+        OUTPUT "${dir}/${exe}" "${dir}/xmem.dll"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${dll_dir}/xmem.dll" "${dir}/xmem.dll"
+        COMMAND ${_rt_cc} ${ARGN} -o "${dir}/${exe}" "${_xm_src}/xmem_test.c"
+                "${dll_dir}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+                -Wl,/subsystem:console
+        DEPENDS "${_xm_src}/xmem_test.c" "${_rt_src}/tls/common.h" "${dll_dir}/xmem.dll"
+                "${dll_dir}/xmem.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture ${exe} against ${dll_dir}/xmem.dll"
+        VERBATIM)
+endfunction()
+harness_xmem_program("${_xm_out}" xmem_test.exe "${_xm_dll}")
+harness_xmem_program("${_xm_ctl}" xmem_test.exe "${_xm_fault}")
+harness_xmem_program("${_rt_out}/xmem-stub" xmem_stub.exe "${_xm_dll}" -DXMEM_CALL_STUB)
+list(APPEND _xm_outputs "${_xm_out}/xmem_test.exe" "${_xm_ctl}/xmem_test.exe"
+     "${_rt_out}/xmem-stub/xmem_stub.exe")
+add_custom_target(xmem_fixtures ALL DEPENDS ${_xm_outputs})
+add_dependencies(xmem_fixtures xmem_dll xmem_dll_fault)
+
+add_test(NAME wine_placeholder_contract
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-placeholder-pass.txt"
+                 "${_xm_out}/placeholder_test.exe")
+add_test(NAME wine_placeholder_control_plain_fails
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_out}/placeholder_control.exe")
+add_test(NAME wine_xmem_dll
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-pass.txt"
+                 "${_xm_out}/xmem_test.exe")
+add_test(NAME wine_xmem_dll_control_fault_fails
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_ctl}/xmem_test.exe")
+add_test(NAME wine_xmem_dll_stub_exits
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
+                 "${_xm_src}/expected-xmem-stub.txt" "${_rt_out}/xmem-stub/xmem_stub.exe"
+                 "harness-stub: xmem.dll!XMemAlloc called (unimplemented), return address 0x")
+set(_xm_tests wine_placeholder_contract wine_placeholder_control_plain_fails wine_xmem_dll
+    wine_xmem_dll_control_fault_fails wine_xmem_dll_stub_exits)
+set_tests_properties(${_xm_tests} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix
+                     TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(${_xm_tests} PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# --- Our xgameruntime.dll (libs/runtime/xgameruntime) ---------------------------------------
+set(_xg_out "${_rt_out}/xgameruntime")
+set(_xg_dll "${CMAKE_BINARY_DIR}/runtime/xgameruntime/xgameruntime.dll")
+add_custom_command(
+    OUTPUT "${_xg_out}/xgr_test.exe" "${_xg_out}/xgameruntime.dll"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xg_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xg_dll}" "${_xg_out}/xgameruntime.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_rt_src}/xgameruntime/MicrosoftGame.Config" "${_xg_out}/MicrosoftGame.Config"
+    COMMAND ${_rt_cc} -o "${_xg_out}/xgr_test.exe" "${_rt_src}/xgameruntime/xgr_test.c"
+            "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/xgameruntime/xgr_test.c" "${_rt_src}/tls/common.h" "${_xg_dll}"
+            "${_rt_out}/kernel32.lib" "${_rt_src}/xgameruntime/MicrosoftGame.Config"
+    COMMENT "Runtime fixture xgameruntime/xgr_test.exe"
+    VERBATIM)
+add_custom_command(
+    OUTPUT "${_xg_out}/xgr_slot.exe"
+    COMMAND ${_rt_cc} -DXGR_CALL_SLOT -o "${_xg_out}/xgr_slot.exe"
+            "${_rt_src}/xgameruntime/xgr_test.c" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+            -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/xgameruntime/xgr_test.c" "${_rt_src}/tls/common.h" "${_xg_out}/xgameruntime.dll"
+            "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xgameruntime/xgr_slot.exe"
+    VERBATIM)
+add_custom_target(xgameruntime_fixtures ALL DEPENDS "${_xg_out}/xgr_test.exe" "${_xg_out}/xgr_slot.exe")
+add_dependencies(xgameruntime_fixtures xgameruntime_dll)
+add_test(NAME wine_xgameruntime_refuse
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0
+                 "${_rt_src}/xgameruntime/expected-xgr-refuse.txt" "${_xg_out}/xgr_test.exe"
+                 "provider={44332211-6655-8877-99aa-bbccddeeff00} iid={00000001-0002-0003-0405-060708090a0b}")
+add_test(NAME wine_xgameruntime_stop
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
+                 "${_rt_src}/xgameruntime/expected-xgr-stop.txt" "${_xg_out}/xgr_test.exe"
+                 "harness-stub: xgameruntime.dll!QueryApiImpl called (unimplemented)")
+# An unimplemented method of a served object must log its object and slot and exit with 86.
+add_test(NAME wine_xgameruntime_slot_stub
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
+                 "${_rt_src}/xgameruntime/expected-xgr-slot.txt" "${_xg_out}/xgr_slot.exe"
+                 "harness-stub: xgameruntime.dll!task-queue[slot 13 offset 0x0000000000000068] called (unimplemented)")
+set(_xg_env_refuse "XGR_QUERY=refuse" "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture")
+set(_xg_env_stop "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture")
+if(HARNESS_PE_WINE)
+    list(APPEND _xg_env_refuse "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    list(APPEND _xg_env_stop "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+set_tests_properties(wine_xgameruntime_refuse wine_xgameruntime_stop wine_xgameruntime_slot_stub PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+set_tests_properties(wine_xgameruntime_refuse PROPERTIES ENVIRONMENT "${_xg_env_refuse}")
+set_tests_properties(wine_xgameruntime_stop wine_xgameruntime_slot_stub PROPERTIES
+                     ENVIRONMENT "${_xg_env_stop}")
+
+# --- Our GameInput.dll (libs/runtime/gameinput) ---------------------------------------------
+# The test imports GameInputCreate by ordinal 1 through its own import library, as the title
+# does, so Wine's loader picks between our DLL beside the program and its builtin.
+set(_gi_src "${_rt_src}/gameinput")
+set(_gi_out "${_rt_out}/gameinput")
+set(_gi_dll "${CMAKE_BINARY_DIR}/runtime/gameinput/GameInput.dll")
+add_custom_command(
+    OUTPUT "${_gi_out}/GameInput-import.lib"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_gi_out}"
+    COMMAND "${HARNESS_LLVM_DLLTOOL}" -m i386:x86-64 -d "${_gi_src}/gameinput.def"
+            -l "${_gi_out}/GameInput-import.lib"
+    DEPENDS "${_gi_src}/gameinput.def"
+    COMMENT "Import library GameInput (ordinal 1) for the GameInput test"
+    VERBATIM)
+set(_gi_outputs)
+foreach(variant test slot)
+    set(flags)
+    if(variant STREQUAL "slot")
+        set(flags -DGI_CALL_SLOT)
+    endif()
+    add_custom_command(
+        OUTPUT "${_gi_out}/gi_${variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_gi_dll}" "${_gi_out}/GameInput.dll"
+        COMMAND ${_rt_cc} ${flags} -o "${_gi_out}/gi_${variant}.exe" "${_gi_src}/gi_test.c"
+                "${_gi_out}/GameInput-import.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+                -Wl,/subsystem:console
+        DEPENDS "${_gi_src}/gi_test.c" "${_rt_src}/tls/common.h" "${_gi_dll}"
+                "${_gi_out}/GameInput-import.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture gameinput/gi_${variant}.exe"
+        VERBATIM)
+    list(APPEND _gi_outputs "${_gi_out}/gi_${variant}.exe")
+endforeach()
+add_custom_target(gameinput_fixtures ALL DEPENDS ${_gi_outputs})
+add_dependencies(gameinput_fixtures gameinput_dll)
+add_test(NAME wine_gameinput_dll
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_gi_src}/expected-gi-pass.txt"
+                 "${_gi_out}/gi_test.exe")
+add_test(NAME wine_gameinput_slot_stub
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
+                 "${_gi_src}/expected-gi-slot.txt" "${_gi_out}/gi_slot.exe"
+                 "harness-stub: GameInput.dll!IGameInput[slot 3 offset 0x0000000000000018] called (unimplemented)")
+set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# --- Our XCRDAPI.dll (libs/runtime/xcrdapi) -------------------------------------------------
+set(_ds_src "${_rt_src}/xcrdapi")
+set(_ds_out "${_rt_out}/xcrdapi")
+set(_ds_dll "${CMAKE_BINARY_DIR}/runtime/xcrdapi/XCRDAPI.dll")
+set(_ds_outputs)
+foreach(variant test unknown)
+    set(flags)
+    if(variant STREQUAL "unknown")
+        set(flags -DDS_UNKNOWN)
+    endif()
+    add_custom_command(
+        OUTPUT "${_ds_out}/ds_${variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ds_out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${_ds_out}/XCRDAPI.dll"
+        COMMAND ${_rt_cc} ${flags} -o "${_ds_out}/ds_${variant}.exe" "${_ds_src}/ds_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_ds_src}/ds_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture xcrdapi/ds_${variant}.exe"
+        VERBATIM)
+    list(APPEND _ds_outputs "${_ds_out}/ds_${variant}.exe")
+endforeach()
+add_custom_target(xcrdapi_fixtures ALL DEPENDS ${_ds_outputs})
+add_dependencies(xcrdapi_fixtures xcrdapi_dll)
+add_test(NAME wine_xcrdapi_factory
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-ds-pass.txt"
+                 "${_ds_out}/ds_test.exe")
+add_test(NAME wine_xcrdapi_unknown_iid_stops
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
+                 "${_ds_src}/expected-ds-unknown.txt" "${_ds_out}/ds_unknown.exe"
+                 "harness-stub: XCRDAPI.dll!DStorageGetFactory called (unimplemented)")
+set_tests_properties(wine_xcrdapi_factory wine_xcrdapi_unknown_iid_stops PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_xcrdapi_factory wine_xcrdapi_unknown_iid_stops PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# --- Our d3d12_xs.dll (libs/runtime/d3d12_xs), through Wine's Vulkan to the host GPU -------
+set(_d3_out "${_rt_out}/d3d12_xs")
+set(_d3_dll "${CMAKE_BINARY_DIR}/runtime/d3d12_xs/d3d12_xs.dll")
+add_custom_command(
+    OUTPUT "${_d3_out}/d3d_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_d3_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_d3_out}/d3d12_xs.dll"
+    COMMAND ${_rt_cc} -o "${_d3_out}/d3d_test.exe" "${_rt_src}/d3d12_xs/d3d_test.c"
+            "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/d3d_test.c" "${_rt_src}/tls/common.h" "${_d3_dll}" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture d3d12_xs/d3d_test.exe"
+    VERBATIM)
+add_custom_target(d3d12_xs_fixtures ALL DEPENDS "${_d3_out}/d3d_test.exe")
+add_dependencies(d3d12_xs_fixtures d3d12_xs_dll)
+add_test(NAME wine_d3d12_xs_device
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/d3d12_xs/expected-d3d-pass.txt"
+                 "${_d3_out}/d3d_test.exe" "d3d12_xs.dll: vulkan: ready")
+set_tests_properties(wine_d3d12_xs_device PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_d3d12_xs_device PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# T2: the d3d12_xs test under the Khronos validation layer; the fault-injected DLL is the
+# negative control (the layer must report its barrier into a closed list).
+set(_d3c_out "${_rt_out}/d3d12_xs-control")
+set(_d3c_dll "${CMAKE_BINARY_DIR}/runtime/d3d12_xs-fault/d3d12_xs.dll")
+add_custom_command(
+    OUTPUT "${_d3c_out}/d3d_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_d3c_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3c_dll}" "${_d3c_out}/d3d12_xs.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_out}/d3d_test.exe" "${_d3c_out}/d3d_test.exe"
+    DEPENDS "${_d3_out}/d3d_test.exe" "${_d3c_dll}"
+    COMMENT "Runtime fixture d3d12_xs-control (fault-injected DLL)"
+    VERBATIM)
+add_custom_target(d3d12_xs_control_fixture ALL DEPENDS "${_d3c_out}/d3d_test.exe")
+add_dependencies(d3d12_xs_control_fixture d3d12_xs_fixtures d3d12_xs_dll)
+set(_vkval "${CMAKE_SOURCE_DIR}/tests/runtime/run_wine_vk_validation.sh")
+add_test(NAME wine_d3d12_xs_vk_validation_clean
+         COMMAND "${_vkval}" "${_wine_prefix}" clean "${_d3_out}/d3d_test.exe")
+add_test(NAME wine_d3d12_xs_vk_validation_control_reports
+         COMMAND "${_vkval}" "${_wine_prefix}" errors "${_d3c_out}/d3d_test.exe")
+set_tests_properties(wine_d3d12_xs_vk_validation_clean wine_d3d12_xs_vk_validation_control_reports
+                     PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_d3d12_xs_vk_validation_clean wine_d3d12_xs_vk_validation_control_reports
+                         PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()

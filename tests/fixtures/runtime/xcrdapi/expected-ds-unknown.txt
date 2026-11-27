@@ -1,0 +1,2 @@
+d1 XCRDAPI.dll loaded, DStorageGetFactory resolved observed=1 expected=1 ok
+asking for an unknown interface

@@ -1,0 +1,20 @@
+g1 xgameruntime.dll loaded observed=1 expected=1 ok
+g2 all six exports resolve observed=1 expected=1 ok
+g3 InitializeApiImplEx2 succeeds observed=1 expected=1 ok
+g3 InitializeApiImplEx succeeds observed=1 expected=1 ok
+g3 InitializeApiImpl succeeds observed=1 expected=1 ok
+t1 task-queue provider served observed=1 expected=1 ok
+t2 QueryInterface(IUnknown) returns the object observed=1 expected=1 ok
+t2 QueryInterface(other) is E_NOINTERFACE observed=1 expected=1 ok
+t3 XTaskQueueCreate(ThreadPool, Manual) observed=1 expected=1 ok
+t3 invalid dispatch mode is E_INVALIDARG observed=1 expected=1 ok
+t3 null out pointer is E_POINTER observed=1 expected=1 ok
+p1 title id read from MicrosoftGame.Config observed=1 expected=1 ok
+p2 package identifier is the title id in hex observed=1 expected=1 ok
+p2 small buffer is E_NOT_SUFFICIENT_BUFFER observed=1 expected=1 ok
+p3 packaged process observed=1 expected=1 ok
+p4 monitor for our identifier observed=1 expected=1 ok
+p4 monitor for another identifier is not found observed=1 expected=1 ok
+p5 installation complete, bytes counted observed=1 expected=1 ok
+p6 persistent storage path from XGR_PERSISTENT_LOCAL_STORAGE observed=1 expected=1 ok
+calling an unimplemented slot

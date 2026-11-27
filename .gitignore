@@ -1,0 +1,18 @@
+/build/
+/results/raw/
+/results/derived/
+/compile_commands.json
+/.cache/
+__pycache__/
+*.pyc
+.claude/settings.local.json
+
+# CLAUDE.md Hard Rule 4 / docs/AUTHORIZATION.md: never commit game files or analysis of them.
+*.rpf
+*.xvd
+*.xvc
+*.msixvc
+*.ttpf
+*.pdb
+/analysis/re/
+/GTA6/

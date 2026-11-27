@@ -1,0 +1,28 @@
+x1 24 GiB 64K-page reservation granted observed=1 expected=1 ok
+x1 inside [4 GiB, 2^40) observed=1 expected=1 ok
+x1 reserved, not committed observed=1 expected=1 ok
+x2 4 physical pages allocated observed=1 expected=1 ok
+x2 page numbers nonzero, distinct, multiples of 16 observed=1 expected=1 ok
+x3 pages 0-1 mapped at the base observed=1 expected=1 ok
+x3 both pages hold their writes observed=1 expected=1 ok
+x4 scatter shows pages 0-1 again at slots 2-3 observed=1 expected=1 ok
+x4 slot 2 aliases page 0 observed=1 expected=1 ok
+x4 a write through slot 3 shows at slot 1 observed=1 expected=1 ok
+x5 slot 0 unmapped (null pages) observed=1 expected=1 ok
+x5 slot 0 reserved again observed=1 expected=1 ok
+x5 slot 2 still shows page 0 observed=1 expected=1 ok
+x6 page 2 mapped at slot 0 observed=1 expected=1 ok
+x6 fresh page reads zero observed=1 expected=1 ok
+x7 page 3 replaces page 1 at slot 1 observed=1 expected=1 ok
+x7 slot 1 now reads zero observed=1 expected=1 ok
+x7 slot 3 still shows page 1 observed=1 expected=1 ok
+x8 an unknown page number is refused observed=1 expected=1 ok
+x9 all slots unmapped (scatter, null pages) observed=1 expected=1 ok
+x9 pages freed observed=1 expected=1 ok
+x9 a second free is refused observed=1 expected=1 ok
+x10 no tools memory observed=1 expected=1 ok
+x11 2 MiB-page commit is 2 MiB aligned above 4 GiB observed=1 expected=1 ok
+x11 last word writable observed=1 expected=1 ok
+x12 32-bit commit below 4 GiB observed=1 expected=1 ok
+x13 reserving over an allocation fails with a host error observed=1 expected=1 ok
+result PASS

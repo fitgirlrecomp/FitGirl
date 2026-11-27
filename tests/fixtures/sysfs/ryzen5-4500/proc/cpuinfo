@@ -1,0 +1,96 @@
+processor	: 0
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 1
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 2
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 3
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 4
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 5
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 6
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 7
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 8
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 9
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 10
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+
+processor	: 11
+vendor_id	: AuthenticAMD
+cpu family	: 23
+model		: 96
+model name	: AMD Ryzen 5 4500 6-Core Processor
+stepping	: 1
+microcode	: 0x860010d
+

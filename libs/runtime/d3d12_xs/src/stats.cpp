@@ -1,0 +1,25 @@
+#include "stats.hpp"
+
+#include <rt/diag.hpp>
+
+namespace d3d::stats {
+namespace {
+constinit uint64_t g_counters[kCount] = {};
+constexpr const char* kNames[kCount] = {
+    "lists_created",     "lists_closed",         "console_syncs",      "full_barriers",
+    "fence_signals_cpu", "fence_waits_blocking", "fence_wait_threads", "queue_submits"};
+} // namespace
+
+void add(Counter c, uint64_t n) {
+    __atomic_add_fetch(&g_counters[c], n, __ATOMIC_RELAXED);
+}
+
+void print_summary() {
+    rt::Line l;
+    l.str("d3d12_xs.dll: stats");
+    for (unsigned i = 0; i < kCount; ++i)
+        l.str(" ").str(kNames[i]).str("=").dec(__atomic_load_n(&g_counters[i], __ATOMIC_RELAXED));
+    l.emit();
+}
+
+} // namespace d3d::stats

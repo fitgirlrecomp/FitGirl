@@ -1,0 +1,38 @@
+v1 d3d12_xs.dll loaded observed=1 expected=1 ok
+v2 device created over Vulkan observed=1 expected=1 ok
+v3 GetCustomHeapProperties(UPLOAD) returns the buffer observed=1 expected=1 ok
+v3 UPLOAD -> CUSTOM, WRITE_COMBINE, L0, masks 1 observed=1 expected=1 ok
+v4 CreateCommandQueue(DIRECT) observed=1 expected=1 ok
+v4 queue Release -> 0 observed=1 expected=1 ok
+v5 CreateFence(0) observed=1 expected=1 ok
+v5 completed value starts at 0 observed=1 expected=1 ok
+v6 Signal(5) observed=1 expected=1 ok
+v6 Signal(3) after 5 refused observed=1 expected=1 ok
+v7 event for a reached value is set at once observed=1 expected=1 ok
+v8 event for a future value is not set yet observed=1 expected=1 ok
+v8 event set after Signal(7) observed=1 expected=1 ok
+v9 null event: blocking wait on a reached value observed=1 expected=1 ok
+v10 GetDevice returns the device observed=1 expected=1 ok
+v11 fence Release -> 0 observed=1 expected=1 ok
+v12 CreateCommandAllocator(DIRECT) observed=1 expected=1 ok
+v12 allocator Reset observed=1 expected=1 ok
+v13 console CreateCommandList observed=1 expected=1 ok
+v13 inline put (+0x18) and limit (+0x28) are zero observed=1 expected=1 ok
+v13 GetType is DIRECT observed=1 expected=1 ok
+v14 Close observed=1 expected=1 ok
+v14 second Close fails observed=1 expected=1 ok
+v14 list Release -> 0 observed=1 expected=1 ok
+v12 allocator Release -> 0 observed=1 expected=1 ok
+v15 placed resource at a test-owned address observed=1 expected=1 ok
+v15 GetGPUVirtualAddress is the address observed=1 expected=1 ok
+v15 Map returns the address observed=1 expected=1 ok
+v15 GetDesc (return buffer first) copies the desc observed=1 expected=1 ok
+v15 resource Release -> 0 observed=1 expected=1 ok
+v16 CreateDescriptorHeap(1024 views) observed=1 expected=1 ok
+v16 CPU and GPU handles are the same address observed=1 expected=1 ok
+v16 GetDesc copies the desc observed=1 expected=1 ok
+v16 heap Release -> 0 observed=1 expected=1 ok
+v17 heap over title memory observed=1 expected=1 ok
+v17 heap start is the title's address observed=1 expected=1 ok
+v17 heap Release -> 0 (memory stays the title's) observed=1 expected=1 ok
+result PASS

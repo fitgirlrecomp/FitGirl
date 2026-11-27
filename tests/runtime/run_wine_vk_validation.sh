@@ -1,0 +1,23 @@
+#!/bin/sh
+# T2 check: run a PE test under Wine with the Khronos validation layer forced on, then count
+# validation messages in its stdout and stderr (the layer logs to stdout by default).
+#
+#   run_wine_vk_validation.sh PREFIX EXPECT(clean|errors) PROGRAM.exe
+#
+# clean: the program must pass (exit 0) with zero messages. errors: at least one message must
+# appear (negative control). Exit 77 when the layer is not installed.
+set -u
+prefix=$1 expect=$2 program=$3
+here=$(dirname "$0")
+[ -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json ] || { echo "SKIP: no validation layer"; exit 77; }
+VK_LOADER_LAYERS_ENABLE='*validation*' "$here/run_wine.sh" "$prefix" 0 - "$program"
+rc=$?
+dir=$(dirname "$program"); stem=$(basename "$program" .exe)
+n=$(cat "$dir/$stem-stdout.txt" "$dir/$stem-stderr.txt" | grep -c "VUID-\|Validation Error")
+echo "validation messages: $n"
+grep -m3 "VUID-" "$dir/$stem-stdout.txt" "$dir/$stem-stderr.txt" | cut -c1-300
+case $expect in
+    clean) [ "$rc" -eq 0 ] && [ "$n" -eq 0 ] ;;
+    errors) [ "$n" -gt 0 ] ;;
+    *) echo "bad EXPECT $expect"; exit 2 ;;
+esac

@@ -1,0 +1,255 @@
+// Vulkan bootstrap for d3d12_xs.dll (see vk_backend.hpp).
+#include "vk_backend.hpp"
+
+#include <rt/diag.hpp>
+
+extern "C" {
+__declspec(dllimport) void* LoadLibraryA(const char*);
+__declspec(dllimport) void* GetProcAddress(void*, const char*);
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+}
+
+namespace vkb {
+namespace {
+
+constinit Backend g_backend{};
+constinit int g_state = 0; // 0 not tried, 1 ready, 2 failed
+constinit void* g_lock = nullptr;
+
+void fail(const char* step, VkResult r) {
+    rt::Line()
+        .str("d3d12_xs.dll: vulkan: ")
+        .str(step)
+        .str(" failed")
+        .kv("VkResult", static_cast<uint32_t>(r))
+        .emit();
+}
+
+bool same_name(const char* a, const char* b) {
+    while (*a && *a == *b)
+        ++a, ++b;
+    return *a == *b;
+}
+
+bool has_device_extension(PFN_vkEnumerateDeviceExtensionProperties enumerate, VkPhysicalDevice p,
+                          const char* name) {
+    uint32_t n = 0;
+    if (enumerate(p, nullptr, &n, nullptr) != VK_SUCCESS)
+        return false;
+    VkExtensionProperties props[512];
+    if (n > 512)
+        n = 512;
+    if (enumerate(p, nullptr, &n, props) < 0)
+        return false;
+    for (uint32_t i = 0; i < n; ++i)
+        if (same_name(props[i].extensionName, name))
+            return true;
+    return false;
+}
+
+bool create() {
+    Backend& b = g_backend;
+    void* lib = LoadLibraryA("vulkan-1.dll");
+    if (lib == nullptr) {
+        rt::Line().str("d3d12_xs.dll: vulkan: vulkan-1.dll not found").emit();
+        return false;
+    }
+    b.get_instance_proc =
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(lib, "vkGetInstanceProcAddr"));
+    if (b.get_instance_proc == nullptr) {
+        rt::Line().str("d3d12_xs.dll: vulkan: vkGetInstanceProcAddr missing").emit();
+        return false;
+    }
+    auto gip = b.get_instance_proc;
+    auto create_instance =
+        reinterpret_cast<PFN_vkCreateInstance>(gip(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (create_instance == nullptr)
+        return false;
+
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "d3d12_xs";
+    app.pEngineName = "harness-d3d12_xs";
+    app.apiVersion = VK_API_VERSION_1_3;
+    const char* instance_ext[] = {"VK_KHR_surface", "VK_KHR_win32_surface"};
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = 2;
+    ici.ppEnabledExtensionNames = instance_ext;
+    VkResult r = create_instance(&ici, nullptr, &b.instance);
+    if (r != VK_SUCCESS) {
+        fail("vkCreateInstance with surface extensions", r);
+        ici.enabledExtensionCount = 0;
+        r = create_instance(&ici, nullptr, &b.instance);
+        if (r != VK_SUCCESS) {
+            fail("vkCreateInstance", r);
+            return false;
+        }
+    }
+
+    auto enum_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gip(b.instance, "vkEnumeratePhysicalDevices"));
+    auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gip(b.instance, "vkGetPhysicalDeviceProperties"));
+    auto get_families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        gip(b.instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    auto get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        gip(b.instance, "vkGetPhysicalDeviceFeatures2"));
+    auto enum_dev_ext = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        gip(b.instance, "vkEnumerateDeviceExtensionProperties"));
+    auto create_device = reinterpret_cast<PFN_vkCreateDevice>(gip(b.instance, "vkCreateDevice"));
+    b.get_device_proc =
+        reinterpret_cast<PFN_vkGetDeviceProcAddr>(gip(b.instance, "vkGetDeviceProcAddr"));
+    if (!enum_devices || !get_props || !get_families || !get_features2 || !enum_dev_ext ||
+        !create_device || !b.get_device_proc) {
+        rt::Line().str("d3d12_xs.dll: vulkan: instance entry points missing").emit();
+        return false;
+    }
+
+    VkPhysicalDevice devices[16];
+    uint32_t count = 16;
+    r = enum_devices(b.instance, &count, devices);
+    if (r < 0 || count == 0) {
+        fail("vkEnumeratePhysicalDevices", r);
+        return false;
+    }
+    // Prefer a discrete GPU (the RTX 4060 on the target machine), else the first device.
+    uint32_t pick = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        VkPhysicalDeviceProperties p{};
+        get_props(devices[i], &p);
+        rt::Line()
+            .str("d3d12_xs.dll: vulkan: device ")
+            .dec(i)
+            .str(" \"")
+            .str(p.deviceName)
+            .str("\"")
+            .kv("type", p.deviceType)
+            .kv("api", p.apiVersion)
+            .kv("driver", p.driverVersion)
+            .emit();
+        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            pick = i;
+            break;
+        }
+    }
+    b.physical = devices[pick];
+
+    VkQueueFamilyProperties families[32];
+    uint32_t nf = 32;
+    get_families(b.physical, &nf, families);
+    bool found = false;
+    for (uint32_t i = 0; i < nf && !found; ++i) {
+        const VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        if ((families[i].queueFlags & need) == need) {
+            b.queue_family = i;
+            found = true;
+        }
+    }
+    if (!found) {
+        rt::Line().str("d3d12_xs.dll: vulkan: no graphics+compute queue family").emit();
+        return false;
+    }
+
+    VkPhysicalDeviceVulkan12Features f12{};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &f12;
+    get_features2(b.physical, &f2);
+    b.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
+    b.buffer_device_address = f12.bufferDeviceAddress == VK_TRUE;
+    VkPhysicalDeviceVulkan12Features enable12{};
+    enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    enable12.timelineSemaphore = f12.timelineSemaphore;
+    enable12.bufferDeviceAddress = f12.bufferDeviceAddress;
+    VkPhysicalDeviceFeatures2 enable2{};
+    enable2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    enable2.pNext = &enable12;
+
+    b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
+    const char* device_ext[] = {"VK_KHR_swapchain"};
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = b.queue_family;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &priority;
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = &enable2;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = b.swapchain ? 1 : 0;
+    dci.ppEnabledExtensionNames = device_ext;
+    r = create_device(b.physical, &dci, nullptr, &b.device);
+    if (r != VK_SUCCESS) {
+        fail("vkCreateDevice", r);
+        return false;
+    }
+    auto get_queue =
+        reinterpret_cast<PFN_vkGetDeviceQueue>(b.get_device_proc(b.device, "vkGetDeviceQueue"));
+    if (get_queue == nullptr)
+        return false;
+    get_queue(b.device, b.queue_family, 0, &b.queue);
+    rt::Line()
+        .str("d3d12_xs.dll: vulkan: ready")
+        .kv("device", pick)
+        .kv("queue_family", b.queue_family)
+        .kv("timeline", b.timeline_semaphore)
+        .kv("bda", b.buffer_device_address)
+        .kv("swapchain", b.swapchain)
+        .emit();
+    auto dp = [&](const char* name) {
+        return b.get_device_proc(b.device, name);
+    };
+    b.create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(dp("vkCreateSemaphore"));
+    b.destroy_semaphore = reinterpret_cast<PFN_vkDestroySemaphore>(dp("vkDestroySemaphore"));
+    b.get_semaphore_counter =
+        reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(dp("vkGetSemaphoreCounterValue"));
+    b.signal_semaphore = reinterpret_cast<PFN_vkSignalSemaphore>(dp("vkSignalSemaphore"));
+    b.wait_semaphores = reinterpret_cast<PFN_vkWaitSemaphores>(dp("vkWaitSemaphores"));
+    b.create_command_pool = reinterpret_cast<PFN_vkCreateCommandPool>(dp("vkCreateCommandPool"));
+    b.destroy_command_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(dp("vkDestroyCommandPool"));
+    b.reset_command_pool = reinterpret_cast<PFN_vkResetCommandPool>(dp("vkResetCommandPool"));
+#define LOAD(field, type, name) b.field = reinterpret_cast<type>(dp(name))
+    LOAD(allocate_command_buffers, PFN_vkAllocateCommandBuffers, "vkAllocateCommandBuffers");
+    LOAD(free_command_buffers, PFN_vkFreeCommandBuffers, "vkFreeCommandBuffers");
+    LOAD(begin_command_buffer, PFN_vkBeginCommandBuffer, "vkBeginCommandBuffer");
+    LOAD(end_command_buffer, PFN_vkEndCommandBuffer, "vkEndCommandBuffer");
+    LOAD(reset_command_buffer, PFN_vkResetCommandBuffer, "vkResetCommandBuffer");
+    LOAD(cmd_pipeline_barrier, PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier");
+#undef LOAD
+    if (!b.allocate_command_buffers || !b.free_command_buffers || !b.begin_command_buffer ||
+        !b.end_command_buffer || !b.reset_command_buffer || !b.cmd_pipeline_barrier) {
+        rt::Line().str("d3d12_xs.dll: vulkan: command buffer entry points missing").emit();
+        return false;
+    }
+    if (!b.create_semaphore || !b.destroy_semaphore || !b.get_semaphore_counter ||
+        !b.signal_semaphore || !b.wait_semaphores || !b.create_command_pool ||
+        !b.destroy_command_pool || !b.reset_command_pool) {
+        rt::Line().str("d3d12_xs.dll: vulkan: device entry points missing").emit();
+        return false;
+    }
+    b.ready = true;
+    return true;
+}
+
+} // namespace
+
+bool init() {
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_state == 0)
+        g_state = create() ? 1 : 2;
+    const bool ok = g_state == 1;
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
+}
+
+const Backend& get() {
+    return g_backend;
+}
+
+} // namespace vkb

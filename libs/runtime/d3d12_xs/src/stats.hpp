@@ -1,0 +1,25 @@
+// Counters for synchronization and submission (ADR-0003): how often the layer records
+// barriers, creates and closes lists, and waits on fences. Printed once at process detach
+// (also when a diagnostic stub ends the process), so every boot reports them.
+#pragma once
+
+#include <stdint.h>
+
+namespace d3d::stats {
+
+enum Counter : unsigned {
+    kListsCreated,
+    kListsClosed,
+    kConsoleSyncs,    // slots 131/132
+    kFullBarriers,    // vkCmdPipelineBarrier ALL -> ALL recorded
+    kFenceSignalsCpu, // ID3D12Fence::Signal
+    kFenceWaitsBlocking,
+    kFenceWaitThreads, // SetEventOnCompletion that needed a waiter thread
+    kQueueSubmits,     // vkQueueSubmit calls (none yet)
+    kCount
+};
+
+void add(Counter c, uint64_t n = 1);
+void print_summary();
+
+} // namespace d3d::stats

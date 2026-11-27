@@ -1,0 +1,7 @@
+i1 GameInput.dll loaded from the program directory observed=1 expected=1 ok
+i2 GameInputCreate succeeds observed=1 expected=1 ok
+i3 RegisterDeviceCallback (gamepad, connected, blocking) observed=1 expected=1 ok
+i3 no device enumerated observed=1 expected=1 ok
+i4 invalid enumeration kind is E_INVALIDARG observed=1 expected=1 ok
+i4 null token is E_POINTER observed=1 expected=1 ok
+result PASS

@@ -1,0 +1,34 @@
+kernelbase VirtualAlloc2 MapViewOfFile3 UnmapViewOfFile2 resolved
+p1 placeholder of 4 pages reserved observed=1 expected=1 ok
+p1 state is reserved observed=1 expected=1 ok
+p2 section of 2 pages created observed=1 expected=1 ok
+p3 page 0 split from the placeholder observed=1 expected=1 ok
+p3 section page 0 replaces placeholder page 0 observed=1 expected=1 ok
+p3 view is committed and mapped observed=1 expected=1 ok
+p3 neighbour page stays reserved observed=1 expected=1 ok
+p4 page 1 split from the placeholder observed=1 expected=1 ok
+p4 section page 0 also shown at page 1 observed=1 expected=1 ok
+p4 alias reads what page 0 wrote observed=1 expected=1 ok
+p4 page 0 reads what the alias wrote observed=1 expected=1 ok
+p5 page 0 unmapped back to a placeholder observed=1 expected=1 ok
+p5 page 0 is reserved again observed=1 expected=1 ok
+p5 alias keeps the contents observed=1 expected=1 ok
+p6 section page 1 maps over page 0 observed=1 expected=1 ok
+p6 fresh section page reads zero observed=1 expected=1 ok
+p7 page 0 unmapped observed=1 expected=1 ok
+p7 page 1 unmapped observed=1 expected=1 ok
+p7 pages 0-1 coalesced observed=1 expected=1 ok
+p7 one view of 2 pages fills the joined placeholder observed=1 expected=1 ok
+p7 page 0 of the 2-page view shows section page 0 observed=1 expected=1 ok
+p7 2-page view unmapped observed=1 expected=1 ok
+p8 placeholder 0-1 released observed=1 expected=1 ok
+p8 placeholder 2-3 released observed=1 expected=1 ok
+p8 section closed observed=1 expected=1 ok
+n1 plain reservation and section observed=1 expected=1 ok
+n1 replacement of a plain reservation refused observed=1 expected=1 ok
+a1 24 GiB placeholder inside [4 GiB, 2^40) observed=1 expected=1 ok
+a1 released observed=1 expected=1 ok
+a2 8 commits of 8 MiB granted observed=1 expected=1 ok
+a2 all 2 MiB aligned inside the window observed=1 expected=1 ok
+a3 256 MiB reservation below 4 GiB observed=1 expected=1 ok
+result PASS

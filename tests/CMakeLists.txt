@@ -1,0 +1,77 @@
+find_package(doctest CONFIG QUIET)
+if(doctest_FOUND)
+    set(HARNESS_DOCTEST doctest::doctest)
+else()
+    find_path(DOCTEST_INCLUDE_DIR doctest/doctest.h)
+    if(NOT DOCTEST_INCLUDE_DIR)
+        message(FATAL_ERROR
+            "doctest not found. Install it with: sudo apt install doctest-dev "
+            "(or configure with -DHARNESS_BUILD_TESTS=OFF)")
+    endif()
+    add_library(harness_doctest INTERFACE)
+    target_include_directories(harness_doctest SYSTEM INTERFACE "${DOCTEST_INCLUDE_DIR}")
+    set(HARNESS_DOCTEST harness_doctest)
+endif()
+
+add_executable(harness_tests
+    test_main.cpp
+    test_json.cpp
+    test_stats.cpp
+    test_sysfs.cpp
+    test_pcie.cpp
+    test_process.cpp
+    test_record.cpp
+    test_topology.cpp
+    test_pe.cpp
+    test_xmem.cpp
+    test_runtime_guid.cpp)
+
+include(${CMAKE_SOURCE_DIR}/cmake/PeFixtures.cmake)
+set(HARNESS_PE_WINE "" CACHE FILEPATH "Wine x64 runner for the PE reference runtime tests")
+include(${CMAKE_SOURCE_DIR}/cmake/RuntimeFixtures.cmake)
+
+target_link_libraries(harness_tests PRIVATE harness_common topology_core inspector_core
+                      harness_loader harness_options xmem_headers runtime_common_headers
+                      ${HARNESS_DOCTEST})
+target_compile_definitions(harness_tests PRIVATE
+    HARNESS_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+    HARNESS_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/tmp"
+    HARNESS_PE_FIXTURES="${HARNESS_PE_FIXTURE_DIR}")
+add_dependencies(harness_tests pe_fixtures)
+
+add_test(NAME harness_tests COMMAND harness_tests)
+
+if(HARNESS_PE_WINE)
+    add_test(NAME pe_runtime_layout COMMAND "${HARNESS_PE_WINE}" layout-probe.exe)
+    set_tests_properties(pe_runtime_layout PROPERTIES
+        WORKING_DIRECTORY "${HARNESS_PE_FIXTURE_DIR}/runtime"
+        ENVIRONMENT "WINEPREFIX=${CMAKE_BINARY_DIR}/pe-test-prefix;WINEDEBUG=-all;WINEDLLOVERRIDES=winemenubuilder.exe=d"
+        RESOURCE_LOCK wineprefix TIMEOUT 120)
+endif()
+
+# Independent cross-check of the PE inventory against llvm-readobj on the fixtures.
+find_package(Python3 COMPONENTS Interpreter)
+if(HARNESS_LLVM_READOBJ AND Python3_Interpreter_FOUND)
+    add_test(NAME pe_readobj_crosscheck
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/analysis/compare_pe_readobj.py"
+                     --inspector $<TARGET_FILE:executable-inspector>
+                     --readobj "${HARNESS_LLVM_READOBJ}"
+                     "${HARNESS_PE_FIXTURE_DIR}/fixexe.exe"
+                     "${HARNESS_PE_FIXTURE_DIR}/fixlib.dll"
+                     "${HARNESS_PE_FIXTURE_DIR}/fixaux.dll")
+    # Corrupted images must be rejected without crashes or sanitizer reports (bounds check;
+    # most informative in the ci-sanitize preset).
+    add_test(NAME pe_inspector_mutation_fuzz
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tests/scripts/mutate_pe.py"
+                     --inspector $<TARGET_FILE:executable-inspector> --count 500
+                     --keep-dir "${CMAKE_BINARY_DIR}/fuzz-failures"
+                     "${HARNESS_PE_FIXTURE_DIR}/fixexe.exe" "${HARNESS_PE_FIXTURE_DIR}/fixlib.dll")
+else()
+    message(WARNING "llvm-readobj or python3 not found: pe_readobj_crosscheck is not registered")
+endif()
+
+# Read-only sandbox and console drive mapping used to run the title (scripts/).
+add_test(NAME scripts_ro_exec
+         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_ro_exec.sh" "${CMAKE_SOURCE_DIR}"
+                 "${CMAKE_CURRENT_BINARY_DIR}/tmp/ro-exec")
+set_tests_properties(scripts_ro_exec PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)

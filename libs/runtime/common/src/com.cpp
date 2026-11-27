@@ -1,0 +1,102 @@
+// Diagnostic vtables for the runtime DLLs' COM-style objects (see rt/com.hpp).
+#include <rt/com.hpp>
+
+namespace rt::com {
+namespace {
+
+#ifndef RT_DLL_NAME
+#error "RT_DLL_NAME must name the DLL (set by harness_runtime_dll)"
+#endif
+
+[[noreturn]] void missing_slot(const Object* self, unsigned slot, void* caller, uint64_t a,
+                               uint64_t b, uint64_t c) {
+    // `this` is the title's first argument: it is not always one of our objects (a method may
+    // be called with another pointer), so the object's fields are read only after the magic
+    // matches. The DLL name is a compile-time constant.
+    const bool ours = self != nullptr && self->magic == kObjectMagic;
+    rt::Line()
+        .str("harness-stub: " RT_DLL_NAME "!")
+        .str(ours ? self->name : "(this is not one of our objects)")
+        .str("[slot ")
+        .dec(slot)
+        .str(" offset ")
+        .hex(slot * 8)
+        .str("] called (unimplemented), return address ")
+        .hex(reinterpret_cast<uint64_t>(caller))
+        .str(", this=")
+        .hex(reinterpret_cast<uint64_t>(self))
+        .str(" rdx=")
+        .hex(a)
+        .str(" r8=")
+        .hex(b)
+        .str(" r9=")
+        .hex(c)
+        .emit();
+    ExitProcess(rt::kStubExitCode);
+}
+
+template <unsigned Slot>
+uint64_t missing(const Object* self, uint64_t a, uint64_t b, uint64_t c) {
+    missing_slot(self, Slot, __builtin_return_address(0), a, b, c);
+}
+
+using Fn = uint64_t (*)(const Object*, uint64_t, uint64_t, uint64_t);
+template <class T, T... I>
+struct Table {
+    static constexpr Fn fns[] = {&missing<I>...};
+};
+using Missing = __make_integer_seq<Table, unsigned, kSlots>;
+
+HRESULT query_interface(const Object* self, const void* iid, void** out) {
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    const bool known =
+        iid != nullptr && (same(iid, kIUnknown) || (self->iid != nullptr && same(iid, *self->iid)));
+    rt::Line l;
+    l.str(self->dll).str(": ").str(self->name).str(".QueryInterface iid=").guid(iid);
+    l.str(known ? " -> self" : " -> E_NOINTERFACE").emit();
+    if (!known)
+        return kNoInterface;
+    *out = const_cast<Object*>(self);
+    return kOk;
+}
+
+// The objects are static: AddRef and Release do not count.
+uint32_t add_ref(const Object*) {
+    return 1;
+}
+
+} // namespace
+
+void init_vtable(void** vt) {
+    for (unsigned i = 0; i < kSlots; ++i)
+        vt[i] = reinterpret_cast<void*>(Missing::fns[i]);
+    vt[0] = reinterpret_cast<void*>(&query_interface);
+    vt[1] = reinterpret_cast<void*>(&add_ref);
+    vt[2] = reinterpret_cast<void*>(&add_ref);
+}
+
+void log_call(const Object* self, unsigned slot, const char* method, uint64_t* counter,
+              void* caller, uint64_t a, uint64_t b, uint64_t c) {
+    const uint64_t n = rt::bump(counter);
+    if (!rt::should_log(n, 32))
+        return;
+    rt::Line()
+        .str(self->dll)
+        .str(": ")
+        .str(self->name)
+        .str("[")
+        .dec(slot)
+        .str("] ")
+        .str(method)
+        .str(" #")
+        .dec(n)
+        .kv("a", a)
+        .kv("b", b)
+        .kv("c", c)
+        .kv("caller", reinterpret_cast<uint64_t>(caller))
+        .emit();
+}
+
+} // namespace rt::com

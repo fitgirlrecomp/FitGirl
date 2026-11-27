@@ -1,0 +1,6 @@
+main initial observed=11 expected=11 ok
+pre-existing thread initial observed=11 expected=11 ok
+pre-existing thread reread observed=41 expected=41 ok
+new thread initial observed=11 expected=11 ok
+main final observed=11 expected=11 ok
+result PASS

@@ -1,0 +1,11 @@
+d1 XCRDAPI.dll loaded, DStorageGetFactory resolved observed=1 expected=1 ok
+d2 factory for the title's interface id observed=1 expected=1 ok
+d2 null out pointer is E_POINTER observed=1 expected=1 ok
+d3 SetStagingBufferSize(32 MiB) observed=1 expected=1 ok
+d3 SetStagingBufferSize(0) is E_INVALIDARG observed=1 expected=1 ok
+d4 OpenFile(own executable) observed=1 expected=1 ok
+d4 AddRef -> 2 observed=1 expected=1 ok
+d4 Release -> 1 observed=1 expected=1 ok
+d4 Release -> 0 (closes) observed=1 expected=1 ok
+d5 OpenFile(missing) is HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) observed=1 expected=1 ok
+result PASS

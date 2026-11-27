@@ -1,0 +1,163 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "HARNESS_PRESET": "${presetName}"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug (-O0 -g, libstdc++ assertions)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (-O3 -DNDEBUG) — measurement builds",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "release-with-asserts",
+      "displayName": "RelWithAsserts (-O2 -g, asserts and libstdc++ assertions kept)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithAsserts"
+      }
+    },
+    {
+      "name": "ci",
+      "hidden": true,
+      "cacheVariables": {
+        "HARNESS_WERROR": "ON"
+      }
+    },
+    {
+      "name": "ci-debug",
+      "inherits": [
+        "debug",
+        "ci"
+      ]
+    },
+    {
+      "name": "ci-release",
+      "inherits": [
+        "release",
+        "ci"
+      ]
+    },
+    {
+      "name": "ci-release-with-asserts",
+      "inherits": [
+        "release-with-asserts",
+        "ci"
+      ]
+    },
+    {
+      "name": "ci-sanitize",
+      "displayName": "Debug with ASan + UBSan (CI)",
+      "inherits": [
+        "debug",
+        "ci"
+      ],
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "release-with-asserts",
+      "configurePreset": "release-with-asserts"
+    },
+    {
+      "name": "ci-debug",
+      "configurePreset": "ci-debug"
+    },
+    {
+      "name": "ci-release",
+      "configurePreset": "ci-release"
+    },
+    {
+      "name": "ci-release-with-asserts",
+      "configurePreset": "ci-release-with-asserts"
+    },
+    {
+      "name": "ci-sanitize",
+      "configurePreset": "ci-sanitize"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "configurePreset": "release"
+    },
+    {
+      "name": "release-with-asserts",
+      "inherits": "base",
+      "configurePreset": "release-with-asserts"
+    },
+    {
+      "name": "ci-debug",
+      "inherits": "base",
+      "configurePreset": "ci-debug"
+    },
+    {
+      "name": "ci-release",
+      "inherits": "base",
+      "configurePreset": "ci-release"
+    },
+    {
+      "name": "ci-release-with-asserts",
+      "inherits": "base",
+      "configurePreset": "ci-release-with-asserts"
+    },
+    {
+      "name": "ci-sanitize",
+      "inherits": "base",
+      "configurePreset": "ci-sanitize",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=0",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    }
+  ]
+}

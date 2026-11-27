@@ -1,0 +1,19 @@
+# d3d12_xs.dll, the console's Direct3D 12 (see src/d3d12_xs.cpp).   runtime/d3d12_xs/d3d12_xs.dll
+set(_d3_args
+                    SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12_xs.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/fence.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/allocator.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/commandlist.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/resource.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/descriptor_heap.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.cpp"
+                            "${HARNESS_RUNTIME_COMMON}/src/com.cpp"
+                    INCLUDES "${HARNESS_RUNTIME_VK_INCLUDE}"
+                    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
+                    DEF "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_xs.def")
+harness_runtime_dll(d3d12_xs d3d12_xs ${_d3_args})
+# Negative control for the validation-layer test: records a barrier into a closed list.
+harness_runtime_dll(d3d12_xs d3d12_xs-fault ${_d3_args} DEFINES -DD3D_FAULT_BARRIER_ON_CLOSED_LIST)
+add_custom_target(d3d12_xs_dll ALL DEPENDS "${CMAKE_BINARY_DIR}/runtime/d3d12_xs/d3d12_xs.dll"
+                  "${CMAKE_BINARY_DIR}/runtime/d3d12_xs-fault/d3d12_xs.dll")
+add_dependencies(d3d12_xs_dll runtime_import_libs)

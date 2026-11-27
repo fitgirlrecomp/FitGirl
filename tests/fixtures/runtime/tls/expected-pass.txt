@@ -1,0 +1,8 @@
+main initial observed=11 expected=11 ok
+A initial observed=11 expected=11 ok
+B initial observed=11 expected=11 ok
+A reread observed=21 expected=21 ok
+B reread observed=31 expected=31 ok
+C initial observed=11 expected=11 ok
+main final observed=11 expected=11 ok
+result PASS

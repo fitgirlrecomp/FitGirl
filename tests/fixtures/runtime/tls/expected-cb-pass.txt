@@ -1,0 +1,9 @@
+process attach callbacks observed=1 expected=1 ok
+callback ran before entry point observed=1 expected=1 ok
+worker initial observed=11 expected=11 ok
+worker reread observed=99 expected=99 ok
+thread attach callbacks for the worker observed=1 expected=1 ok
+thread detach callbacks for the worker observed=1 expected=1 ok
+attach callbacks that saw TLS != 11 observed=0 expected=0 ok
+main value observed=11 expected=11 ok
+result PASS
