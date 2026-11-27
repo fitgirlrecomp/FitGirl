@@ -18,3 +18,7 @@ EXPORTS
     GetModuleHandleW
     GetModuleFileNameW
     VirtualAlloc
+    CreateFileW
+    ReadFile
+    GetFileSizeEx
+    GetCommandLineW

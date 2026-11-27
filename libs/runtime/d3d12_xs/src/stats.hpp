@@ -20,6 +20,9 @@ enum Counter : unsigned {
     kViewsAtAddress,   // console slot 70 views (canonical only, no guest encoding)
     kViewsBuffer,      // SRV/UAV of a buffer resource (canonical only, no guest encoding)
     kViewsTexture,     // SRV/UAV of a texture resource (canonical only, no guest encoding)
+    kShadersTranslated, // pipeline shaders translated by xshader.dll
+    kShadersFailed,     // ... that it rejected
+    kShaderTranslateUs, // total translation time, microseconds
     kCount
 };
 

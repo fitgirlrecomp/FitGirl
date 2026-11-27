@@ -30,3 +30,5 @@ EXPORTS
     CreateThread
     SetEvent
     WaitForSingleObject
+    QueryPerformanceCounter
+    QueryPerformanceFrequency

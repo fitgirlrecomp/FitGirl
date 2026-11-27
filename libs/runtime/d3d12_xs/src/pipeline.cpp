@@ -6,9 +6,12 @@
 // slot 62(this, &desc, 0, 0, IID_ID3D12PipelineState, out) -> HRESULT. The two zero arguments
 // have no known meaning yet (logged when not zero).
 //
-// Status: the pipeline object records the desc and keeps a copy of the shader bytecode.
-// Translation of console shaders to SPIR-V is not implemented, so the pipeline cannot run:
-// whatever tries to execute it must stop with a diagnostic (no dispatch path uses it yet).
+// Status: the pipeline object records the desc and keeps a copy of the shader bytecode. When
+// xshader.dll (libs/shader built with MinGW-w64, ADR-0004) is beside this DLL, the bytecode is
+// translated to SPIR-V at creation and the result kept; the translation uses the evaluation
+// binding model, not yet a mapping of the root signature, so no VkPipeline is built and the
+// pipeline still cannot run: whatever tries to execute it must stop with a diagnostic (no
+// dispatch path uses it yet). Without xshader.dll, nothing is translated (logged once).
 // Deferring the work to first use is what drivers do with pipeline compilation; it lets the
 // boot continue and shows every shader the title creates.
 //
@@ -20,6 +23,7 @@
 #include <rt/guid.hpp>
 
 #include "objects.hpp"
+#include "stats.hpp"
 
 extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
@@ -30,6 +34,10 @@ __declspec(dllimport) rt::HANDLE CreateFileW(const wchar_t*, rt::DWORD, rt::DWOR
                                              rt::DWORD, rt::DWORD, rt::HANDLE);
 __declspec(dllimport) rt::BOOL WriteFile(rt::HANDLE, const void*, rt::DWORD, rt::DWORD*, void*);
 __declspec(dllimport) rt::BOOL CloseHandle(rt::HANDLE);
+__declspec(dllimport) void* LoadLibraryA(const char*);
+__declspec(dllimport) void* GetProcAddress(void*, const char*);
+__declspec(dllimport) rt::BOOL QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) rt::BOOL QueryPerformanceFrequency(int64_t*);
 }
 
 namespace d3d {
@@ -53,21 +61,116 @@ static_assert(sizeof(ComputeDesc) == 56);
 
 constinit void* g_vt_pipeline[kSlots] = {};
 
+// C ABI of xshader.dll (libs/shader/include/shader/shader_c.h, ABI version 1).
+struct XshResult {
+    uint32_t status, format;
+    const uint32_t* words;
+    uint64_t word_count;
+    const char* entry_point;
+    const char* message;
+};
+struct Xshader {
+    uint32_t (*abi_version)();
+    XshResult* (*translate)(const void*, uint64_t);
+    void (*release)(XshResult*);
+};
+
+// Loaded once; null when xshader.dll is absent or of another ABI version.
+const Xshader* xshader() {
+    static constinit Xshader api{};
+    static constinit int state = 0; // 0 unknown, 1 loaded, 2 absent
+    if (state == 0) {
+        void* dll = LoadLibraryA("xshader.dll");
+        if (dll != nullptr) {
+            api.abi_version = reinterpret_cast<uint32_t (*)()>(GetProcAddress(dll, "xsh_abi_version"));
+            api.translate =
+                reinterpret_cast<XshResult* (*)(const void*, uint64_t)>(GetProcAddress(dll, "xsh_translate"));
+            api.release = reinterpret_cast<void (*)(XshResult*)>(GetProcAddress(dll, "xsh_result_free"));
+        }
+        const bool ok = api.abi_version && api.translate && api.release && api.abi_version() == 1;
+        state = ok ? 1 : 2;
+        Line()
+            .str("d3d12_xs.dll: shader translator ")
+            .str(ok ? "xshader.dll (ABI 1) loaded" : "unavailable (xshader.dll missing or other ABI): shaders not translated")
+            .emit();
+    }
+    return state == 1 ? &api : nullptr;
+}
+
+struct Translation {
+    uint32_t status; // xsh_status, or ~0u when not attempted
+    uint32_t* words; // HeapAlloc'd copy, null unless status == 0
+    uint64_t word_count;
+};
+
+constinit uint64_t g_translated = 0, g_failed = 0;
+constinit int64_t g_translate_ticks = 0;
+
 struct Pipeline {
     Object header;
     uint32_t refs;
     ComputeDesc desc; // desc.cs points at `bytecode`
     uint64_t hash;
     uint8_t* bytecode; // copy, after the struct
+    Translation spirv;
 };
+
+Translation translate_shader(const uint8_t* code, uint64_t bytes, uint64_t hash) {
+    Translation t{~0u, nullptr, 0};
+    const Xshader* x = xshader();
+    if (x == nullptr)
+        return t;
+    int64_t t0 = 0, t1 = 0, freq = 1;
+    QueryPerformanceCounter(&t0);
+    XshResult* r = x->translate(code, bytes);
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&freq);
+    g_translate_ticks += t1 - t0;
+    if (r == nullptr) {
+        t.status = 4;
+        return t;
+    }
+    t.status = r->status;
+    if (r->status == 0) {
+        t.words = static_cast<uint32_t*>(HeapAlloc(GetProcessHeap(), 0, r->word_count * 4));
+        if (t.words != nullptr) {
+            __builtin_memcpy(t.words, r->words, r->word_count * 4);
+            t.word_count = r->word_count;
+        }
+        ++g_translated;
+    } else {
+        ++g_failed;
+    }
+    const uint64_t us = static_cast<uint64_t>((t1 - t0) * 1000000 / (freq != 0 ? freq : 1));
+    stats::add(r->status == 0 ? stats::kShadersTranslated : stats::kShadersFailed);
+    stats::add(stats::kShaderTranslateUs, us);
+    if (r->status != 0 || rt::should_log(g_translated, 8))
+        Line()
+            .str("d3d12_xs.dll: shader ")
+            .kv("hash", hash)
+            .str(r->status == 0 ? " translated" : " NOT translated")
+            .kv("status", r->status)
+            .kv("spirv_words", r->word_count)
+            .kv("us", us)
+            .kv("translated", g_translated)
+            .kv("failed", g_failed)
+            .str(r->status == 0 ? "" : " message=")
+            .str(r->status == 0 ? "" : r->message)
+            .emit();
+    x->release(r);
+    return t;
+}
 
 uint32_t pipeline_add_ref(Pipeline* p) {
     return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
 }
 uint32_t pipeline_release(Pipeline* p) {
     const uint32_t left = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
-    if (left == 0)
+    if (left == 0) {
+        if (p->spirv.words != nullptr)
+            HeapFree(GetProcessHeap(), 0, p->spirv.words);
         HeapFree(GetProcessHeap(), 0, p);
+    }
     return left;
 }
 HRESULT pipeline_get_device(Pipeline*, const void* riid, void** out) {
@@ -166,11 +269,13 @@ HRESULT create_compute_pipeline_x(const void* desc_in, uint64_t arg2, uint64_t a
                   1,
                   d,
                   hash,
-                  reinterpret_cast<uint8_t*>(p + 1)};
+                  reinterpret_cast<uint8_t*>(p + 1),
+                  Translation{~0u, nullptr, 0}};
     __builtin_memcpy(p->bytecode, code, d.cs_bytes);
     p->desc.cs = p->bytecode;
     p->desc.cached = nullptr;
     p->desc.cached_bytes = 0;
+    p->spirv = translate_shader(p->bytecode, d.cs_bytes, hash);
     *out = p;
     return kOk;
 }

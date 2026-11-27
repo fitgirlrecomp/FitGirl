@@ -72,10 +72,10 @@ index f36b0fe1..540e93d8 100644
    'opcodes/dxil/dxil_compute.cpp',
 diff --git a/opcodes/dxil/dxil_xbox.cpp b/opcodes/dxil/dxil_xbox.cpp
 new file mode 100644
-index 00000000..e21e4282
+index 00000000..0f19f27a
 --- /dev/null
 +++ b/opcodes/dxil/dxil_xbox.cpp
-@@ -0,0 +1,534 @@
+@@ -0,0 +1,542 @@
 +/* Copyright (c) 2026 The Xbox-on-Linux compatibility layer authors
 + *
 + * SPDX-License-Identifier: MIT
@@ -169,6 +169,10 @@ index 00000000..e21e4282
 +	return impl.builder().makeUintType(32);
 +}
 +
++// Callers create result types and constants in separate statements, never as sibling function
++// arguments: C++ leaves the evaluation order of arguments unspecified (GCC and Clang differ),
++// and the order in which types and constants are created decides their SPIR-V ids. Braced
++// initializer lists are evaluated left to right, so constants inside `ids` are fine.
 +spv::Id emit(Converter::Impl &impl, spv::Op op, spv::Id type, std::initializer_list<spv::Id> ids)
 +{
 +	auto *o = impl.allocate(op, type);
@@ -218,12 +222,13 @@ index 00000000..e21e4282
 +	spv::Id u32 = u32_type(impl);
 +	spv::Id lo = extract(impl, u32, mask, 0);
 +	spv::Id hi = extract(impl, u32, mask, 1);
-+	spv::Id is_hi = emit(impl, spv::OpUGreaterThanEqual, b.makeBoolType(), { lane, b.makeUintConstant(32) });
++	const spv::Id boolean = b.makeBoolType();
++	spv::Id is_hi = emit(impl, spv::OpUGreaterThanEqual, boolean, { lane, b.makeUintConstant(32) });
 +	spv::Id word = emit(impl, spv::OpSelect, u32, { is_hi, hi, lo });
 +	spv::Id shift = emit(impl, spv::OpBitwiseAnd, u32, { lane, b.makeUintConstant(31) });
 +	spv::Id bit = emit(impl, spv::OpShiftRightLogical, u32, { word, shift });
 +	bit = emit(impl, spv::OpBitwiseAnd, u32, { bit, b.makeUintConstant(1) });
-+	return emit(impl, spv::OpINotEqual, b.makeBoolType(), { bit, b.makeUintConstant(0) });
++	return emit(impl, spv::OpINotEqual, boolean, { bit, b.makeUintConstant(0) });
 +}
 +
 +// The single point where a guest GPU virtual address becomes a host device address.
@@ -239,8 +244,8 @@ index 00000000..e21e4282
 +	spv::Id addr = translate_address(impl, address);
 +	if (byte_offset)
 +		addr = emit(impl, spv::OpIAdd, u64, { addr, b.makeUint64Constant(byte_offset) });
-+	return emit(impl, spv::OpConvertUToPtr, b.makePointer(spv::StorageClassPhysicalStorageBuffer, element_type),
-+	            { addr });
++	const spv::Id pointer = b.makePointer(spv::StorageClassPhysicalStorageBuffer, element_type);
++	return emit(impl, spv::OpConvertUToPtr, pointer, { addr });
 +}
 +
 +spv::Id load_dword(Converter::Impl &impl, spv::Id address, uint32_t byte_offset)
@@ -430,8 +435,10 @@ index 00000000..e21e4282
 +	case Ballot64:
 +	{
 +		// (condition as i32) -> {lo, hi} mask of active lanes with the condition set. ISA + USE.
-+		spv::Id cond = emit(impl, spv::OpINotEqual, b.makeBoolType(), { operand(impl, inst, 1), b.makeUintConstant(0) });
-+		spv::Id ballot = emit(impl, spv::OpGroupNonUniformBallot, b.makeVectorType(u32, 4),
++		const spv::Id boolean = b.makeBoolType();
++		spv::Id cond = emit(impl, spv::OpINotEqual, boolean, { operand(impl, inst, 1), b.makeUintConstant(0) });
++		const spv::Id uvec4 = b.makeVectorType(u32, 4);
++		spv::Id ballot = emit(impl, spv::OpGroupNonUniformBallot, uvec4,
 +		                      { b.makeUintConstant(spv::ScopeSubgroup), cond });
 +		b.addCapability(spv::CapabilityGroupNonUniformBallot);
 +		auto *o = impl.allocate(spv::OpCompositeConstruct, inst);
@@ -582,7 +589,8 @@ index 00000000..e21e4282
 +		spv::Id inv = emit(impl, spv::OpISub, u32, { b.makeUintConstant(32), shift });
 +		inv = emit(impl, spv::OpBitwiseAnd, u32, { inv, b.makeUintConstant(31) });
 +		spv::Id high = emit(impl, spv::OpShiftLeftLogical, u32, { s0, inv });
-+		spv::Id zero_shift = emit(impl, spv::OpIEqual, b.makeBoolType(), { shift, b.makeUintConstant(0) });
++		const spv::Id boolean = b.makeBoolType();
++		spv::Id zero_shift = emit(impl, spv::OpIEqual, boolean, { shift, b.makeUintConstant(0) });
 +		high = emit(impl, spv::OpSelect, u32, { zero_shift, b.makeUintConstant(0), high });
 +		auto *o = impl.allocate(spv::OpBitwiseOr, inst);
 +		o->add_ids({ low, high });

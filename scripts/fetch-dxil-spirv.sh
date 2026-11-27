@@ -30,3 +30,13 @@ cmake -S "$DEST" -B "$DEST/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DDXIL_SPIRV_CLI=OFF > "$DEST/build-configure.log"
 cmake --build "$DEST/build" --target dxil-spirv-c-static
 echo "dxil-spirv $COMMIT (patched) built in $DEST/build"
+# Windows x64 build for the PE translator DLL (libs/shader/pe), when MinGW-w64 is installed.
+if command -v x86_64-w64-mingw32-g++-posix > /dev/null; then
+    cmake -S "$DEST" -B "$DEST/build-mingw" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$REPO/cmake/toolchain-mingw-w64.cmake" \
+        -DDXIL_SPIRV_CLI=OFF > "$DEST/build-mingw-configure.log"
+    cmake --build "$DEST/build-mingw" --target dxil-spirv-c-static
+    echo "dxil-spirv (patched) built for Windows x64 in $DEST/build-mingw"
+else
+    echo "x86_64-w64-mingw32-g++-posix not found: Windows build skipped (package g++-mingw-w64-x86-64)"
+fi

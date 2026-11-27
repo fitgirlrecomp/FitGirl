@@ -450,3 +450,38 @@ if(HARNESS_PE_WINE)
     set_tests_properties(wine_d3d12_xs_t4_control_no_copy_fails PROPERTIES
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+
+# --- xshader.dll (libs/shader/pe, MinGW-w64) called from freestanding clang PE code -------------
+if(HARNESS_HAVE_XSHADER_DLL)
+    set(_xs_out "${_rt_out}/xshader")
+    add_custom_command(
+        OUTPUT "${_xs_out}/xsh_test.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xs_out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_xs_out}/xshader.dll"
+        COMMAND ${_rt_cc} -o "${_xs_out}/xsh_test.exe" "${_rt_src}/xshader/xsh_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/xshader/xsh_test.c" "${_rt_src}/tls/common.h" "${_rt_out}/kernel32.lib"
+                "${HARNESS_XSHADER_DLL}" xshader_pe
+        COMMENT "Runtime fixture xshader/xsh_test.exe"
+        VERBATIM)
+    add_custom_target(xshader_fixtures ALL DEPENDS "${_xs_out}/xsh_test.exe")
+    add_test(NAME wine_xshader_abi
+             COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/xshader/expected-xsh-abi.txt"
+                     "${_xs_out}/xsh_test.exe")
+    set_tests_properties(wine_xshader_abi PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 300)
+    if(HARNESS_SHADER_CORPUS_DIR)
+        add_test(NAME wine_xshader_differential
+                 COMMAND "${CMAKE_SOURCE_DIR}/tests/runtime/run_xshader_diff.sh" "${_wine_prefix}"
+                         "${_xs_out}/xsh_test.exe" $<TARGET_FILE:shader-translate>
+                         "${HARNESS_SHADER_CORPUS_DIR}" "${CMAKE_BINARY_DIR}/tmp/xshader-diff")
+        set_tests_properties(wine_xshader_differential PROPERTIES SKIP_RETURN_CODE 77
+                             RESOURCE_LOCK wineprefix TIMEOUT 900)
+    endif()
+    if(HARNESS_PE_WINE)
+        set_tests_properties(wine_xshader_abi PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+        if(HARNESS_SHADER_CORPUS_DIR)
+            set_tests_properties(wine_xshader_differential PROPERTIES
+                                 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+        endif()
+    endif()
+endif()
