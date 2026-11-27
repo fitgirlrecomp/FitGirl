@@ -19,13 +19,14 @@
 //     scripts/wine-xbox-drives.sh), opened read-only and shared for reading. Failure returns
 //     HRESULT_FROM_WIN32 of the host error. The file object counts references; its last
 //     Release closes the handle. Close and GetHandle are also supported.
-//   - No queue or status array exists yet.
+//   - Queue operations and status markers are in queue.cpp.
 
 #include <stdint.h>
 
-#include "storage.hpp"
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
+
+#include "storage.hpp"
 
 extern "C" {
 __declspec(dllimport) void* CreateFileW(const wchar_t*, rt::DWORD, rt::DWORD, void*, rt::DWORD,
@@ -33,7 +34,8 @@ __declspec(dllimport) void* CreateFileW(const wchar_t*, rt::DWORD, rt::DWORD, vo
 __declspec(dllimport) rt::BOOL CloseHandle(void*);
 __declspec(dllimport) rt::DWORD GetLastError();
 __declspec(dllimport) void* GetCurrentProcess();
-__declspec(dllimport) rt::BOOL DuplicateHandle(void*, void*, void*, void**, rt::DWORD, rt::BOOL, rt::DWORD);
+__declspec(dllimport) rt::BOOL DuplicateHandle(void*, void*, void*, void**, rt::DWORD, rt::BOOL,
+                                               rt::DWORD);
 __declspec(dllimport) void SetLastError(rt::DWORD);
 }
 
@@ -49,16 +51,36 @@ constexpr rt::Guid kFileIid = rt::guid("43704f9f-27c6-4a9f-8815-d16527894df4");
 constinit void* g_vt_factory[kSlots] = {};
 constinit Object g_factory{g_vt_factory, "XCRDAPI.dll", "dstorage-factory", &kFactoryIid};
 
-// The staging buffer size, in bytes (0 until the title sets it).
-constinit uint32_t g_staging_bytes = 0;
+// Default staging budget for file decompression.
+constinit uint32_t g_staging_bytes = 32 * 1024 * 1024;
+
+static constinit void* config_lock = nullptr;
+static constinit size_t live_objects = 0;
+
+bool register_storage_object(bool needs_staging) {
+    AcquireSRWLockExclusive(&config_lock);
+    const bool allowed = !needs_staging || g_staging_bytes != 0;
+    if (allowed)
+        ++live_objects;
+    ReleaseSRWLockExclusive(&config_lock);
+    return allowed;
+}
+
+void unregister_storage_object() {
+    AcquireSRWLockExclusive(&config_lock);
+    --live_objects;
+    ReleaseSRWLockExclusive(&config_lock);
+}
 
 HRESULT set_staging_buffer_size(const Object* self, uint32_t bytes) {
     static constinit uint64_t calls = 0;
     log_call(self, 8, "SetStagingBufferSize", &calls, __builtin_return_address(0), bytes);
-    if (bytes == 0)
-        return kInvalidArg;
-    __atomic_store_n(&g_staging_bytes, bytes, __ATOMIC_RELAXED);
-    return kOk;
+    AcquireSRWLockExclusive(&config_lock);
+    const HRESULT hr = live_objects ? static_cast<HRESULT>(0x800700aa) : kOk; // ERROR_BUSY
+    if (hr == kOk)
+        g_staging_bytes = bytes;
+    ReleaseSRWLockExclusive(&config_lock);
+    return hr;
 }
 
 // ---- Files --------------------------------------------------------------------------------
@@ -69,8 +91,27 @@ HRESULT from_win32(DWORD error) {
     return error == 0 ? kOk : static_cast<HRESULT>((error & 0xffff) | 0x80070000);
 }
 
+bool begin_file_io(File* f) {
+    AcquireSRWLockExclusive(&f->lock);
+    const bool open = !f->closing;
+    if (open)
+        ++f->outstanding;
+    ReleaseSRWLockExclusive(&f->lock);
+    return open;
+}
+
+void end_file_io(File* f) {
+    AcquireSRWLockExclusive(&f->lock);
+    if (!--f->outstanding)
+        WakeAllConditionVariable(&f->drained);
+    ReleaseSRWLockExclusive(&f->lock);
+}
+
 void file_close(File* f) {
     AcquireSRWLockExclusive(&f->lock);
+    f->closing = true;
+    while (f->outstanding)
+        SleepConditionVariableSRW(&f->drained, &f->lock, 0xffffffff, 0);
     if (f->handle) {
         CloseHandle(f->handle);
         f->handle = nullptr;
@@ -83,7 +124,8 @@ void* file_get_handle(File* f) {
     DWORD error = 6; // ERROR_INVALID_HANDLE
     AcquireSRWLockExclusive(&f->lock);
     void* process = GetCurrentProcess();
-    if (f->handle && !DuplicateHandle(process, f->handle, process, &copy, 0, 0, 2 /* SAME_ACCESS */))
+    if (!f->closing &&
+        !DuplicateHandle(process, f->handle, process, &copy, 0, 0, 2 /* SAME_ACCESS */))
         error = GetLastError();
     ReleaseSRWLockExclusive(&f->lock);
     if (!copy) {
@@ -97,6 +139,7 @@ uint32_t file_release(File* f) {
     const uint32_t left = __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
         file_close(f);
+        unregister_storage_object();
         HeapFree(GetProcessHeap(), 0, f);
     }
     return left;
@@ -143,7 +186,9 @@ HRESULT open_file(const Object* self, const wchar_t* path, const void* iid, void
         CloseHandle(h);
         return kOutOfMemory;
     }
-    *f = File{{g_vt_file, "XCRDAPI.dll", "dstorage-file", &kFileIid}, h, 1, nullptr};
+    *f = File{
+        {g_vt_file, "XCRDAPI.dll", "dstorage-file", &kFileIid}, h, 1, nullptr, nullptr, 0, false};
+    register_storage_object(false);
     if (rt::should_log(n, 64))
         Line()
             .str("XCRDAPI.dll: OpenFile #")
@@ -160,6 +205,7 @@ HRESULT open_file(const Object* self, const wchar_t* path, const void* iid, void
 
 void setup() {
     init_vtable(g_vt_factory);
+    setup_queues(g_vt_factory);
     g_vt_factory[4] = reinterpret_cast<void*>(&open_file);
     g_vt_factory[8] = reinterpret_cast<void*>(&set_staging_buffer_size);
     init_vtable(g_vt_file);

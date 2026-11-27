@@ -1,0 +1,25 @@
+unknown queue IID cleared observed=1 expected=1 ok
+invalid queue capacity observed=1 expected=1 ok
+pending before submit with destination untouched observed=1 expected=1 ok
+descriptor snapshot and exact unaligned read observed=1 expected=1 ok
+64-bit offset beyond EOF observed=1 expected=1 ok
+short read is first error; guards intact observed=1 expected=1 ok
+size mismatch leaves destination unchanged observed=1 expected=1 ok
+unsupported BCPack reported observed=1 expected=1 ok
+explicit close drains submitted reads observed=1 expected=1 ok
+closed file request reports invalid handle observed=1 expected=1 ok
+tag cancellation preserves other read and retains file observed=1 expected=1 ok
+file zlib reference bytes and canaries observed=1 expected=1 ok
+zero staging excludes file queues observed=1 expected=1 ok
+63 entries below automatic submission threshold observed=1 expected=1 ok
+64th entry automatically submits both markers observed=1 expected=1 ok
+truncated zlib fails before publishing output observed=1 expected=1 ok
+bad zlib checksum observed=1 expected=1 ok
+trailing zlib data observed=1 expected=1 ok
+zlib output too large observed=1 expected=1 ok
+zlib output too short observed=1 expected=1 ok
+full queue holds producer observed=1 expected=1 ok
+submit wakes producer and marker completes observed=1 expected=1 ok
+close resolves unsubmitted marker observed=1 expected=1 ok
+all queued status references released observed=1 expected=1 ok
+result PASS

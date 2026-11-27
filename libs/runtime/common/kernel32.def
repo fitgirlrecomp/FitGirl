@@ -34,3 +34,7 @@ EXPORTS
     QueryPerformanceFrequency
     DuplicateHandle
     GetCurrentProcess
+    SleepConditionVariableSRW
+    WakeAllConditionVariable
+    LoadLibraryExW
+    RtlMoveMemory
