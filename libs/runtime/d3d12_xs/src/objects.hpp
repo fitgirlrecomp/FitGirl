@@ -80,6 +80,9 @@ void resource_setup();
 HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                                   uint32_t initial_state, const void* clear_value, const void* riid,
                                   void** out);
+// Console slot 74 (resource.cpp): registers title memory (`pages` 64 KiB pages at `address`,
+// mapped by xmem) with the device; writes a pool index to *out (as uint32_t).
+HRESULT register_memory_pool(uint64_t address, uint32_t pages, void* out, void* caller);
 // Console slot 127 (resource.cpp): a committed resource. The layer allocates its memory.
 HRESULT create_committed_resource(const uint32_t* heap_properties, uint32_t heap_flags,
                                   const ResourceDesc* desc, uint32_t initial_state,
@@ -156,6 +159,9 @@ HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, vo
 // CreateCommandSignature (command_signature.cpp).
 HRESULT create_command_signature(const void* desc, const void* root_signature, const void* riid,
                                  void** out, void* caller);
+
+// Console slot 86 (pipeline.cpp): pipeline from a D3D12_PIPELINE_STATE_STREAM_DESC.
+HRESULT create_pipeline_from_stream(const void* desc, const void* riid, void** out, void* caller);
 
 // Root signatures (rootsig.cpp).
 HRESULT serialize_versioned_root_signature(const void* desc, void** blob, void** error,

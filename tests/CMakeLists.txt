@@ -25,7 +25,8 @@ add_executable(harness_tests
     test_pe.cpp
     test_xmem.cpp
     test_runtime_guid.cpp
-    test_shader_container.cpp)
+    test_shader_container.cpp
+    test_texture_layout.cpp)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PeFixtures.cmake)
 set(HARNESS_PE_WINE "" CACHE FILEPATH "Wine x64 runner for the PE reference runtime tests")

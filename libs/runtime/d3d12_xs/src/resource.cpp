@@ -388,4 +388,41 @@ HRESULT create_committed_resource(const uint32_t* heap_properties, uint32_t heap
     return kOk;
 }
 
+// Console slot 74. The title allocates physical pages (XMemAllocatePhysicalPages, flags 0x380),
+// reserves and maps them (6.5 GB, 0x185c0 pages, at exe+0x141e6c22d..0x141e6c295), then calls
+// slot 74(address, page count, out) and keeps *out in a zeroed 16-byte global (0x1471bfcc8). The
+// shape matches registering a page pool with the GPU (memory later used by tiled or streamed
+// resources); the name and the meaning of *out are ASSUMED. Recorded: the range, for the GPU
+// virtual address scheme (ADR-0002); nothing is imported into Vulkan yet (E3b: about 100 ms per
+// GiB, done when the GPU first needs it). *out gets the pool's index as a uint32_t, which is
+// safe whether the field is 4 or 8 bytes wide (the global starts zeroed).
+constexpr uint32_t kMaxPools = 64;
+struct MemoryPool {
+    uint64_t address;
+    uint64_t pages;
+};
+constinit MemoryPool g_pools[kMaxPools] = {};
+constinit uint32_t g_pool_count = 0;
+
+HRESULT register_memory_pool(uint64_t address, uint32_t pages, void* out, void* caller) {
+    Line()
+        .str("d3d12_xs.dll: memory pool (slot 74)")
+        .kv("address", address)
+        .kv("pages", pages)
+        .kv("bytes", static_cast<uint64_t>(pages) * (64 << 10))
+        .kv("index", g_pool_count)
+        .kv("caller", reinterpret_cast<uint64_t>(caller))
+        .emit();
+    if (address == 0 || pages == 0 || (address & 0xffff) != 0)
+        return kInvalidArg;
+    if (g_pool_count == kMaxPools)
+        rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 74 (more than 64 pools)", caller, address,
+                 pages, 0, 0);
+    const uint32_t index = __atomic_fetch_add(&g_pool_count, 1, __ATOMIC_RELAXED);
+    g_pools[index] = MemoryPool{address, pages};
+    if (out != nullptr)
+        *static_cast<uint32_t*>(out) = index;
+    return kOk;
+}
+
 } // namespace d3d

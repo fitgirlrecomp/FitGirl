@@ -4,8 +4,11 @@
 // D3D12_QUERY_HEAP_DESC {Type, Count, NodeMask}. Types mapped:
 //   0 OCCLUSION                -> VK_QUERY_TYPE_OCCLUSION
 //   1 TIMESTAMP, 5 COPY_QUEUE_TIMESTAMP -> VK_QUERY_TYPE_TIMESTAMP
-// Other types (pipeline and stream-output statistics, video) stop with a diagnostic: pipeline
-// statistics need a device feature this layer does not enable yet.
+//   2 PIPELINE_STATISTICS     -> VK_QUERY_TYPE_PIPELINE_STATISTICS with all 11 counters; the
+//     D3D12_QUERY_DATA_PIPELINE_STATISTICS fields and VkQueryPipelineStatisticFlagBits come in
+//     the same order (IA vertices, IA primitives, VS, GS invocations, GS primitives, clipper
+//     invocations and primitives, PS, HS, DS, CS invocations). Needs pipelineStatisticsQuery.
+// Other types (stream-output statistics, video) stop with a diagnostic.
 // The heap is only created here; recording queries (BeginQuery, EndQuery, ResolveQueryData on
 // the command list) is not implemented yet.
 #include <rt/com.hpp>
@@ -84,6 +87,8 @@ HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, vo
         vk_type = VK_QUERY_TYPE_OCCLUSION;
     else if (type == 1 || type == 5)
         vk_type = VK_QUERY_TYPE_TIMESTAMP;
+    else if (type == 2 && vkb::get().pipeline_statistics)
+        vk_type = VK_QUERY_TYPE_PIPELINE_STATISTICS;
     else
         rt::stub("d3d12_xs.dll", "ID3D12Device::CreateQueryHeap(query type)", caller, type, count,
                  0, 0);
@@ -92,6 +97,8 @@ HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, vo
     ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     ci.queryType = vk_type;
     ci.queryCount = count;
+    if (vk_type == VK_QUERY_TYPE_PIPELINE_STATISTICS)
+        ci.pipelineStatistics = 0x7ff; // all 11 counters, D3D12 order
     VkQueryPool pool = VK_NULL_HANDLE;
     const VkResult vr = b.create_query_pool(b.device, &ci, nullptr, &pool);
     if (vr != VK_SUCCESS) {
