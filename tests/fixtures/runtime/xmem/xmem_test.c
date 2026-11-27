@@ -118,6 +118,27 @@ void start(void) {
                block && ((u64)block & 0xffff) == 0 && U32(block) == 0 && U32(block + 64 * MIB - 4) == 0);
     if (block) { U32(block + 64 * MIB - 4) = 7; XMemFreeDefault(block, 0x808000); }
     pass &= ok("x14 XMemFreeDefault releases the region", block && state_of(block) == 0x10000 /* MEM_FREE */);
+    /* x16 a run of consecutive pages is one view; replacing its middle page keeps the other
+       pages' contents (the view is split, its outer parts mapped again). */
+    {
+        u64 run[5];
+        u64 m = 5;
+        char* r = XMemVirtualAlloc(0, 4 * PAGE, 0x20402000u, 0x21, 0x04);
+        int ok16 = r && XMemAllocatePhysicalPages(0, &m, run) && m == 5 && XMemMapPhysicalPages(r, 4, run) == r;
+        pass &= ok("x16 4 consecutive pages mapped", ok16);
+        if (ok16) {
+            for (int i = 0; i < 4; ++i) U32(r + i * PAGE + 8) = 0x1000 + i;
+            U32(r + 1 * PAGE + PAGE - 4) = 0xBEEF;
+            pass &= ok("x16 page 4 replaces slot 2", XMemMapPhysicalPages(r + 2 * PAGE, 1, &run[4]) == r + 2 * PAGE);
+            pass &= ok("x16 slots 0, 1 and 3 keep their pages", U32(r + 8) == 0x1000 && U32(r + PAGE + 8) == 0x1001 &&
+                       U32(r + 2 * PAGE - 4) == 0xBEEF && U32(r + 3 * PAGE + 8) == 0x1003);
+            pass &= ok("x16 slot 2 shows page 4 (fresh, zero)", U32(r + 2 * PAGE + 8) == 0);
+            pass &= ok("x16 page 2 again at slot 2 still has its data", XMemMapPhysicalPages(r + 2 * PAGE, 1, &run[2]) == r + 2 * PAGE &&
+                       U32(r + 2 * PAGE + 8) == 0x1002);
+            pass &= ok("x16 unmapping the whole run", XMemMapPhysicalPages(r, 4, 0) == r && state_of(r + PAGE) != 0x1000);
+            pass &= ok("x16 pages freed", XMemFreePhysicalPages(5, run));
+        }
+    }
     unsigned* small = XMemAllocDefault(100, 0);
     pass &= ok("x15 XMemAllocDefault 100 bytes: zeroed", small && small[0] == 0 && small[24] == 0);
     if (small) XMemFreeDefault(small, 0);

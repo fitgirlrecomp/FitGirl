@@ -38,3 +38,15 @@ EXPORTS
     WakeAllConditionVariable
     LoadLibraryExW
     RtlMoveMemory
+    CreateToolhelp32Snapshot
+    Thread32First
+    Thread32Next
+    OpenThread
+    SuspendThread
+    ResumeThread
+    GetThreadContext
+    GetCurrentProcessId
+    GetCurrentThreadId
+    Sleep
+    RtlLookupFunctionEntry
+    RtlVirtualUnwind

@@ -28,6 +28,14 @@ check "original untouched" "$(cat "$tmp/ro/file")" original
 check "no file created" "$(ls "$tmp/ro/sub" | wc -l)" 0
 
 "$repo/scripts/ro-exec.sh" -- true 2>/dev/null; check "usage error without --ro" "$?" 64
+# No network by default (the title's crash reporter uploads minidumps): only loopback exists and
+# a connection to an outside address fails; --allow-network is the explicit opt-out.
+net=$("$repo/scripts/ro-exec.sh" --ro "$tmp/ro" -- sh -c 'ls /sys/class/net | tr "\n" " "' 2>/dev/null)
+check "only loopback inside" "$net" "lo "
+"$repo/scripts/ro-exec.sh" --ro "$tmp/ro" -- bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null
+check "outside connection fails" "$([ $? -ne 0 ] && echo failed)" failed
+net=$("$repo/scripts/ro-exec.sh" --allow-network --ro "$tmp/ro" -- sh -c 'ls /sys/class/net | wc -l' 2>/dev/null)
+check "--allow-network keeps the host network" "$([ "$net" -ge 1 ] && echo kept)" kept
 "$repo/scripts/wine-xbox-drives.sh" "$tmp/prefix" "g=$tmp/ro" "t=$tmp/rw" >/dev/null
 check "g: mapped" "$(readlink "$tmp/prefix/dosdevices/g:")" "$(cd "$tmp/ro" && pwd -P)"
 check "t: mapped" "$(readlink "$tmp/prefix/dosdevices/t:")" "$(cd "$tmp/rw" && pwd -P)"

@@ -18,6 +18,7 @@ struct Backend {
     uint32_t queue_family = 0;
     VkQueue queue = VK_NULL_HANDLE; // graphics + compute; D3D12 queues share it for now
     bool timeline_semaphore = false;
+    bool pipeline_statistics = false; // VkPhysicalDeviceFeatures::pipelineStatisticsQuery enabled
     bool buffer_device_address = false;
     bool swapchain = false;
     bool external_memory_host = false; // VK_EXT_external_memory_host enabled

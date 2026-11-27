@@ -1,0 +1,188 @@
+// xg_xs.dll: the console's texture memory layout library (XG). A system DLL on the console (not
+// in the package); the title imports XGSuggestSwizzleMode and XGCreateTextureComputer.
+//
+// XGSuggestSwizzleMode(const D3D12_RESOURCE_DESC* desc, uint32_t flags, uint32_t* layout) ->
+// HRESULT. Evidence: the title's resource-desc builder (exe+0x144ecc940) calls it with layout =
+// &desc->Layout (desc + 0x2c) and flags 0, and keeps the result in the desc it then passes to
+// the device; elsewhere it writes the console layout values 0x102 and 0x105 there itself, so
+// the values are console D3D12 texture layouts (0x100 + an AMD swizzle mode: ASSUMED).
+// Behaviour here (ASSUMED, temporary): the value the caller left in *layout is kept, or 0x102
+// when it is 0; nothing in the compatibility layer interprets the layout yet (host textures are
+// separate images). This must become consistent with XGCreateTextureComputer once the title
+// shows how it uses that (texture data placement), i.e. a real layout model (AMD addrlib).
+//
+// XGCreateTextureComputer(const D3D12_RESOURCE_DESC* desc, XGTextureAddressComputer** out) ->
+// HRESULT. The title (exe+0x1416f7100) creates one per texture it fills, then for every mip and
+// array slice calls method 8 (vtable +0x40) as
+//   (this, void* resource_memory, plane 0, subresource = mip + slice * mips, const void* src,
+//    uint32 src_row_pitch, uint32 x)
+// with linear source data; x is the source slice pitch (first call: row pitch 0x100, 0x80 rows,
+// x = 0x8000). Here the data is copied into the layer's linear layout (rt/texture_layout.hpp),
+// the layout d3d12_xs reads back, instead of the console's AMD tiling. Other methods are
+// diagnostic slots.
+#include <rt/com.hpp>
+#include <rt/diag.hpp>
+#include <rt/texture_layout.hpp>
+
+extern "C" {
+__declspec(dllimport) void* GetProcessHeap();
+__declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+__declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+}
+
+using rt::Line;
+using HRESULT = int32_t;
+
+namespace {
+
+struct ResourceDesc { // D3D12_RESOURCE_DESC, 56 bytes
+    uint32_t dimension;
+    uint64_t alignment;
+    uint64_t width;
+    uint32_t height;
+    uint16_t depth_or_array_size;
+    uint16_t mip_levels;
+    uint32_t format;
+    uint32_t sample_count;
+    uint32_t sample_quality;
+    uint32_t layout;
+    uint32_t flags;
+};
+static_assert(sizeof(ResourceDesc) == 56);
+
+constexpr HRESULT kOk = 0, kPointer = static_cast<HRESULT>(0x80004003),
+                  kInvalidArg = static_cast<HRESULT>(0x80070057),
+                  kOutOfMemory = static_cast<HRESULT>(0x8007000E);
+constexpr rt::Guid kComputerIid = rt::guid("00000000-0000-0000-0000-000000000000"); // unknown
+
+constinit void* g_vt_computer[rt::com::kSlots] = {};
+
+struct Computer {
+    rt::com::Object header;
+    uint32_t refs;
+    rt::TextureShape shape;
+};
+
+uint32_t computer_add_ref(Computer* c) {
+    return __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED);
+}
+uint32_t computer_release(Computer* c) {
+    const uint32_t left = __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+    if (left == 0)
+        HeapFree(GetProcessHeap(), 0, c);
+    return left;
+}
+
+// Method 8: copy one subresource of linear source data into the layer's layout.
+HRESULT computer_copy_into_subresource(Computer* c, void* memory, uint32_t plane, uint32_t subresource,
+                                       const void* src, uint32_t src_row_pitch, uint32_t x) {
+    rt::SubresourceLayout l{};
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    const bool ok = memory != nullptr && src != nullptr && plane == 0 &&
+                    rt::subresource_layout(c->shape, subresource, &l) && src_row_pitch >= l.row_bytes;
+    if (rt::should_log(n, 32) || !ok)
+        Line()
+            .str("xg_xs.dll: CopyIntoSubresource #")
+            .dec(n)
+            .kv("memory", reinterpret_cast<uint64_t>(memory))
+            .kv("plane", plane)
+            .kv("subresource", subresource)
+            .kv("src_row_pitch", src_row_pitch)
+            .kv("x", x)
+            .kv("rows", l.rows)
+            .kv("row_bytes", l.row_bytes)
+            .kv("depth", l.depth)
+            .kv("offset", l.offset)
+            .str(ok ? "" : " REFUSED")
+            .emit();
+    if (!ok)
+        return kInvalidArg;
+    // Source depth slices: x is used as the source slice pitch only when it can be one.
+    const uint64_t src_slice = l.depth > 1 && x >= uint64_t{src_row_pitch} * l.rows
+                                   ? x
+                                   : uint64_t{src_row_pitch} * l.rows;
+    auto* dst = static_cast<uint8_t*>(memory) + l.offset;
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (uint32_t z = 0; z < l.depth; ++z)
+        for (uint32_t y = 0; y < l.rows; ++y)
+            __builtin_memcpy(dst + z * l.slice_pitch + uint64_t{y} * l.row_pitch,
+                             s + z * src_slice + uint64_t{y} * src_row_pitch, l.row_bytes);
+    return kOk;
+}
+
+} // namespace
+
+extern "C" {
+
+rt::BOOL __stdcall _DllMainCRTStartup(void*, rt::DWORD, void*) {
+    return 1;
+}
+
+HRESULT XGSuggestSwizzleMode(const ResourceDesc* desc, uint32_t flags, uint32_t* layout) {
+    if (desc == nullptr || layout == nullptr)
+        return kPointer;
+    const uint32_t in = *layout;
+    if (in == 0)
+        *layout = 0x102;
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 32))
+        Line()
+            .str("xg_xs.dll: XGSuggestSwizzleMode")
+            .kv("dim", desc->dimension)
+            .kv("width", desc->width)
+            .kv("height", desc->height)
+            .kv("depth_or_array", desc->depth_or_array_size)
+            .kv("mips", desc->mip_levels)
+            .kv("format", desc->format)
+            .kv("samples", desc->sample_count)
+            .kv("desc_layout", desc->layout)
+            .kv("flags_in_desc", desc->flags)
+            .kv("flags", flags)
+            .kv("layout_in", in)
+            .kv("layout_out", *layout)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
+    return kOk;
+}
+
+HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
+    if (desc == nullptr || out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    const rt::TextureShape shape{desc->dimension, desc->width, desc->height, desc->depth_or_array_size,
+                                 desc->mip_levels, desc->format};
+    const uint64_t bytes = rt::layout_bytes(shape);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 32) || bytes == 0)
+        Line()
+            .str("xg_xs.dll: XGCreateTextureComputer #")
+            .dec(n)
+            .kv("dim", desc->dimension)
+            .kv("width", desc->width)
+            .kv("height", desc->height)
+            .kv("depth_or_array", desc->depth_or_array_size)
+            .kv("mips", desc->mip_levels)
+            .kv("format", desc->format)
+            .kv("layout", desc->layout)
+            .kv("linear_bytes", bytes)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
+    if (bytes == 0)
+        return kInvalidArg; // unknown format or not a texture
+    auto* c = static_cast<Computer*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Computer)));
+    if (c == nullptr)
+        return kOutOfMemory;
+    if (g_vt_computer[0] == nullptr) {
+        rt::com::init_vtable(g_vt_computer);
+        g_vt_computer[1] = reinterpret_cast<void*>(&computer_add_ref);
+        g_vt_computer[2] = reinterpret_cast<void*>(&computer_release);
+        g_vt_computer[8] = reinterpret_cast<void*>(&computer_copy_into_subresource);
+    }
+    *c = Computer{{g_vt_computer, "xg_xs.dll", "XGTextureAddressComputer", &kComputerIid}, 1, shape};
+    *out = c;
+    return kOk;
+}
+
+} // extern "C"
