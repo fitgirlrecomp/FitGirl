@@ -27,5 +27,12 @@ x12 32-bit commit below 4 GiB observed=1 expected=1 ok
 x13 reserving over an allocation fails with a host error observed=1 expected=1 ok
 x14 XMemAllocDefault 64 MiB: 64 KiB aligned, zeroed observed=1 expected=1 ok
 x14 XMemFreeDefault releases the region observed=1 expected=1 ok
+x16 4 consecutive pages mapped observed=1 expected=1 ok
+x16 page 4 replaces slot 2 observed=1 expected=1 ok
+x16 slots 0, 1 and 3 keep their pages observed=1 expected=1 ok
+x16 slot 2 shows page 4 (fresh, zero) observed=1 expected=1 ok
+x16 page 2 again at slot 2 still has its data observed=1 expected=1 ok
+x16 unmapping the whole run observed=1 expected=1 ok
+x16 pages freed observed=1 expected=1 ok
 x15 XMemAllocDefault 100 bytes: zeroed observed=1 expected=1 ok
 result PASS

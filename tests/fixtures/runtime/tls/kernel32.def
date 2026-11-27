@@ -22,3 +22,5 @@ EXPORTS
     ReadFile
     GetFileSizeEx
     GetCommandLineW
+    QueryPerformanceCounter
+    QueryPerformanceFrequency

@@ -37,6 +37,8 @@
 //   39 CreateQueryHeap(desc, riid, out): query.cpp (VkQueryPool; occlusion and timestamps).
 //   41 CreateCommandSignature(desc, root signature, riid, out): command_signature.cpp (desc
 //      recorded; ExecuteIndirect not implemented).
+//   24 CopyDescriptorsSimple(count, dest, src, heap type): views.cpp (guest bytes + canonical).
+//   61 console: sampler (console sampler desc, CPU handle): views.cpp (raw desc kept).
 //   62 console: compute pipeline (D3D12_COMPUTE_PIPELINE_STATE_DESC*, 0, 0, riid, out):
 //      pipeline.cpp. Desc and bytecode recorded; shaders are not translated (cannot run).
 //   70 console: SRV of memory described by (resource desc, view struct with the GPU address,
@@ -47,6 +49,7 @@
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
+#include <rt/hang_dump.hpp>
 
 #include "objects.hpp"
 #include "stats.hpp"
@@ -396,6 +399,18 @@ HRESULT device_create_command_signature(const Object* self, const void* desc,
                                          __builtin_return_address(0));
 }
 
+// Console slot 61: sampler (desc, CPU handle) (views.cpp).
+void device_create_sampler_x(const Object* self, const void* desc, uint64_t dest) {
+    (void)self;
+    d3d::create_sampler_x(desc, dest, __builtin_return_address(0));
+}
+// Slot 24: CopyDescriptorsSimple(count, dest start, src start, heap type) (views.cpp).
+void device_copy_descriptors_simple(const Object* self, uint32_t count, uint64_t dest,
+                                    uint64_t src, uint32_t heap_type) {
+    (void)self;
+    d3d::copy_descriptors_simple(count, dest, src, heap_type, __builtin_return_address(0));
+}
+
 HRESULT device_create_fence(const Object* self, uint64_t initial, uint32_t flags, const void* riid,
                             void** out) {
     static constinit uint64_t calls = 0;
@@ -450,6 +465,8 @@ void setup() {
     g_vt_device[39] = reinterpret_cast<void*>(&device_create_query_heap);
     g_vt_device[27] = reinterpret_cast<void*>(&device_committed_resource_public);
     g_vt_device[41] = reinterpret_cast<void*>(&device_create_command_signature);
+    g_vt_device[61] = reinterpret_cast<void*>(&device_create_sampler_x);
+    g_vt_device[24] = reinterpret_cast<void*>(&device_copy_descriptors_simple);
     d3d::heap_setup();
     d3d::resource_setup();
     g_vt_device[78] = reinterpret_cast<void*>(&set_frame_interval);
@@ -508,6 +525,7 @@ HRESULT D3D12XboxCreateDevice(void* adapter, const void* params, const void* rii
                  reinterpret_cast<uint64_t>(adapter), reinterpret_cast<uint64_t>(params),
                  reinterpret_cast<uint64_t>(riid), reinterpret_cast<uint64_t>(out));
     }
+    rt::start_hang_dump(); // RT_HANG_DUMP_SECONDS (diagnostics)
     if (!vkb::init()) {
         Line()
             .str("d3d12_xs.dll: D3D12XboxCreateDevice -> E_FAIL (Vulkan backend unavailable)")

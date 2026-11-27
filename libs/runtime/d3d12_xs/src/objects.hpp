@@ -108,6 +108,7 @@ enum class DescriptorKind : uint8_t {
     rtv = 9,            // CreateRenderTargetView(resource, desc)
     null_dsv = 10,      // CreateDepthStencilView(resource = null, desc)
     dsv = 11,           // CreateDepthStencilView(resource, desc)
+    sampler_x = 12,     // console slot 61: sampler from a console sampler desc (raw bytes kept)
 };
 struct CanonicalDescriptor {
     DescriptorKind kind;
@@ -170,6 +171,11 @@ void create_render_target_view(const void* resource, const void* desc, uint64_t 
                                void* caller);
 void create_depth_stencil_view(const void* resource, const void* desc, uint64_t dest,
                                void* caller);
+// Console slot 61 (views.cpp): sampler from the console sampler desc (layout not decoded).
+void create_sampler_x(const void* desc, uint64_t dest, void* caller);
+// CopyDescriptorsSimple (views.cpp): guest bytes and canonical entries of `count` slots.
+void copy_descriptors_simple(uint32_t count, uint64_t dest, uint64_t src, uint32_t heap_type,
+                             void* caller);
 // Console slot 70: (resource desc, view struct {SRV desc, u64 GPU address @+0x28, u32 @+0x3c},
 // dest).
 void create_srv_at_address(const ResourceDesc* resource_desc, const void* view, uint64_t dest,
