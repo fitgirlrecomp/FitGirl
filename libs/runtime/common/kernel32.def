@@ -32,3 +32,5 @@ EXPORTS
     WaitForSingleObject
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    DuplicateHandle
+    GetCurrentProcess

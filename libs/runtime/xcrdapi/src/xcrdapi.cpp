@@ -18,12 +18,12 @@
 //     (the console drives, such as G: for the package, are Wine dosdevices mapped by
 //     scripts/wine-xbox-drives.sh), opened read-only and shared for reading. Failure returns
 //     HRESULT_FROM_WIN32 of the host error. The file object counts references; its last
-//     Release closes the handle. Its other slots are diagnostic.
+//     Release closes the handle. Close and GetHandle are also supported.
 //   - No queue or status array exists yet.
 
 #include <stdint.h>
 
-#include <rt/com.hpp>
+#include "storage.hpp"
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
 
@@ -32,16 +32,16 @@ __declspec(dllimport) void* CreateFileW(const wchar_t*, rt::DWORD, rt::DWORD, vo
                                         rt::DWORD, void*);
 __declspec(dllimport) rt::BOOL CloseHandle(void*);
 __declspec(dllimport) rt::DWORD GetLastError();
-__declspec(dllimport) void* GetProcessHeap();
-__declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
-__declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+__declspec(dllimport) void* GetCurrentProcess();
+__declspec(dllimport) rt::BOOL DuplicateHandle(void*, void*, void*, void**, rt::DWORD, rt::BOOL, rt::DWORD);
+__declspec(dllimport) void SetLastError(rt::DWORD);
 }
 
 using rt::DWORD;
 using rt::Line;
 using namespace rt::com;
 
-namespace {
+namespace ds {
 
 constexpr rt::Guid kFactoryIid = rt::guid("62959d11-d45f-4884-a0a3-f7862ea243ae");
 constexpr rt::Guid kFileIid = rt::guid("43704f9f-27c6-4a9f-8815-d16527894df4");
@@ -65,25 +65,38 @@ HRESULT set_staging_buffer_size(const Object* self, uint32_t bytes) {
 
 constinit void* g_vt_file[kSlots] = {};
 
-// A file object: the COM header first (the title reads vtable at offset 0), then our state.
-struct File {
-    Object header;
-    void* handle;
-    uint32_t refs;
-};
-
 HRESULT from_win32(DWORD error) {
     return error == 0 ? kOk : static_cast<HRESULT>((error & 0xffff) | 0x80070000);
 }
 
-uint32_t file_add_ref(File* f) {
-    return __atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
+void file_close(File* f) {
+    AcquireSRWLockExclusive(&f->lock);
+    if (f->handle) {
+        CloseHandle(f->handle);
+        f->handle = nullptr;
+    }
+    ReleaseSRWLockExclusive(&f->lock);
+}
+
+void* file_get_handle(File* f) {
+    void* copy = nullptr;
+    DWORD error = 6; // ERROR_INVALID_HANDLE
+    AcquireSRWLockExclusive(&f->lock);
+    void* process = GetCurrentProcess();
+    if (f->handle && !DuplicateHandle(process, f->handle, process, &copy, 0, 0, 2 /* SAME_ACCESS */))
+        error = GetLastError();
+    ReleaseSRWLockExclusive(&f->lock);
+    if (!copy) {
+        SetLastError(error);
+        return reinterpret_cast<void*>(static_cast<intptr_t>(-1));
+    }
+    return copy;
 }
 
 uint32_t file_release(File* f) {
     const uint32_t left = __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
-        CloseHandle(f->handle);
+        file_close(f);
         HeapFree(GetProcessHeap(), 0, f);
     }
     return left;
@@ -130,7 +143,7 @@ HRESULT open_file(const Object* self, const wchar_t* path, const void* iid, void
         CloseHandle(h);
         return kOutOfMemory;
     }
-    *f = File{{g_vt_file, "XCRDAPI.dll", "dstorage-file", &kFileIid}, h, 1};
+    *f = File{{g_vt_file, "XCRDAPI.dll", "dstorage-file", &kFileIid}, h, 1, nullptr};
     if (rt::should_log(n, 64))
         Line()
             .str("XCRDAPI.dll: OpenFile #")
@@ -150,11 +163,16 @@ void setup() {
     g_vt_factory[4] = reinterpret_cast<void*>(&open_file);
     g_vt_factory[8] = reinterpret_cast<void*>(&set_staging_buffer_size);
     init_vtable(g_vt_file);
-    g_vt_file[1] = reinterpret_cast<void*>(&file_add_ref);
+    g_vt_file[0] = reinterpret_cast<void*>(&query<File>);
+    g_vt_file[1] = reinterpret_cast<void*>(&add_ref<File>);
     g_vt_file[2] = reinterpret_cast<void*>(&file_release);
+    g_vt_file[3] = reinterpret_cast<void*>(&file_close);
+    g_vt_file[4] = reinterpret_cast<void*>(&file_get_handle);
 }
 
-} // namespace
+} // namespace ds
+
+using namespace ds;
 
 extern "C" {
 

@@ -6,6 +6,12 @@ d3 SetStagingBufferSize(0) is E_INVALIDARG observed=1 expected=1 ok
 d4 OpenFile(own executable) observed=1 expected=1 ok
 d4 AddRef -> 2 observed=1 expected=1 ok
 d4 Release -> 1 observed=1 expected=1 ok
-d4 Release -> 0 (closes) observed=1 expected=1 ok
+d4 unknown file interface clears output observed=1 expected=1 ok
+d4 query file interface observed=1 expected=1 ok
+d4 queried reference survives original release observed=1 expected=1 ok
+d4 caller can close returned handle observed=1 expected=1 ok
+d4 closed file refuses new handle observed=1 expected=1 ok
+d4 released file object observed=1 expected=1 ok
+d4 independent handle survives close and release observed=1 expected=1 ok
 d5 OpenFile(missing) is HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) observed=1 expected=1 ok
 result PASS
