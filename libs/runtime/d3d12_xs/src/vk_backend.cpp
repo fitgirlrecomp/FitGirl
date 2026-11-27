@@ -172,6 +172,9 @@ bool create() {
     VkPhysicalDeviceFeatures2 enable2{};
     enable2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     enable2.pNext = &enable12;
+    // D3D12 pipeline-statistics query heaps (the title creates one, query.cpp).
+    b.pipeline_statistics = f2.features.pipelineStatisticsQuery == VK_TRUE;
+    enable2.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
 
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =

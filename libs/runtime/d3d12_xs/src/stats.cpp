@@ -10,7 +10,7 @@ constexpr const char* kNames[kCount] = {
     "fence_signals_cpu", "fence_waits_blocking", "fence_wait_threads", "queue_submits",
     "views_null",        "views_at_address",
     "views_buffer",      "views_texture",
-    "shaders_translated", "shaders_failed",     "shader_translate_us"};
+    "samplers",          "descriptor_copies",  "shaders_translated", "shaders_failed",     "shader_translate_us"};
 } // namespace
 
 void add(Counter c, uint64_t n) {

@@ -24,3 +24,5 @@ EXPORTS
     GetCommandLineW
     Sleep
     GetTickCount64
+    QueryPerformanceCounter
+    QueryPerformanceFrequency

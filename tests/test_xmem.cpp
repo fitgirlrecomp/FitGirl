@@ -5,6 +5,7 @@
 #include <vector>
 #include <xmem/page_table.hpp>
 #include <xmem/translate.hpp>
+#include <xmem/view_table.hpp>
 
 namespace {
 
@@ -130,4 +131,46 @@ TEST_CASE("xmem page table: capacity and number limits") {
     std::vector<uint64_t> huge(xmem::bitmap_words(max_pages));
     CHECK(big->add(max_pages + 1, 1, huge.data()) == 0); // would pass 2^25
     CHECK(big->add(max_pages, 1, huge.data()) != 0);
+}
+
+TEST_CASE("xmem view table: insert, find, erase, reuse and duplicates") {
+    std::vector<xmem::View> storage(16);
+    xmem::ViewTable t;
+    t.init(storage.data(), storage.size());
+    const uint64_t k = 64 << 10;
+    CHECK(t.insert({5 * k, 7, 100, 3}));
+    CHECK_FALSE(t.insert({5 * k, 8, 1, 1})); // same base
+    CHECK_FALSE(t.insert({0, 1, 1, 1}));     // base 0 is "empty"
+    xmem::View v;
+    REQUIRE(t.find(5 * k, v));
+    CHECK(v.section == 7);
+    CHECK(v.index == 100);
+    CHECK(v.pages == 3);
+    CHECK_FALSE(t.find(6 * k, v));
+    CHECK(t.erase(5 * k));
+    CHECK_FALSE(t.find(5 * k, v));
+    CHECK_FALSE(t.erase(5 * k));
+    CHECK(t.size() == 0);
+}
+
+TEST_CASE("xmem view table: colliding keys stay findable across tombstones; load limit") {
+    std::vector<xmem::View> storage(16);
+    xmem::ViewTable t;
+    t.init(storage.data(), storage.size());
+    const uint64_t k = 64 << 10;
+    for (uint64_t i = 1; i <= 12; ++i) // 75% of 16
+        CHECK(t.insert({i * k, i, i, 1}));
+    CHECK_FALSE(t.insert({13 * k, 13, 13, 1})); // over the load limit
+    for (uint64_t i = 1; i <= 12; i += 2)
+        CHECK(t.erase(i * k));
+    xmem::View v;
+    for (uint64_t i = 2; i <= 12; i += 2) {
+        REQUIRE(t.find(i * k, v));
+        CHECK(v.section == i);
+    }
+    for (uint64_t i = 2; i <= 12; i += 2) // present keys are still rejected after tombstones
+        CHECK_FALSE(t.insert({i * k, 99, 99, 1}));
+    for (uint64_t i = 1; i <= 12; i += 2) // tombstones are reused
+        CHECK(t.insert({i * k, i, i, 1}));
+    CHECK(t.size() == 12);
 }

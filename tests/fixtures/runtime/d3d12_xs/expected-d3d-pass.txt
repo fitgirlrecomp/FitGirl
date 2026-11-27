@@ -68,6 +68,7 @@ v21 blob Release -> 0 observed=1 expected=1 ok
 v21 unknown version: E_INVALIDARG observed=1 expected=1 ok
 v23 CreateQueryHeap(TIMESTAMP, 64) observed=1 expected=1 ok
 v23 query heap Release -> 0 observed=1 expected=1 ok
+v23 CreateQueryHeap(PIPELINE_STATISTICS, 4) observed=1 expected=1 ok
 v24 CreateCommandSignature(DISPATCH) observed=1 expected=1 ok
 v24 command signature Release -> 0 observed=1 expected=1 ok
 t3 objects for GPU execution observed=1 expected=1 ok

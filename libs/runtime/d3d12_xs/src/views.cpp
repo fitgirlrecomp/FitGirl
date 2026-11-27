@@ -244,6 +244,84 @@ void hex_bytes(Line& l, const char* key, const void* p, uint32_t n) {
 
 } // namespace
 
+// Console slot 61: (sampler desc, dest), then the title copies the sampler to its shader-visible
+// sampler heap with CopyDescriptorsSimple (exe+0x1412b9800, exe+0x144ecc830 with edx = 1). The
+// desc is built at exe+0x1412b9716 in a 0x70-byte frame area with fields up to +0x54 (a float4
+// at +0x44, presumably the border colour): not the public 52-byte D3D12_SAMPLER_DESC. Its fields
+// are not decoded yet: the first 96 bytes are kept raw in the canonical entry (view_desc and the
+// following resource_desc bytes) and logged, and the 16 guest bytes are zeroed.
+constexpr uint32_t kSamplerDescBytes = 96;
+
+void create_sampler_x(const void* desc, uint64_t dest, void* caller) {
+    HeapSlot slot{};
+    if (desc == nullptr || !heap_locate(dest, &slot)) {
+        Line().str("d3d12_xs.dll: slot 61 (sampler): no desc or destination outside heaps")
+            .kv("dest", dest)
+            .emit();
+        rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 61 (sampler)", caller,
+                 reinterpret_cast<uint64_t>(desc), dest, 0, 0);
+    }
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16)) {
+        Line l;
+        l.str("d3d12_xs.dll: sampler (slot 61) #")
+            .dec(n)
+            .kv("dest", dest)
+            .kv("heap_type", slot.heap_type)
+            .kv("index", slot.index)
+            .kv("caller", reinterpret_cast<uint64_t>(caller));
+        hex_bytes(l, "desc", desc, kSamplerDescBytes);
+        l.emit();
+    }
+    for (uint32_t i = 0; i < slot.increment; ++i)
+        slot.guest[i] = 0;
+    CanonicalDescriptor* c = slot.canonical;
+    *c = CanonicalDescriptor{};
+    c->kind = DescriptorKind::sampler_x;
+    static_assert(sizeof c->view_desc + sizeof c->resource_desc >= kSamplerDescBytes);
+    __builtin_memcpy(c->view_desc, desc, sizeof c->view_desc);
+    __builtin_memcpy(c->resource_desc, static_cast<const uint8_t*>(desc) + sizeof c->view_desc,
+                     kSamplerDescBytes - sizeof c->view_desc);
+    stats::add(stats::kSamplers);
+}
+
+// Copies guest bytes and canonical entries slot by slot (source and destination may be in
+// different heaps; both must be heaps of `heap_type`). Overlapping ranges are not expected.
+void copy_descriptors_simple(uint32_t count, uint64_t dest, uint64_t src, uint32_t heap_type,
+                             void* caller) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    for (uint32_t i = 0; i < count; ++i) {
+        HeapSlot d{}, s{};
+        const bool found = heap_locate(dest, &d) && heap_locate(src, &s);
+        if (!found || d.heap_type != heap_type || s.heap_type != heap_type ||
+            d.increment != s.increment) {
+            Line().str("d3d12_xs.dll: CopyDescriptorsSimple: bad range")
+                .kv("dest", dest)
+                .kv("src", src)
+                .kv("type", heap_type)
+                .kv("i", i)
+                .emit();
+            rt::stub("d3d12_xs.dll", "ID3D12Device::CopyDescriptorsSimple(bad range)", caller,
+                     count, dest, src, heap_type);
+        }
+        __builtin_memmove(d.guest, s.guest, d.increment);
+        *d.canonical = *s.canonical;
+        dest += d.increment;
+        src += s.increment;
+    }
+    stats::add(stats::kDescriptorCopies, count);
+    if (rt::should_log(n, 16))
+        Line().str("d3d12_xs.dll: CopyDescriptorsSimple #").dec(n)
+            .kv("count", count)
+            .kv("dest", dest)
+            .kv("src", src)
+            .kv("type", heap_type)
+            .kv("caller", reinterpret_cast<uint64_t>(caller))
+            .emit();
+}
+
 void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t dest,
                            void* caller) {
     HeapSlot slot{};

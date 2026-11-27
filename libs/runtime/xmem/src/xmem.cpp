@@ -24,9 +24,9 @@
 //
 // Physical pages: each XMemAllocatePhysicalPages call creates one pagefile-backed section
 // (SEC_COMMIT). Under Wine that is a sparse file, so a page costs nothing until it is
-// touched. A mapping is always one 64 KiB view per page, placed into a placeholder. That
-// makes unmapping one page exact without any view bookkeeping. The cost (one view per page)
-// has not been measured yet.
+// touched. Mappings are views over placeholders, one view per run of consecutive pages of one
+// section (see "Views" below; one view per page was measured at 92 s for the title's 6.5 GB
+// mapping, past its 30 s watchdog).
 //
 // Not implemented: write watching (MEM_WRITE_WATCH) for a GPU copy path. That choice
 // belongs to the GPU memory design (E3a), not to this module.
@@ -37,6 +37,7 @@
 #include <rt/diag.hpp>
 #include <xmem/page_table.hpp>
 #include <xmem/translate.hpp>
+#include <xmem/view_table.hpp>
 
 using rt::BOOL;
 using rt::DWORD;
@@ -118,45 +119,134 @@ struct Guard {
     Guard& operator=(const Guard&) = delete;
 };
 
-// Returns the page at `at` to a placeholder if a view of ours shows it. Our views are
-// always exactly one page, so the view starts at `at`.
-bool unmap_page(char* at) {
-    BasicInformation info{};
-    if (VirtualQuery(at, &info, sizeof info) == 0)
-        return false;
-    if (info.type != kMemMapped)
-        return info.state == kMemReserveState;
-    return UnmapViewOfFile2(kSelf, at, kMemPreservePlaceholder) != 0;
+// ---- Views ------------------------------------------------------------------------------
+//
+// One view shows a run of pages that are consecutive in one section (one XMemAllocatePhysical-
+// Pages call), so mapping a large range costs one view instead of one per page: mapping the
+// title's 0x185c0 pages one view each took 92 s under Proton 10 (its watchdog kills the process
+// after about 30 s); as one run it is a single placeholder split and MapViewOfFile3. Replacing
+// part of a view unmaps the whole view (keeping its placeholder) and maps the parts outside the
+// replaced range again from the offsets recorded in g_views.
+
+constexpr uint64_t kPage = xmem::kPhysicalPageSize;
+constexpr uint64_t kViewSlots = uint64_t{1} << 20; // 32 MiB of table, committed lazily by the host
+constinit xmem::ViewTable g_views{};
+
+bool views_ready() {
+    static constinit bool ready = false;
+    if (!ready) {
+        void* storage = VirtualAlloc(nullptr, kViewSlots * sizeof(xmem::View), 0x3000, kPageReadWrite);
+        if (storage == nullptr)
+            return false;
+        g_views.init(static_cast<xmem::View*>(storage), kViewSlots);
+        ready = true;
+    }
+    return true;
 }
 
-bool map_page(char* at, uint64_t number) {
-    uintptr_t section = 0;
-    uint64_t index = 0;
-    if (!g_pages.lookup(number, section, index)) {
-        SetLastError(kErrorInvalidParameter);
+// Maps `pages` pages of `section` from page `index` at `at`, which lies in a placeholder: the
+// placeholder is first split to exactly this range (VirtualFree with MEM_PRESERVE_PLACEHOLDER
+// fails, harmlessly, when it already is exactly this range).
+bool map_view(char* at, uintptr_t section, uint64_t index, uint64_t pages) {
+    VirtualFree(at, pages * kPage, kMemRelease | kMemPreservePlaceholder);
+    void* view = MapViewOfFile3(reinterpret_cast<HANDLE>(section), kSelf, at, index * kPage, pages * kPage,
+                                xmem::kMemReplacePlaceholder, kPageReadWrite, nullptr, 0);
+    if (view != at)
+        return false;
+    if (!g_views.insert(xmem::View{reinterpret_cast<uint64_t>(at), section, index, pages})) {
+        UnmapViewOfFile2(kSelf, at, kMemPreservePlaceholder);
+        SetLastError(kErrorNotEnoughMemory);
         return false;
     }
-    // Carve this page out of a larger placeholder. It fails, harmlessly, when the page is
-    // already a placeholder of its own.
-    VirtualFree(at, xmem::kPhysicalPageSize, kMemRelease | kMemPreservePlaceholder);
-    void* view = MapViewOfFile3(reinterpret_cast<HANDLE>(section), kSelf, at,
-                                index * xmem::kPhysicalPageSize, xmem::kPhysicalPageSize,
-                                xmem::kMemReplacePlaceholder, kPageReadWrite, nullptr, 0);
-    return view == at;
+    return true;
 }
 
-// Maps (or, with number 0, unmaps) one page; logs failures. Caller holds g_lock.
-bool place(char* at, uint64_t number) {
+// Leaves [a, b) as placeholders: our views inside are unmapped; views reaching outside are
+// unmapped and their outside parts mapped again. Anything that is neither a view of ours nor a
+// placeholder (reserved region) fails with ERROR_INVALID_PARAMETER.
+bool clear_range(char* a, char* b) {
+    for (char* cur = a; cur < b;) {
+        BasicInformation info{};
+        if (VirtualQuery(cur, &info, sizeof info) == 0)
+            return false;
+        char* region_end = static_cast<char*>(info.base) + info.region_size;
+        if (info.type == kMemMapped) {
+            char* vbase = static_cast<char*>(info.allocation_base);
+            xmem::View v{};
+            if (!g_views.find(reinterpret_cast<uint64_t>(vbase), v)) {
+                SetLastError(kErrorInvalidParameter);
+                return false;
+            }
+            char* vend = vbase + v.pages * kPage;
+            if (!UnmapViewOfFile2(kSelf, vbase, kMemPreservePlaceholder))
+                return false;
+            g_views.erase(v.base);
+            if (vbase < a && !map_view(vbase, v.section, v.index, (a - vbase) / kPage))
+                return false;
+            if (vend > b && !map_view(b, v.section, v.index + (b - vbase) / kPage, (vend - b) / kPage))
+                return false;
+            cur = vend < b ? vend : b;
+        } else if (info.state == kMemReserveState) {
+            cur = region_end < b ? region_end : b;
+        } else {
+            SetLastError(kErrorInvalidParameter);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Maps numbers[0..n) at `at` (after clear_range), one view per run of pages that are
+// consecutive in one section and lie in one placeholder. A number of 0 leaves its page unmapped.
+bool map_run(char* at, size_t n, const uint64_t* numbers) {
+    size_t i = 0;
+    while (i < n) {
+        if (numbers[i] == 0) {
+            ++i;
+            continue;
+        }
+        uintptr_t section = 0;
+        uint64_t index = 0;
+        if (!g_pages.lookup(numbers[i], section, index)) {
+            SetLastError(kErrorInvalidParameter);
+            return false;
+        }
+        char* page = at + i * kPage;
+        BasicInformation info{};
+        if (VirtualQuery(page, &info, sizeof info) == 0 || info.state != kMemReserveState) {
+            SetLastError(kErrorInvalidParameter);
+            return false;
+        }
+        char* placeholder_end = static_cast<char*>(info.base) + info.region_size;
+        size_t run = 1;
+        while (i + run < n && page + run * kPage < placeholder_end) {
+            uintptr_t s2 = 0;
+            uint64_t i2 = 0;
+            if (numbers[i + run] == 0 || !g_pages.lookup(numbers[i + run], s2, i2) || s2 != section ||
+                i2 != index + run)
+                break;
+            ++run;
+        }
+        if (!map_view(page, section, index, run))
+            return false;
+        i += run;
+    }
+    return true;
+}
+
+// Maps (null `numbers`: unmaps) n pages at `at`; logs failures. Caller holds g_lock.
+bool place(char* at, size_t n, const uint64_t* numbers) {
     static constinit uint64_t failures = 0;
     const DWORD before = GetLastError();
-    bool ok = unmap_page(at) && (number == 0 || map_page(at, number));
+    bool ok = views_ready() && clear_range(at, at + n * kPage) && (numbers == nullptr || map_run(at, n, numbers));
     if (!ok) {
         const DWORD error = GetLastError();
         if (should_log(bump(&failures), 16))
             Line()
                 .str("xmem: physical page placement failed")
                 .kv("at", reinterpret_cast<uint64_t>(at))
-                .kv("page", number)
+                .kv("pages", n)
+                .kv("page0", numbers != nullptr ? numbers[0] : 0)
                 .kv("error", error)
                 .emit();
         SetLastError(error);
@@ -311,12 +401,8 @@ void* XMemMapPhysicalPages(void* address, size_t n, const uint64_t* pages) {
             .kv("pages", reinterpret_cast<uint64_t>(pages))
             .kv("page0", pages != nullptr && n != 0 ? pages[0] : 0)
             .emit();
-    auto* at = static_cast<char*>(address);
     Guard g;
-    for (size_t i = 0; i < n; ++i)
-        if (!place(at + i * xmem::kPhysicalPageSize, pages == nullptr ? 0 : pages[i]))
-            return nullptr;
-    return address;
+    return place(static_cast<char*>(address), n, pages) ? address : nullptr;
 }
 
 // One page at each address. With null `pages`, or a page number of 0, the page is unmapped.
@@ -336,7 +422,7 @@ BOOL XMemMapPhysicalPagesScatter(void* const* addresses, size_t n, const uint64_
     }
     Guard g;
     for (size_t i = 0; i < n; ++i)
-        if (!place(static_cast<char*>(addresses[i]), pages == nullptr ? 0 : pages[i]))
+        if (!place(static_cast<char*>(addresses[i]), 1, pages == nullptr ? nullptr : &pages[i]))
             return 0;
     return 1;
 }

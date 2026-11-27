@@ -355,6 +355,10 @@ void start(void) {
         object* qh = 0;
         pass &= ok("v23 CreateQueryHeap(TIMESTAMP, 64)", ((int (*)(object*, const unsigned*, const void*, void**))dev->vtable[39])(dev, qd, qh_iid, (void**)&qh) == 0 && qh);
         if (qh) pass &= ok("v23 query heap Release -> 0", ((refcount_fn)qh->vtable[2])(qh) == 0);
+        const unsigned qs[3] = {2, 4, 0}; /* PIPELINE_STATISTICS, as the title creates it */
+        qh = 0;
+        pass &= ok("v23 CreateQueryHeap(PIPELINE_STATISTICS, 4)", ((int (*)(object*, const unsigned*, const void*, void**))dev->vtable[39])(dev, qs, qh_iid, (void**)&qh) == 0 && qh);
+        if (qh) ((refcount_fn)qh->vtable[2])(qh);
         /* v24 CreateCommandSignature (slot 41): one DISPATCH argument, stride 12. */
         static const unsigned char cs_iid[16] = {0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f,
                                                  0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1};

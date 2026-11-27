@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 
-namespace d3d {
+namespace rt {
 
 struct FormatInfo {
     uint8_t bytes; // per element (per 4x4 block for BC formats); 0 = unknown
@@ -45,4 +45,4 @@ constexpr FormatInfo format_info(uint32_t f) {
     return {0, 0, false};
 }
 
-} // namespace d3d
+} // namespace rt

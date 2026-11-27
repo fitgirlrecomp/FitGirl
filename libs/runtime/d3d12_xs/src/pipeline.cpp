@@ -280,4 +280,173 @@ HRESULT create_compute_pipeline_x(const void* desc_in, uint64_t arg2, uint64_t a
     return kOk;
 }
 
+// ---- Pipeline state streams (console slot 86) ---------------------------------------------
+//
+// The title calls slot 86(&{SizeInBytes, pPipelineStateSubobjectStream}, IID_ID3D12PipelineState,
+// out) (exe+0x142479a87; stream built by exe+0x14086f090): the shape of the public
+// ID3D12Device2::CreatePipelineState. The stream is a sequence of subobjects, each a 32-bit type
+// followed by its data at the data's natural alignment, the whole padded to pointer size. Known
+// public types are parsed with their public sizes; an unknown type stops with a diagnostic (its
+// size cannot be guessed). Every shader in the stream is dumped (D3D12XS_SHADER_DUMP) and
+// translated by xshader.dll; no VkPipeline is built yet (graphics state translation is next).
+namespace {
+
+struct SubobjectInfo {
+    const char* name;
+    uint32_t size;  // data bytes
+    uint32_t align; // data alignment
+    const char* stage; // shader stage prefix for dumps, or null
+};
+// D3D12_PIPELINE_STATE_SUBOBJECT_TYPE 0..27 (d3d12.h).
+constexpr SubobjectInfo kSubobjects[] = {
+    {"ROOT_SIGNATURE", 8, 8, nullptr},     {"VS", 16, 8, "vs"},
+    {"PS", 16, 8, "ps"},                   {"DS", 16, 8, "ds"},
+    {"HS", 16, 8, "hs"},                   {"GS", 16, 8, "gs"},
+    {"CS", 16, 8, "cs"},                   {"STREAM_OUTPUT", 32, 8, nullptr},
+    {"BLEND", 328, 4, nullptr},            {"SAMPLE_MASK", 4, 4, nullptr},
+    {"RASTERIZER", 44, 4, nullptr},        {"DEPTH_STENCIL", 52, 4, nullptr},
+    {"INPUT_LAYOUT", 16, 8, nullptr},      {"IB_STRIP_CUT_VALUE", 4, 4, nullptr},
+    {"PRIMITIVE_TOPOLOGY", 4, 4, nullptr}, {"RENDER_TARGET_FORMATS", 36, 4, nullptr},
+    {"DEPTH_STENCIL_FORMAT", 4, 4, nullptr}, {"SAMPLE_DESC", 8, 4, nullptr},
+    {"NODE_MASK", 4, 4, nullptr},          {"CACHED_PSO", 16, 8, nullptr},
+    {"FLAGS", 4, 4, nullptr},              {"DEPTH_STENCIL1", 56, 4, nullptr},
+    {"VIEW_INSTANCING", 24, 8, nullptr},   {nullptr, 0, 0, nullptr},
+    {"AS", 16, 8, "as"},                   {"MS", 16, 8, "ms"},
+    {"DEPTH_STENCIL2", 60, 4, nullptr},    {"RASTERIZER1", 44, 4, nullptr},
+};
+constexpr uint32_t kSubobjectTypes = sizeof kSubobjects / sizeof kSubobjects[0];
+
+constexpr uint64_t align_up(uint64_t v, uint64_t a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+constinit void* g_vt_stream_pipeline[kSlots] = {};
+
+constexpr uint32_t kMaxStages = 8;
+struct StreamPipeline {
+    Object header;
+    uint32_t refs;
+    void* root_signature;
+    uint32_t stage_count;
+    struct Stage {
+        uint32_t type;
+        uint64_t hash;
+        uint8_t* bytecode; // HeapAlloc'd copy
+        uint64_t bytes;
+        Translation spirv;
+    } stages[kMaxStages];
+    uint8_t* stream; // copy of the stream (state subobjects for the Vulkan pipeline later)
+    uint64_t stream_bytes;
+};
+
+uint32_t stream_pipeline_add_ref(StreamPipeline* p) {
+    return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
+}
+uint32_t stream_pipeline_release(StreamPipeline* p) {
+    const uint32_t left = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
+    if (left == 0) {
+        for (uint32_t i = 0; i < p->stage_count; ++i) {
+            HeapFree(GetProcessHeap(), 0, p->stages[i].bytecode);
+            if (p->stages[i].spirv.words != nullptr)
+                HeapFree(GetProcessHeap(), 0, p->stages[i].spirv.words);
+        }
+        HeapFree(GetProcessHeap(), 0, p);
+    }
+    return left;
+}
+
+} // namespace
+
+HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void** out, void* caller) {
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    if (riid == nullptr || !rt::same(riid, kPipelineIid)) {
+        Line().str("d3d12_xs.dll: pipeline stream riid=").guid(riid).str(" unknown").emit();
+        rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 86 (unknown riid)", caller,
+                 reinterpret_cast<uint64_t>(desc_in), 0, 0, 0);
+    }
+    struct StreamDesc {
+        uint64_t bytes;
+        const uint8_t* stream;
+    };
+    if (desc_in == nullptr)
+        return kInvalidArg;
+    const auto& d = *static_cast<const StreamDesc*>(desc_in);
+    if (d.stream == nullptr || d.bytes == 0 || d.bytes > (1u << 20))
+        return kInvalidArg;
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    const bool log = rt::should_log(n, 32);
+    auto* p = static_cast<StreamPipeline*>(
+        HeapAlloc(GetProcessHeap(), 0x8 /* zero */, sizeof(StreamPipeline) + d.bytes));
+    if (p == nullptr)
+        return kOutOfMemory;
+    p->stream = reinterpret_cast<uint8_t*>(p + 1);
+    p->stream_bytes = d.bytes;
+    __builtin_memcpy(p->stream, d.stream, d.bytes);
+    Line l;
+    if (log)
+        l.str("d3d12_xs.dll: pipeline stream #").dec(n).kv("bytes", d.bytes)
+            .kv("caller", reinterpret_cast<uint64_t>(caller)).str(" subobjects=");
+    for (uint64_t at = 0; at < d.bytes;) {
+        uint32_t type = 0;
+        __builtin_memcpy(&type, d.stream + at, 4);
+        const SubobjectInfo* info = type < kSubobjectTypes ? &kSubobjects[type] : nullptr;
+        if (info == nullptr || info->name == nullptr) {
+            if (log)
+                l.emit();
+            Line().str("d3d12_xs.dll: pipeline stream: unknown subobject type")
+                .kv("type", type).kv("offset", at).kv("bytes", d.bytes).emit();
+            HeapFree(GetProcessHeap(), 0, p);
+            rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 86 (subobject type)", caller, type, at,
+                     d.bytes, 0);
+        }
+        const uint64_t data = align_up(at + 4, info->align);
+        if (data + info->size > d.bytes) {
+            if (log)
+                l.emit();
+            Line().str("d3d12_xs.dll: pipeline stream: subobject past the end")
+                .kv("type", type).kv("offset", at).emit();
+            HeapFree(GetProcessHeap(), 0, p);
+            return kInvalidArg;
+        }
+        if (log)
+            l.str(at == 0 ? "" : ",").str(info->name);
+        if (type == 0)
+            __builtin_memcpy(&p->root_signature, d.stream + data, 8);
+        if (info->stage != nullptr) {
+            const uint8_t* code = nullptr;
+            uint64_t bytes = 0;
+            __builtin_memcpy(&code, d.stream + data, 8);
+            __builtin_memcpy(&bytes, d.stream + data + 8, 8);
+            if (code != nullptr && bytes != 0 && bytes <= (256u << 20) && p->stage_count < kMaxStages) {
+                auto& st = p->stages[p->stage_count++];
+                st.type = type;
+                st.bytes = bytes;
+                st.hash = fnv1a64(code, bytes);
+                st.bytecode = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+                if (st.bytecode != nullptr)
+                    __builtin_memcpy(st.bytecode, code, bytes);
+                dump_shader(info->stage, code, bytes, st.hash);
+                st.spirv = translate_shader(code, bytes, st.hash);
+            }
+        }
+        at = align_up(data + info->size, 8);
+    }
+    if (log)
+        l.kv("shaders", p->stage_count).emit();
+    if (g_vt_stream_pipeline[0] == nullptr) {
+        init_vtable(g_vt_stream_pipeline);
+        g_vt_stream_pipeline[1] = reinterpret_cast<void*>(&stream_pipeline_add_ref);
+        g_vt_stream_pipeline[2] = reinterpret_cast<void*>(&stream_pipeline_release);
+        g_vt_stream_pipeline[6] = reinterpret_cast<void*>(&object_set_name);
+        g_vt_stream_pipeline[7] = reinterpret_cast<void*>(&pipeline_get_device);
+    }
+    p->header = Object{g_vt_stream_pipeline, "d3d12_xs.dll", "ID3D12PipelineState(stream)", &kPipelineIid};
+    p->refs = 1;
+    *out = p;
+    return kOk;
+}
+
 } // namespace d3d
