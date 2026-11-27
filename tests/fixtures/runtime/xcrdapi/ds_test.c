@@ -47,8 +47,8 @@ void start(void) {
     pass &= ok("d2 factory for the title's interface id", get(factory_iid, (void**)&f) == 0 && f != 0);
     pass &= ok("d2 null out pointer is E_POINTER", get(factory_iid, 0) == (int)0x80004003);
     if (!f) finish(1, 0);
+    pass &= ok("d3 zero staging for memory queues", ((staging_fn)f->vtable[8])(f, 0) == 0);
     pass &= ok("d3 SetStagingBufferSize(32 MiB)", ((staging_fn)f->vtable[8])(f, 0x2000000) == 0);
-    pass &= ok("d3 SetStagingBufferSize(0) is E_INVALIDARG", ((staging_fn)f->vtable[8])(f, 0) == (int)0x80070057);
     /* Open this program's own file: it exists, and the test needs no fixture data. */
     unsigned short self_path[520];
     DWORD len = GetModuleFileNameW(0, self_path, 520);
@@ -56,6 +56,7 @@ void start(void) {
     object* file = 0;
     pass &= ok("d4 OpenFile(own executable)", len != 0 && open(f, self_path, file_iid, (void**)&file) == 0 && file != 0);
     if (file) {
+        pass &= ok("d4 live file prevents staging reconfiguration", ((staging_fn)f->vtable[8])(f, 0) < 0);
         pass &= ok("d4 AddRef -> 2", ((refcount_fn)file->vtable[1])(file) == 2);
         pass &= ok("d4 Release -> 1", ((refcount_fn)file->vtable[2])(file) == 1);
         object* alias = (object*)1;

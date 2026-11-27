@@ -350,35 +350,59 @@ set(_ds_src "${_rt_src}/xcrdapi")
 set(_ds_out "${_rt_out}/xcrdapi")
 set(_ds_dll "${CMAKE_BINARY_DIR}/runtime/xcrdapi/XCRDAPI.dll")
 set(_ds_outputs)
-foreach(variant test unknown)
+set(HARNESS_DS_TEST_ZLIB "" CACHE FILEPATH "Optional Windows x64 zlib1.dll for the DirectStorage codec fixture")
+set(_ds_variants test unknown queue)
+if(HARNESS_DS_TEST_ZLIB)
+    list(APPEND _ds_variants zlib)
+endif()
+set(_ds_tests wine_xcrdapi_factory wine_xcrdapi_unknown_iid_stops)
+foreach(variant IN LISTS _ds_variants)
+    set(out "${_ds_out}/${variant}")
+    set(src "${_ds_src}/ds_test.c")
+    set(codec_copy)
+    set(codec_dep)
+    set(codec_output)
     set(flags)
     if(variant STREQUAL "unknown")
         set(flags -DDS_UNKNOWN)
+    elseif(variant STREQUAL "queue" OR variant STREQUAL "zlib")
+        set(src "${_ds_src}/queue_test.c")
+        if(variant STREQUAL "zlib")
+            set(flags -DWITH_ZLIB)
+            set(codec_dep "${HARNESS_DS_TEST_ZLIB}")
+            set(codec_output "${out}/zlib1.dll")
+            set(codec_copy COMMAND "${CMAKE_COMMAND}" -E copy "${codec_dep}" "${out}/zlib1.dll")
+        endif()
+        add_test(NAME wine_xcrdapi_${variant}
+                 COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-${variant}.txt" "${out}/ds_${variant}.exe")
+        list(APPEND _ds_tests wine_xcrdapi_${variant})
     endif()
     add_custom_command(
-        OUTPUT "${_ds_out}/ds_${variant}.exe"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ds_out}"
-        COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${_ds_out}/XCRDAPI.dll"
-        COMMAND ${_rt_cc} ${flags} -o "${_ds_out}/ds_${variant}.exe" "${_ds_src}/ds_test.c"
+        OUTPUT "${out}/ds_${variant}.exe"
+        BYPRODUCTS "${out}/XCRDAPI.dll" ${codec_output}
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${out}/XCRDAPI.dll"
+        ${codec_copy}
+        COMMAND ${_rt_cc} ${flags} -o "${out}/ds_${variant}.exe" "${src}"
                 "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
-        DEPENDS "${_ds_src}/ds_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_rt_out}/kernel32.lib"
+        DEPENDS ${codec_dep} "${src}" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_rt_out}/kernel32.lib"
         COMMENT "Runtime fixture xcrdapi/ds_${variant}.exe"
         VERBATIM)
-    list(APPEND _ds_outputs "${_ds_out}/ds_${variant}.exe")
+    list(APPEND _ds_outputs "${out}/ds_${variant}.exe")
 endforeach()
 add_custom_target(xcrdapi_fixtures ALL DEPENDS ${_ds_outputs})
 add_dependencies(xcrdapi_fixtures xcrdapi_dll)
 add_test(NAME wine_xcrdapi_factory
          COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-ds-pass.txt"
-                 "${_ds_out}/ds_test.exe")
+                 "${_ds_out}/test/ds_test.exe")
 add_test(NAME wine_xcrdapi_unknown_iid_stops
          COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
-                 "${_ds_src}/expected-ds-unknown.txt" "${_ds_out}/ds_unknown.exe"
+                 "${_ds_src}/expected-ds-unknown.txt" "${_ds_out}/unknown/ds_unknown.exe"
                  "harness-stub: XCRDAPI.dll!DStorageGetFactory called (unimplemented)")
-set_tests_properties(wine_xcrdapi_factory wine_xcrdapi_unknown_iid_stops PROPERTIES
+set_tests_properties(${_ds_tests} PROPERTIES
                      SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
 if(HARNESS_PE_WINE)
-    set_tests_properties(wine_xcrdapi_factory wine_xcrdapi_unknown_iid_stops PROPERTIES
+    set_tests_properties(${_ds_tests} PROPERTIES
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
 
