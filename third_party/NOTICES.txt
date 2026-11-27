@@ -1,0 +1,17 @@
+Third-party components used by this repository (not stored in it; fetched by scripts/).
+Licenses verified file by file on 2026-11-27 at the pinned commits.
+
+dxil-spirv  https://github.com/HansKristian-Work/dxil-spirv  commit 4096eb8d2872922951ec7bf6ceca7a8e74032e19
+  MIT. Copyright (c) 2019-2022 Hans-Kristian Arntzen for Valve Corporation (and contributors).
+  Fetched and patched by scripts/fetch-dxil-spirv.sh; this repository's patches are in
+  third_party/patches/dxil-spirv/ (MIT, this repository's licence).
+  Bundled inside it and compiled in:
+    third_party/glslang-spirv (SpvBuilder): BSD-3-Clause, Copyright (C) 2014-2015 LunarG, Inc.,
+      Copyright (C) 2015-2016 Google, Inc. Redistributions must retain the copyright notice,
+      the list of conditions and the disclaimer (see the file headers).
+    third_party/spirv-headers  commit c63848ecf2200425511319fd8bf2c17b751e501e
+      Khronos MIT-style licence ("Materials"), Copyright (c) 2015-2024 The Khronos Group Inc.
+      (spir-v.xml is CC-BY-4.0; not compiled).
+    subprojects/dxbc-spirv  commit d82d9eaa6cab5c7277a6839f328e1b4d2f146894
+      MIT, Copyright (c) 2025 Philip Rebohle.
+  Not fetched (CLI only): SPIRV-Tools, SPIRV-Cross (Apache-2.0).

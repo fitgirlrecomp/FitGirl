@@ -1,0 +1,640 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 02430a25..0dd3242e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -93,6 +93,7 @@ add_library(dxil-converter STATIC
+         opcodes/dxil/dxil_workgraph.hpp opcodes/dxil/dxil_workgraph.cpp
+         opcodes/dxil/dxil_ags.hpp opcodes/dxil/dxil_ags.cpp
+         opcodes/dxil/dxil_nvapi.hpp opcodes/dxil/dxil_nvapi.cpp
++        opcodes/dxil/dxil_xbox.hpp opcodes/dxil/dxil_xbox.cpp
+         opcodes/opcodes_llvm_builtins.hpp opcodes/opcodes_llvm_builtins.cpp
+         opcodes/opcodes_dxil_builtins.hpp opcodes/opcodes_dxil_builtins.cpp)
+ set_target_properties(dxil-converter PROPERTIES POSITION_INDEPENDENT_CODE ON)
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 9ef03a6a..45909a32 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -22,6 +22,7 @@
+  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include "opcodes/dxil/dxil_xbox.hpp"
+ #include "opcodes/converter_impl.hpp"
+ #include "opcodes/opcodes_dxil_builtins.hpp"
+ #include "opcodes/opcodes_llvm_builtins.hpp"
+@@ -6581,8 +6582,17 @@ bool Converter::Impl::emit_instruction(CFGNode *block, const llvm::Instruction &
+ 		{
+ 			return emit_dxil_instruction(*this, call_inst);
+ 		}
++		else if (strncmp(called_function->getName().data(), "xbox.", 5) == 0)
++		{
++			return emit_xbox_instruction(*this, call_inst);
++		}
+ 		else if (strncmp(called_function->getName().data(), "llvm.", 5) == 0)
+ 		{
++			bool handled = false;
++			if (!emit_xbox_llvm_intrinsic(*this, call_inst, &handled))
++				return false;
++			if (handled)
++				return true;
+ 			// lib_6_6 sometimes emits llvm.lifetime.begin/end for some bizarre reason.
+ 			// Just ignore ...
+ 			return true;
+@@ -8533,7 +8543,8 @@ void Converter::Impl::gather_function_dependencies(llvm::Function *caller, Vecto
+ 			{
+ 				auto *fn = call_inst->getCalledFunction();
+ 				if (strncmp(fn->getName().data(), "dx.op", 5) != 0 &&
+-				    strncmp(fn->getName().data(), "llvm.", 5) != 0)
++				    strncmp(fn->getName().data(), "llvm.", 5) != 0 &&
++				    strncmp(fn->getName().data(), "xbox.", 5) != 0)
+ 				{
+ 					gather_function_dependencies(fn, funcs);
+ 				}
+@@ -9285,6 +9296,7 @@ ConvertedFunction Converter::Impl::convert_entry_point()
+ 
+ 	bool need_bda =
+ 		options.physical_storage_buffer ||
++		module_uses_xbox_global_memory(bitcode_parser.get_module()) ||
+ 		(execution_model_lib_target &&
+ 		 execution_model == spv::ExecutionModelGLCompute);
+ 
+diff --git a/meson.build b/meson.build
+index f36b0fe1..540e93d8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -69,6 +69,7 @@ dxil_spirv_src = [
+ 
+   'opcodes/dxil/dxil_ags.cpp',
+   'opcodes/dxil/dxil_nvapi.cpp',
++  'opcodes/dxil/dxil_xbox.cpp',
+   'opcodes/dxil/dxil_common.cpp',
+   'opcodes/dxil/dxil_resources.cpp',
+   'opcodes/dxil/dxil_compute.cpp',
+diff --git a/opcodes/dxil/dxil_xbox.cpp b/opcodes/dxil/dxil_xbox.cpp
+new file mode 100644
+index 00000000..e21e4282
+--- /dev/null
++++ b/opcodes/dxil/dxil_xbox.cpp
+@@ -0,0 +1,534 @@
++/* Copyright (c) 2026 The Xbox-on-Linux compatibility layer authors
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++// Xbox Series DXIL intrinsics. The console compiler leaves AMD instructions in DXIL as calls to
++// external functions "xbox.<name>", whose first operand is a constant id (like dx.op). No public
++// specification exists: each semantic below comes from the AMD RDNA2 ISA instruction the name
++// refers to, checked against how the operands are produced in real shaders. Evidence levels:
++//   ISA   the name is an RDNA2 instruction and the operand shapes match it;
++//   USE   additionally consistent with every observed use (see the notes);
++//   ASSUMED  operand order or a detail not settled by the evidence.
++//
++// Wave size: the console runs these shaders in 64-lane waves (Ballot64, MBCNT64, 64-bit masks).
++// Here they run in the host subgroup (32 lanes on NVIDIA): the masks keep their 64-bit layout
++// with the upper half zero. Code that hard-codes 64 lanes behaves differently; that is a property
++// of the host, reported by the caller (ADR-0004), not hidden here.
++//
++// Memory: global_* and s_load_* address memory with a raw 64-bit GPU virtual address. They lower
++// to PhysicalStorageBuffer accesses at translate_address(address). Translation is the identity
++// for now (the address must already be a Vulkan device address); the compatibility layer's GPU VA
++// scheme plugs in there. The cache-policy operands are undef in every observed call and are
++// ignored.
++
++#include "dxil_xbox.hpp"
++#include "dxil_common.hpp"
++#include "dxil_waveops.hpp"
++#include "opcodes/converter_impl.hpp"
++#include "logging.hpp"
++#include "GLSL.std.450.h"
++#include <string.h>
++
++namespace dxil_spv
++{
++namespace
++{
++enum XboxOp : uint32_t
++{
++	Min3F32 = 8, Max3F32 = 9, Med3F32 = 10,
++	Min3U32 = 14, Max3U32 = 15, Med3U32 = 16,
++	Bfi = 23,
++	Ballot64 = 25,
++	MakeUniform = 50,
++	ReadLane = 51,
++	LaneSwizzle = 53,
++	GetLaneId = 64,
++	Mbcnt64 = 107,
++	WaveMinU32 = 113,
++	SBcnt1U64 = 130,
++	TypedLoad = 138,
++	VCndmaskB32 = 170,
++	VPkMinF16 = 223,
++	VPkMaxF16 = 224,
++	VAlignbyteB32 = 332,
++	GlobalAtomicAdd = 355,
++	GlobalLoadDword = 356,
++	GlobalLoadDwordx2 = 357,
++	GlobalLoadDwordx3 = 358,
++	GlobalLoadDwordx4 = 359,
++	GlobalStoreDword = 360,
++	GlobalStoreDwordx2 = 361,
++	GlobalStoreDwordx3 = 362,
++	GlobalStoreDwordx4 = 363,
++	SLoadDword = 364,
++	GlobalAtomicSub = 367,
++	GlobalAtomicFMin = 368,
++	GlobalAtomicFMax = 369,
++};
++
++spv::Id u32_type(Converter::Impl &impl)
++{
++	return impl.builder().makeUintType(32);
++}
++
++spv::Id emit(Converter::Impl &impl, spv::Op op, spv::Id type, std::initializer_list<spv::Id> ids)
++{
++	auto *o = impl.allocate(op, type);
++	for (spv::Id id : ids)
++		o->add_id(id);
++	impl.add(o);
++	return o->id;
++}
++
++spv::Id emit_glsl(Converter::Impl &impl, GLSLstd450 inst, spv::Id type, std::initializer_list<spv::Id> ids)
++{
++	if (!impl.glsl_std450_ext)
++		impl.glsl_std450_ext = impl.builder().import("GLSL.std.450");
++	auto *o = impl.allocate(spv::OpExtInst, type);
++	o->add_id(impl.glsl_std450_ext);
++	o->add_literal(inst);
++	for (spv::Id id : ids)
++		o->add_id(id);
++	impl.add(o);
++	return o->id;
++}
++
++spv::Id extract(Converter::Impl &impl, spv::Id type, spv::Id composite, uint32_t index)
++{
++	auto *o = impl.allocate(spv::OpCompositeExtract, type);
++	o->add_id(composite);
++	o->add_literal(index);
++	impl.add(o);
++	return o->id;
++}
++
++spv::Id lane_id(Converter::Impl &impl)
++{
++	spv::Id var = impl.spirv_module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId);
++	return emit(impl, spv::OpLoad, u32_type(impl), { var });
++}
++
++spv::Id operand(Converter::Impl &impl, const llvm::CallInst *inst, unsigned index)
++{
++	return impl.get_id_for_value(inst->getOperand(index));
++}
++
++// Bit `lane` of a {lo, hi} 64-bit lane mask, as a bool.
++spv::Id mask_bit(Converter::Impl &impl, spv::Id mask, spv::Id lane)
++{
++	auto &b = impl.builder();
++	spv::Id u32 = u32_type(impl);
++	spv::Id lo = extract(impl, u32, mask, 0);
++	spv::Id hi = extract(impl, u32, mask, 1);
++	spv::Id is_hi = emit(impl, spv::OpUGreaterThanEqual, b.makeBoolType(), { lane, b.makeUintConstant(32) });
++	spv::Id word = emit(impl, spv::OpSelect, u32, { is_hi, hi, lo });
++	spv::Id shift = emit(impl, spv::OpBitwiseAnd, u32, { lane, b.makeUintConstant(31) });
++	spv::Id bit = emit(impl, spv::OpShiftRightLogical, u32, { word, shift });
++	bit = emit(impl, spv::OpBitwiseAnd, u32, { bit, b.makeUintConstant(1) });
++	return emit(impl, spv::OpINotEqual, b.makeBoolType(), { bit, b.makeUintConstant(0) });
++}
++
++// The single point where a guest GPU virtual address becomes a host device address.
++spv::Id translate_address(Converter::Impl &, spv::Id address)
++{
++	return address;
++}
++
++spv::Id physical_pointer(Converter::Impl &impl, spv::Id address, uint32_t byte_offset, spv::Id element_type)
++{
++	auto &b = impl.builder();
++	spv::Id u64 = b.makeUintType(64);
++	spv::Id addr = translate_address(impl, address);
++	if (byte_offset)
++		addr = emit(impl, spv::OpIAdd, u64, { addr, b.makeUint64Constant(byte_offset) });
++	return emit(impl, spv::OpConvertUToPtr, b.makePointer(spv::StorageClassPhysicalStorageBuffer, element_type),
++	            { addr });
++}
++
++spv::Id load_dword(Converter::Impl &impl, spv::Id address, uint32_t byte_offset)
++{
++	spv::Id u32 = u32_type(impl);
++	spv::Id ptr = physical_pointer(impl, address, byte_offset, u32);
++	auto *o = impl.allocate(spv::OpLoad, u32);
++	o->add_id(ptr);
++	o->add_literal(spv::MemoryAccessAlignedMask);
++	o->add_literal(4);
++	impl.add(o);
++	return o->id;
++}
++
++void store_dword(Converter::Impl &impl, spv::Id address, uint32_t byte_offset, spv::Id value)
++{
++	spv::Id ptr = physical_pointer(impl, address, byte_offset, u32_type(impl));
++	auto *o = impl.allocate(spv::OpStore);
++	o->add_id(ptr);
++	o->add_id(value);
++	o->add_literal(spv::MemoryAccessAlignedMask);
++	o->add_literal(4);
++	impl.add(o);
++}
++
++// global_load_dword{,x2,x3,x4} / s_load_dword (address, undef, undef). ISA + USE.
++bool emit_global_load(Converter::Impl &impl, const llvm::CallInst *inst, unsigned dwords)
++{
++	spv::Id address = operand(impl, inst, 1);
++	if (dwords == 1)
++	{
++		spv::Id u32 = u32_type(impl);
++		spv::Id ptr = physical_pointer(impl, address, 0, u32);
++		auto *o = impl.allocate(spv::OpLoad, inst);
++		o->add_id(ptr);
++		o->add_literal(spv::MemoryAccessAlignedMask);
++		o->add_literal(4);
++		impl.add(o);
++		return true;
++	}
++	spv::Id parts[4];
++	for (unsigned i = 0; i < dwords; i++)
++		parts[i] = load_dword(impl, address, 4 * i);
++	auto *o = impl.allocate(spv::OpCompositeConstruct, inst);
++	for (unsigned i = 0; i < dwords; i++)
++		o->add_id(parts[i]);
++	impl.add(o);
++	return true;
++}
++
++// global_store_dword{,x2,x3,x4} (address, value or {dwords}, undef, undef). ISA + USE.
++bool emit_global_store(Converter::Impl &impl, const llvm::CallInst *inst, unsigned dwords)
++{
++	spv::Id address = operand(impl, inst, 1);
++	spv::Id value = operand(impl, inst, 2);
++	if (dwords == 1)
++	{
++		store_dword(impl, address, 0, value);
++		return true;
++	}
++	for (unsigned i = 0; i < dwords; i++)
++		store_dword(impl, address, 4 * i, extract(impl, u32_type(impl), value, i));
++	return true;
++}
++
++// global_atomic_{add,sub,fmin,fmax} (address, value) -> old value. ISA + USE.
++bool emit_global_atomic(Converter::Impl &impl, const llvm::CallInst *inst, spv::Op op)
++{
++	auto &b = impl.builder();
++	bool is_float = op == spv::OpAtomicFMinEXT || op == spv::OpAtomicFMaxEXT;
++	spv::Id type = is_float ? b.makeFloatType(32) : u32_type(impl);
++	spv::Id ptr = physical_pointer(impl, operand(impl, inst, 1), 0, type);
++	auto *o = impl.allocate(op, inst);
++	o->add_id(ptr);
++	o->add_id(b.getAtomicDeviceScopeId());
++	o->add_id(b.makeUintConstant(0));
++	o->add_id(operand(impl, inst, 2));
++	impl.add(o);
++	if (is_float)
++	{
++		b.addCapability(spv::CapabilityAtomicFloat32MinMaxEXT);
++		b.addExtension("SPV_EXT_shader_atomic_float_min_max");
++	}
++	return true;
++}
++
++// Min3/Max3/Med3 (a, b, c). ISA. NaN handling follows the D3D min/max rule (NMin/NMax).
++bool emit_three_way(Converter::Impl &impl, const llvm::CallInst *inst, bool is_float, int kind)
++{
++	spv::Id type = impl.get_type_id(inst->getType());
++	GLSLstd450 mn = is_float ? GLSLstd450NMin : GLSLstd450UMin;
++	GLSLstd450 mx = is_float ? GLSLstd450NMax : GLSLstd450UMax;
++	spv::Id a = operand(impl, inst, 1), b = operand(impl, inst, 2), c = operand(impl, inst, 3);
++	GLSLstd450 last;
++	spv::Id x, y;
++	if (kind != 0)
++	{
++		last = kind < 0 ? mn : mx;
++		x = emit_glsl(impl, last, type, { a, b });
++		y = c;
++	}
++	else
++	{
++		// med3(a, b, c) = max(min(a, b), min(max(a, b), c))
++		last = mx;
++		x = emit_glsl(impl, mn, type, { a, b });
++		y = emit_glsl(impl, mn, type, { emit_glsl(impl, mx, type, { a, b }), c });
++	}
++	// The result must carry the instruction's own id: uses may have been emitted before it.
++	if (!impl.glsl_std450_ext)
++		impl.glsl_std450_ext = impl.builder().import("GLSL.std.450");
++	auto *o = impl.allocate(spv::OpExtInst, inst);
++	o->add_id(impl.glsl_std450_ext);
++	o->add_literal(last);
++	o->add_ids({ x, y });
++	impl.add(o);
++	return true;
++}
++} // namespace
++
++bool emit_xbox_llvm_intrinsic(Converter::Impl &impl, const llvm::CallInst *inst, bool *handled)
++{
++	*handled = false;
++	if (strcmp(inst->getCalledFunction()->getName().data(), "llvm.copysign.f32") != 0)
++		return true;
++	*handled = true;
++	// copysign(x, y) = |x| with the sign bit of y.
++	spv::Id u32 = u32_type(impl);
++	spv::Id x = emit(impl, spv::OpBitcast, u32, { operand(impl, inst, 0) });
++	spv::Id y = emit(impl, spv::OpBitcast, u32, { operand(impl, inst, 1) });
++	x = emit(impl, spv::OpBitwiseAnd, u32, { x, impl.builder().makeUintConstant(0x7fffffffu) });
++	y = emit(impl, spv::OpBitwiseAnd, u32, { y, impl.builder().makeUintConstant(0x80000000u) });
++	spv::Id bits = emit(impl, spv::OpBitwiseOr, u32, { x, y });
++	auto *o = impl.allocate(spv::OpBitcast, inst);
++	o->add_id(bits);
++	impl.add(o);
++	return true;
++}
++
++bool module_uses_xbox_global_memory(const llvm::Module &module)
++{
++	// The module lists defined functions only; the xbox.* declarations show up as call targets.
++	for (auto *fn : module)
++		for (auto &bb : *fn)
++			for (auto &inst : bb)
++				if (const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
++				{
++					const char *name = call->getCalledFunction()->getName().data();
++					if (strncmp(name, "xbox.global_", 12) == 0 || strncmp(name, "xbox.s_load_", 12) == 0)
++						return true;
++				}
++	return false;
++}
++
++bool emit_xbox_instruction(Converter::Impl &impl, const llvm::CallInst *inst)
++{
++	auto &b = impl.builder();
++	uint32_t id = 0;
++	if (!get_constant_operand(inst, 0, &id))
++	{
++		LOGE("xbox intrinsic '%s' without a constant id.\n", inst->getCalledFunction()->getName().data());
++		return false;
++	}
++	spv::Id u32 = u32_type(impl);
++
++	switch (id)
++	{
++	case Min3F32: return emit_three_way(impl, inst, true, -1);
++	case Max3F32: return emit_three_way(impl, inst, true, 1);
++	case Med3F32: return emit_three_way(impl, inst, true, 0);
++	case Min3U32: return emit_three_way(impl, inst, false, -1);
++	case Max3U32: return emit_three_way(impl, inst, false, 1);
++	case Med3U32: return emit_three_way(impl, inst, false, 0);
++
++	case Bfi:
++	{
++		// V_BFI_B32: D = (S0 & S1) | (~S0 & S2). ISA + USE (S0 is a constant mask: 127, 1023, 0).
++		spv::Id s0 = operand(impl, inst, 1), s1 = operand(impl, inst, 2), s2 = operand(impl, inst, 3);
++		spv::Id x = emit(impl, spv::OpBitwiseAnd, u32, { s0, s1 });
++		spv::Id y = emit(impl, spv::OpBitwiseAnd, u32, { emit(impl, spv::OpNot, u32, { s0 }), s2 });
++		auto *o = impl.allocate(spv::OpBitwiseOr, inst);
++		o->add_ids({ x, y });
++		impl.add(o);
++		return true;
++	}
++
++	case Ballot64:
++	{
++		// (condition as i32) -> {lo, hi} mask of active lanes with the condition set. ISA + USE.
++		spv::Id cond = emit(impl, spv::OpINotEqual, b.makeBoolType(), { operand(impl, inst, 1), b.makeUintConstant(0) });
++		spv::Id ballot = emit(impl, spv::OpGroupNonUniformBallot, b.makeVectorType(u32, 4),
++		                      { b.makeUintConstant(spv::ScopeSubgroup), cond });
++		b.addCapability(spv::CapabilityGroupNonUniformBallot);
++		auto *o = impl.allocate(spv::OpCompositeConstruct, inst);
++		o->add_ids({ extract(impl, u32, ballot, 0), extract(impl, u32, ballot, 1) });
++		impl.add(o);
++		return true;
++	}
++
++	case MakeUniform:
++		// (value) -> the value of the first active lane (v_readfirstlane). ISA.
++		return emit_wave_read_lane_first_instruction(impl, inst);
++
++	case ReadLane:
++		// (value, lane) -> value in that lane (v_readlane). ISA; operands as dx.op.waveReadLaneAt.
++		return emit_wave_read_lane_at_instruction(impl, inst);
++
++	case LaneSwizzle:
++	{
++		// (value, pattern) as ds_swizzle_b32. pattern bit 15 clear: bit-mask mode inside groups of
++		// 32 lanes, source = ((lane & and) | or) ^ xor with and = [4:0], or = [9:5], xor = [14:10];
++		// set: quad-permute mode with 2-bit selectors in [7:0]. ISA + USE (the observed constants
++		// 30, 120, 240 decode to the broadcasts of a group prefix scan).
++		uint32_t pattern = 0;
++		if (!get_constant_operand(inst, 2, &pattern))
++		{
++			LOGE("xbox.LaneSwizzle with a non-constant pattern.\n");
++			return false;
++		}
++		spv::Id lane = lane_id(impl);
++		spv::Id src;
++		if ((pattern & 0x8000u) == 0)
++		{
++			uint32_t and_mask = pattern & 31u, or_mask = (pattern >> 5) & 31u, xor_mask = (pattern >> 10) & 31u;
++			spv::Id group = emit(impl, spv::OpBitwiseAnd, u32, { lane, b.makeUintConstant(~31u) });
++			spv::Id in_group = emit(impl, spv::OpBitwiseAnd, u32, { lane, b.makeUintConstant(and_mask) });
++			in_group = emit(impl, spv::OpBitwiseOr, u32, { in_group, b.makeUintConstant(or_mask) });
++			in_group = emit(impl, spv::OpBitwiseXor, u32, { in_group, b.makeUintConstant(xor_mask) });
++			src = emit(impl, spv::OpBitwiseOr, u32, { group, in_group });
++		}
++		else
++		{
++			spv::Id quad = emit(impl, spv::OpBitwiseAnd, u32, { lane, b.makeUintConstant(~3u) });
++			spv::Id pos = emit(impl, spv::OpBitwiseAnd, u32, { lane, b.makeUintConstant(3) });
++			spv::Id shift = emit(impl, spv::OpShiftLeftLogical, u32, { pos, b.makeUintConstant(1) });
++			spv::Id sel = emit(impl, spv::OpShiftRightLogical, u32, { b.makeUintConstant(pattern & 0xffu), shift });
++			sel = emit(impl, spv::OpBitwiseAnd, u32, { sel, b.makeUintConstant(3) });
++			src = emit(impl, spv::OpBitwiseOr, u32, { quad, sel });
++		}
++		auto *o = impl.allocate(spv::OpGroupNonUniformShuffle, inst);
++		o->add_ids({ b.makeUintConstant(spv::ScopeSubgroup), operand(impl, inst, 1), src });
++		impl.add(o);
++		b.addCapability(spv::CapabilityGroupNonUniformShuffle);
++		return true;
++	}
++
++	case GetLaneId:
++	{
++		auto *o = impl.allocate(spv::OpLoad, inst);
++		o->add_id(impl.spirv_module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId));
++		impl.add(o);
++		return true;
++	}
++
++	case Mbcnt64:
++	{
++		// (mask {lo, hi}) -> number of set mask bits for lanes below this one
++		// (v_mbcnt_lo + v_mbcnt_hi with an accumulator of 0). ISA + USE (mask from Ballot64).
++		// Lanes-below mask from the lane id (lane < 64): lo = lane >= 32 ? ~0 : (1 << lane) - 1,
++		// hi = lane >= 32 ? (1 << (lane - 32)) - 1 : 0.
++		spv::Id mask = operand(impl, inst, 1);
++		spv::Id lane = lane_id(impl);
++		spv::Id boolean = b.makeBoolType();
++		spv::Id is_hi = emit(impl, spv::OpUGreaterThanEqual, boolean, { lane, b.makeUintConstant(32) });
++		spv::Id sh = emit(impl, spv::OpBitwiseAnd, u32, { lane, b.makeUintConstant(31) });
++		spv::Id below = emit(impl, spv::OpISub, u32,
++		                     { emit(impl, spv::OpShiftLeftLogical, u32, { b.makeUintConstant(1), sh }), b.makeUintConstant(1) });
++		spv::Id lt_lo = emit(impl, spv::OpSelect, u32, { is_hi, b.makeUintConstant(~0u), below });
++		spv::Id lt_hi = emit(impl, spv::OpSelect, u32, { is_hi, below, b.makeUintConstant(0) });
++		spv::Id lo = emit(impl, spv::OpBitwiseAnd, u32, { extract(impl, u32, mask, 0), lt_lo });
++		spv::Id hi = emit(impl, spv::OpBitwiseAnd, u32, { extract(impl, u32, mask, 1), lt_hi });
++		spv::Id count = emit(impl, spv::OpBitCount, u32, { lo });
++		auto *o = impl.allocate(spv::OpIAdd, inst);
++		o->add_ids({ count, emit(impl, spv::OpBitCount, u32, { hi }) });
++		impl.add(o);
++		return true;
++	}
++
++	case SBcnt1U64:
++	{
++		// (mask {lo, hi}) -> population count. ISA + USE.
++		spv::Id mask = operand(impl, inst, 1);
++		spv::Id lo = emit(impl, spv::OpBitCount, u32, { extract(impl, u32, mask, 0) });
++		spv::Id hi = emit(impl, spv::OpBitCount, u32, { extract(impl, u32, mask, 1) });
++		auto *o = impl.allocate(spv::OpIAdd, inst);
++		o->add_ids({ lo, hi });
++		impl.add(o);
++		return true;
++	}
++
++	case WaveMinU32:
++	{
++		auto *o = impl.allocate(spv::OpGroupNonUniformUMin, inst);
++		o->add_id(b.makeUintConstant(spv::ScopeSubgroup));
++		o->add_literal(spv::GroupOperationReduce);
++		o->add_id(operand(impl, inst, 1));
++		impl.add(o);
++		b.addCapability(spv::CapabilityGroupNonUniformArithmetic);
++		return true;
++	}
++
++	case VCndmaskB32:
++	{
++		// (mask {lo, hi}, values {S0, S1}) -> mask[lane] ? S1 : S0 (V_CNDMASK_B32 with VCC = mask).
++		// ISA + USE (the mask comes from Ballot64 or is constant). The {S0, S1} order is verified by
++		// execution: PrefixSum64/128 of XboxBvhBuilder give the exact prefix sum, the reversed order
++		// does not (tests/gpu/xbox_shader_exec).
++		spv::Id mask = operand(impl, inst, 1);
++		spv::Id values = operand(impl, inst, 2);
++		spv::Id cond = mask_bit(impl, mask, lane_id(impl));
++		auto *o = impl.allocate(spv::OpSelect, inst);
++		o->add_ids({ cond, extract(impl, u32, values, 1), extract(impl, u32, values, 0) });
++		impl.add(o);
++		return true;
++	}
++
++	case VPkMinF16:
++	case VPkMaxF16:
++	{
++		// ({h, h}, {h, h}) -> component-wise min/max. ISA.
++		spv::Id f16 = b.makeFloatType(16);
++		GLSLstd450 fn = id == VPkMinF16 ? GLSLstd450NMin : GLSLstd450NMax;
++		spv::Id x = operand(impl, inst, 1), y = operand(impl, inst, 2);
++		spv::Id r0 = emit_glsl(impl, fn, f16, { extract(impl, f16, x, 0), extract(impl, f16, y, 0) });
++		spv::Id r1 = emit_glsl(impl, fn, f16, { extract(impl, f16, x, 1), extract(impl, f16, y, 1) });
++		auto *o = impl.allocate(spv::OpCompositeConstruct, inst);
++		o->add_ids({ r0, r1 });
++		impl.add(o);
++		return true;
++	}
++
++	case VAlignbyteB32:
++	{
++		// V_ALIGNBYTE_B32: D = ({S0, S1} >> (8 * S2[1:0]))[31:0], S0 the high dword. ISA.
++		spv::Id s0 = operand(impl, inst, 1), s1 = operand(impl, inst, 2), s2 = operand(impl, inst, 3);
++		spv::Id shift = emit(impl, spv::OpBitwiseAnd, u32, { s2, b.makeUintConstant(3) });
++		shift = emit(impl, spv::OpShiftLeftLogical, u32, { shift, b.makeUintConstant(3) });
++		spv::Id low = emit(impl, spv::OpShiftRightLogical, u32, { s1, shift });
++		spv::Id inv = emit(impl, spv::OpISub, u32, { b.makeUintConstant(32), shift });
++		inv = emit(impl, spv::OpBitwiseAnd, u32, { inv, b.makeUintConstant(31) });
++		spv::Id high = emit(impl, spv::OpShiftLeftLogical, u32, { s0, inv });
++		spv::Id zero_shift = emit(impl, spv::OpIEqual, b.makeBoolType(), { shift, b.makeUintConstant(0) });
++		high = emit(impl, spv::OpSelect, u32, { zero_shift, b.makeUintConstant(0), high });
++		auto *o = impl.allocate(spv::OpBitwiseOr, inst);
++		o->add_ids({ low, high });
++		impl.add(o);
++		return true;
++	}
++
++	case GlobalLoadDword:
++	case SLoadDword: return emit_global_load(impl, inst, 1);
++	case GlobalLoadDwordx2: return emit_global_load(impl, inst, 2);
++	case GlobalLoadDwordx3: return emit_global_load(impl, inst, 3);
++	case GlobalLoadDwordx4: return emit_global_load(impl, inst, 4);
++	case GlobalStoreDword: return emit_global_store(impl, inst, 1);
++	case GlobalStoreDwordx2: return emit_global_store(impl, inst, 2);
++	case GlobalStoreDwordx3: return emit_global_store(impl, inst, 3);
++	case GlobalStoreDwordx4: return emit_global_store(impl, inst, 4);
++	case GlobalAtomicAdd: return emit_global_atomic(impl, inst, spv::OpAtomicIAdd);
++	case GlobalAtomicSub: return emit_global_atomic(impl, inst, spv::OpAtomicISub);
++	case GlobalAtomicFMin: return emit_global_atomic(impl, inst, spv::OpAtomicFMinEXT);
++	case GlobalAtomicFMax: return emit_global_atomic(impl, inst, spv::OpAtomicFMaxEXT);
++
++	default:
++		LOGE("Unsupported xbox intrinsic '%s' (id %u).\n", inst->getCalledFunction()->getName().data(), id);
++		return false;
++	}
++}
++} // namespace dxil_spv
+diff --git a/opcodes/dxil/dxil_xbox.hpp b/opcodes/dxil/dxil_xbox.hpp
+new file mode 100644
+index 00000000..fa3710fa
+--- /dev/null
++++ b/opcodes/dxil/dxil_xbox.hpp
+@@ -0,0 +1,22 @@
++/* Copyright (c) 2026 The Xbox-on-Linux compatibility layer authors
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * Lowering of the Xbox Series DXIL intrinsics (external functions named "xbox.*") to SPIR-V.
++ */
++#pragma once
++
++#include "opcodes/opcodes.hpp"
++
++namespace dxil_spv
++{
++// True when a declared xbox.* function reads or writes memory through a raw 64-bit address,
++// so the module needs PhysicalStorageBuffer64 addressing.
++bool module_uses_xbox_global_memory(const llvm::Module &module);
++
++bool emit_xbox_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++
++// llvm.* intrinsics the console compiler leaves in DXIL (DXC does not), which the converter would
++// otherwise skip as no-ops. Sets *handled when the call is one of them.
++bool emit_xbox_llvm_intrinsic(Converter::Impl &impl, const llvm::CallInst *instruction, bool *handled);
++} // namespace dxil_spv

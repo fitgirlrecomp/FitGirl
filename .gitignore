@@ -16,3 +16,9 @@ __pycache__/
 *.pdb
 /analysis/re/
 /GTA6/
+
+# Markdown files ignored
+*.md
+!tests/
+!tests/**/*.md
+/third_party/dxil-spirv/

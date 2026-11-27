@@ -24,14 +24,15 @@ add_executable(harness_tests
     test_topology.cpp
     test_pe.cpp
     test_xmem.cpp
-    test_runtime_guid.cpp)
+    test_runtime_guid.cpp
+    test_shader_container.cpp)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PeFixtures.cmake)
 set(HARNESS_PE_WINE "" CACHE FILEPATH "Wine x64 runner for the PE reference runtime tests")
 include(${CMAKE_SOURCE_DIR}/cmake/RuntimeFixtures.cmake)
 
 target_link_libraries(harness_tests PRIVATE harness_common topology_core inspector_core
-                      harness_loader harness_options xmem_headers runtime_common_headers
+                      harness_loader harness_options xmem_headers runtime_common_headers shader_container
                       ${HARNESS_DOCTEST})
 target_compile_definitions(harness_tests PRIVATE
     HARNESS_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
@@ -81,10 +82,21 @@ add_test(NAME memread_smoke
          COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_memread_smoke.sh" $<TARGET_FILE:memread-bench>)
 set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK gpu)
 
-# E3b smoke run with its K2 negative control (bench/memread).
-add_test(NAME memread_smoke
-         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_memread_smoke.sh" $<TARGET_FILE:memread-bench>)
-set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK gpu)
-
 # T4: null descriptors read zero (ADR-0001), under the validation layer with controls.
 add_subdirectory(gpu/null_descriptor)
+
+# Shader translation over a corpus of dumped title shaders (outside the repository; set
+# HARNESS_SHADER_CORPUS_DIR to a directory of .bin files and HARNESS_SHADER_CORPUS_EXPECT to the
+# expected summary line, e.g. "files=52 translated=51 failed=1 invalid=0").
+set(HARNESS_SHADER_CORPUS_DIR "" CACHE PATH "Directory of dumped shader blobs for shader_corpus")
+set(HARNESS_SHADER_CORPUS_EXPECT "" CACHE STRING "Expected shader-translate summary for the corpus")
+if(HARNESS_HAVE_DXIL_SPIRV)
+    add_subdirectory(gpu/xbox_shader_exec)
+endif()
+if(HARNESS_HAVE_DXIL_SPIRV AND HARNESS_SHADER_CORPUS_DIR AND HARNESS_SHADER_CORPUS_EXPECT)
+    add_test(NAME shader_corpus
+             COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_shader_corpus.sh"
+                     $<TARGET_FILE:shader-translate> "${HARNESS_SHADER_CORPUS_DIR}"
+                     "${HARNESS_SHADER_CORPUS_EXPECT}" "${CMAKE_CURRENT_BINARY_DIR}/tmp/shader-corpus")
+    set_tests_properties(shader_corpus PROPERTIES TIMEOUT 600)
+endif()
