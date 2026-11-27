@@ -1,0 +1,17 @@
+#version 450
+// Random gather: each invocation reads `reads` uvec4 at hashed indices (count is a power of two).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint count; uint threads; uint reads; } p;
+layout(std430, set = 0, binding = 0) readonly buffer Src { uvec4 v[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uint w[]; } o;
+uint hash(uint x) { // lowbias32 (public domain integer hash)
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uvec4 acc = uvec4(0);
+    for (uint k = 0u; k < p.reads; ++k)
+        acc ^= src.v[hash(id * p.reads + k) & (p.count - 1u)];
+    o.w[id] = acc.x ^ acc.y ^ acc.z ^ acc.w;
+}

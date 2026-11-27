@@ -1,0 +1,13 @@
+#version 450
+// Sequential read: grid-stride uvec4 loads; one XOR word per invocation (keeps every load).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint count; uint threads; } p; // count in uvec4 elements
+layout(std430, set = 0, binding = 0) readonly buffer Src { uvec4 v[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uint w[]; } o;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uvec4 acc = uvec4(0);
+    for (uint i = id; i < p.count; i += p.threads)
+        acc ^= src.v[i];
+    o.w[id] = acc.x ^ acc.y ^ acc.z ^ acc.w;
+}

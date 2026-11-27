@@ -39,6 +39,7 @@ add_subdirectory(tools/vkmem-inventory)
 add_subdirectory(tools/vkcaps-inventory)
 add_subdirectory(tools/executable-inspector)
 add_subdirectory(bench/pcie)
+add_subdirectory(bench/memread)
 
 if(HARNESS_BUILD_TESTS)
     enable_testing()

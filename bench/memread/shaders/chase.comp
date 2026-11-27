@@ -1,0 +1,12 @@
+#version 450
+// Dependent load latency: one invocation follows a cyclic permutation of indices.
+layout(local_size_x = 1) in;
+layout(push_constant) uniform P { uint steps; } p;
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint v[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uint w[]; } o;
+void main() {
+    uint idx = 0u;
+    for (uint i = 0u; i < p.steps; ++i)
+        idx = src.v[idx];
+    o.w[0] = idx;
+}

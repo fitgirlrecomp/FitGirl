@@ -1,0 +1,4 @@
+#version 450
+// K1: an empty dispatch (timestamp and dispatch floor).
+layout(local_size_x = 1) in;
+void main() {}
