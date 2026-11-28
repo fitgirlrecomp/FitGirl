@@ -100,6 +100,8 @@ bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, struct Recordin
 // Device address of the VA table's first level (for shaders), 0 when unavailable.
 uint64_t va_table_device_address();
 bool retain_gpu_allocations(struct Recording* recording);
+// A temporary owning lease for synchronous Vulkan operations outside a command-list recording.
+bool acquire_buffer_range(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Object** owner);
 // The title address and desc of one of our resources; false for anything else.
 bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc);
 void resource_setup();

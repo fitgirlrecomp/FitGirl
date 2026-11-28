@@ -320,6 +320,8 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
     VkBuffer vd{}, vs{};
     uint64_t od = 0, os = 0;
     if (!l->recording || !resource_vk_buffer(dst, &vd, &od) || !resource_vk_buffer(src, &vs, &os)) {
+        if (l->recording)
+            l->ownership->valid = false;
         Line()
             .str("d3d12_xs.dll: CopyBufferRegion not recorded (closed list or unbacked resource)")
             .kv("dst", reinterpret_cast<uint64_t>(dst))

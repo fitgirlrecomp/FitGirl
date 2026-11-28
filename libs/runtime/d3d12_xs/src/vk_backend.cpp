@@ -72,20 +72,38 @@ bool create() {
     app.pApplicationName = "d3d12_xs";
     app.pEngineName = "harness-d3d12_xs";
     app.apiVersion = VK_API_VERSION_1_3;
-    const char* instance_ext[] = {"VK_KHR_surface", "VK_KHR_win32_surface"};
+    const char* instance_ext[] = {"VK_KHR_surface", "VK_KHR_win32_surface",
+                                  "VK_KHR_get_surface_capabilities2", "VK_EXT_surface_maintenance1"};
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
-    ici.enabledExtensionCount = 2;
+    ici.enabledExtensionCount = 4;
     ici.ppEnabledExtensionNames = instance_ext;
+    // Query optional instance dependencies before requesting them, including on compute-only hosts.
+    auto enumerate_instance = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        gip(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+    VkExtensionProperties instance_properties[64]{};
+    uint32_t instance_count = 64;
+    bool has_maintenance = false, has_surface_queries = false;
+    if (enumerate_instance && enumerate_instance(nullptr, &instance_count, instance_properties) >= 0)
+        for (uint32_t i = 0; i < instance_count; ++i) {
+            has_maintenance |= same_name(instance_properties[i].extensionName, "VK_EXT_surface_maintenance1");
+            has_surface_queries |= same_name(instance_properties[i].extensionName, "VK_KHR_get_surface_capabilities2");
+        }
+    ici.enabledExtensionCount = has_maintenance && has_surface_queries ? 4 : 2;
     VkResult r = create_instance(&ici, nullptr, &b.instance);
+    const bool surface_maintenance = r == VK_SUCCESS && ici.enabledExtensionCount == 4;
     if (r != VK_SUCCESS) {
-        fail("vkCreateInstance with surface extensions", r);
-        ici.enabledExtensionCount = 0;
+        ici.enabledExtensionCount = 2;
         r = create_instance(&ici, nullptr, &b.instance);
         if (r != VK_SUCCESS) {
-            fail("vkCreateInstance", r);
-            return false;
+            fail("vkCreateInstance with surface extensions", r);
+            ici.enabledExtensionCount = 0;
+            r = create_instance(&ici, nullptr, &b.instance);
+            if (r != VK_SUCCESS) {
+                fail("vkCreateInstance", r);
+                return false;
+            }
         }
     }
 
@@ -140,6 +158,7 @@ bool create() {
         VkPhysicalDeviceProperties p{};
         get_props(b.physical, &p);
         b.max_push_constants = p.limits.maxPushConstantsSize;
+        b.max_image_dimension_2d = p.limits.maxImageDimension2D;
         b.storage_buffer_alignment = p.limits.minStorageBufferOffsetAlignment;
         b.max_storage_buffer_range = p.limits.maxStorageBufferRange;
         b.timestamp_period = p.limits.timestampPeriod;
@@ -164,10 +183,23 @@ bool create() {
 
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{};
+    maintenance.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
+    if (surface_maintenance && has_device_extension(enum_dev_ext, b.physical, "VK_EXT_swapchain_maintenance1"))
+        f12.pNext = &maintenance;
+    const bool has_robustness2 =
+        has_device_extension(enum_dev_ext, b.physical, "VK_EXT_robustness2");
+    VkPhysicalDeviceRobustness2FeaturesEXT robustness{};
+    robustness.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+    if (has_robustness2) {
+        robustness.pNext = f12.pNext;
+        f12.pNext = &robustness;
+    }
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f12;
     get_features2(b.physical, &f2);
+    b.presentation_fences = maintenance.swapchainMaintenance1 == VK_TRUE;
     b.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
     b.buffer_device_address = f12.bufferDeviceAddress == VK_TRUE;
     VkPhysicalDeviceVulkan12Features enable12{};
@@ -184,6 +216,15 @@ bool create() {
     VkPhysicalDeviceVulkan13Features enable13{};
     enable13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     enable13.synchronization2 = VK_TRUE;
+    VkPhysicalDeviceRobustness2FeaturesEXT enable_robustness{};
+    enable_robustness.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+    b.robust_buffers = robustness.robustBufferAccess2 && f2.features.robustBufferAccess;
+    enable_robustness.robustBufferAccess2 = b.robust_buffers;
+    enable13.pNext = b.presentation_fences ? &maintenance : nullptr;
+    if (b.robust_buffers) {
+        enable_robustness.pNext = enable13.pNext;
+        enable13.pNext = &enable_robustness;
+    }
     enable12.pNext = &enable13;
     VkPhysicalDeviceFeatures2 enable2{};
     enable2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -193,14 +234,17 @@ bool create() {
     enable2.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
     enable2.features.shaderInt64 = f2.features.shaderInt64;
     enable2.features.shaderInt16 = f2.features.shaderInt16;
-    b.robust_buffers = f2.features.robustBufferAccess == VK_TRUE;
     enable2.features.robustBufferAccess = f2.features.robustBufferAccess;
 
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =
         has_device_extension(enum_dev_ext, b.physical, "VK_EXT_external_memory_host");
-    const char* device_ext[2];
+    const char* device_ext[4];
     uint32_t n_ext = 0;
+    if (b.robust_buffers)
+        device_ext[n_ext++] = "VK_EXT_robustness2";
+    if (b.presentation_fences)
+        device_ext[n_ext++] = "VK_EXT_swapchain_maintenance1";
     if (b.swapchain)
         device_ext[n_ext++] = "VK_KHR_swapchain";
     if (b.external_memory_host)
@@ -211,6 +255,15 @@ bool create() {
         gip(b.instance, "vkGetPhysicalDeviceMemoryProperties"));
     if (get_mem)
         get_mem(b.physical, &b.memory);
+    if (b.robust_buffers && get_props2) {
+        VkPhysicalDeviceRobustness2PropertiesEXT bounds{};
+        bounds.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props.pNext = &bounds;
+        get_props2(b.physical, &props);
+        b.storage_buffer_bounds_alignment = bounds.robustStorageBufferAccessSizeAlignment;
+    }
     if (b.external_memory_host && get_props2) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{};
         hp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
@@ -250,6 +303,9 @@ bool create() {
         .kv("timeline", b.timeline_semaphore)
         .kv("bda", b.buffer_device_address)
         .kv("swapchain", b.swapchain)
+        .kv("presentation_fences", b.presentation_fences)
+        .kv("robust_buffer_access2", b.robust_buffers)
+        .kv("buffer_bounds_align", b.storage_buffer_bounds_alignment)
         .kv("external_memory_host", b.external_memory_host)
         .kv("host_align", b.host_pointer_alignment)
         .emit();

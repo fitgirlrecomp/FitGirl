@@ -299,6 +299,11 @@ void build_layout(const uint8_t* p, const Summary& s, RootLayout* out) {
                 out->why = "only one SRV/UAV buffer descriptor per table is supported";
                 continue;
             }
+            if (s.version == 1 || (get32(range + 16) & 1)) {
+                out->supported = false;
+                out->why = "volatile descriptor tables need execution-time updates";
+                continue;
+            }
             rp.table_kind = get32(range) == 0 ? 5 : 6;
             rp.reg = get32(range + 8);
             rp.space = get32(range + 12);
@@ -335,9 +340,9 @@ void build_layout(const uint8_t* p, const Summary& s, RootLayout* out) {
     if (!out->supported || b.device == VK_NULL_HANDLE)
         return;
     if (tables) {
-        if (!b.robust_buffers) {
+        if (!b.robust_buffers || !b.storage_buffer_bounds_alignment) {
             out->supported = false;
-            out->why = "bounded descriptor access requires robustBufferAccess";
+            out->why = "bounded descriptor access requires robustBufferAccess2";
             return;
         }
         VkDescriptorSetLayoutBinding bindings[kMaxRootParams]{};

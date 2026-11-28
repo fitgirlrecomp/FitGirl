@@ -21,12 +21,14 @@ struct Backend {
     bool pipeline_statistics = false; // VkPhysicalDeviceFeatures::pipelineStatisticsQuery enabled
     bool buffer_device_address = false;
     bool swapchain = false;
-    bool robust_buffers = false;
+    bool presentation_fences = false;
+    bool robust_buffers = false; // robustBufferAccess2: out-of-view stores must be discarded
     uint64_t storage_buffer_alignment = 0, max_storage_buffer_range = 0;
+    uint64_t storage_buffer_bounds_alignment = 0;
     bool external_memory_host = false; // VK_EXT_external_memory_host enabled
     uint64_t host_pointer_alignment = 0;
     VkPhysicalDeviceMemoryProperties memory{};
-    void* queue_lock = nullptr; // SRWLOCK: vkQueueSubmit2 needs external synchronization
+    mutable void* queue_lock = nullptr; // SRWLOCK: vkQueueSubmit2 needs external synchronization
 
     PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
     PFN_vkGetDeviceProcAddr get_device_proc = nullptr;
@@ -76,6 +78,7 @@ struct Backend {
     PFN_vkCmdPushConstants cmd_push_constants = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkGetBufferDeviceAddress buffer_device_address_of = nullptr;
+    uint32_t max_image_dimension_2d = 0;
     uint32_t max_push_constants = 0; // VkPhysicalDeviceLimits::maxPushConstantsSize
     float timestamp_period = 0;      // ... ::timestampPeriod (ns per tick; 0: none)
     uint32_t timestamp_valid_bits = 0; // of the queue family used
