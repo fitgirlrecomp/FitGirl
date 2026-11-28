@@ -1,5 +1,8 @@
 unknown queue IID cleared observed=1 expected=1 ok
 invalid queue capacity observed=1 expected=1 ok
+title queue IID accepted by CreateQueue1 observed=1 expected=1 ok
+title queue answers the emulation queue IID observed=1 expected=1 ok
+queried queue reference counted observed=1 expected=1 ok
 pending before submit with destination untouched observed=1 expected=1 ok
 descriptor snapshot and exact unaligned read observed=1 expected=1 ok
 64-bit offset beyond EOF observed=1 expected=1 ok
