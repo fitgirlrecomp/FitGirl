@@ -337,13 +337,13 @@ HRESULT create_compute_pipeline_x(const void* desc_in, uint64_t arg2, uint64_t a
     auto* p = static_cast<Pipeline*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Pipeline) + d.cs_bytes));
     if (p == nullptr)
         return kOutOfMemory;
-    if (g_vt_pipeline[0] == nullptr) {
-        init_vtable(g_vt_pipeline);
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_pipeline, &once, [](void**) {
         g_vt_pipeline[1] = reinterpret_cast<void*>(&pipeline_add_ref);
         g_vt_pipeline[2] = reinterpret_cast<void*>(&pipeline_release);
         g_vt_pipeline[6] = reinterpret_cast<void*>(&object_set_name);
         g_vt_pipeline[7] = reinterpret_cast<void*>(&pipeline_get_device);
-    }
+    });
     *p = Pipeline{{g_vt_pipeline, "d3d12_xs.dll", "ID3D12PipelineState(compute)", &kPipelineIid},
                   1,
                   d,
@@ -540,13 +540,13 @@ HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void*
     }
     if (log)
         l.kv("shaders", p->stage_count).emit();
-    if (g_vt_stream_pipeline[0] == nullptr) {
-        init_vtable(g_vt_stream_pipeline);
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_stream_pipeline, &once, [](void**) {
         g_vt_stream_pipeline[1] = reinterpret_cast<void*>(&stream_pipeline_add_ref);
         g_vt_stream_pipeline[2] = reinterpret_cast<void*>(&stream_pipeline_release);
         g_vt_stream_pipeline[6] = reinterpret_cast<void*>(&object_set_name);
         g_vt_stream_pipeline[7] = reinterpret_cast<void*>(&pipeline_get_device);
-    }
+    });
     p->header = Object{g_vt_stream_pipeline, "d3d12_xs.dll", "ID3D12PipelineState(stream)", &kPipelineIid};
     p->refs = 1;
     *out = p;

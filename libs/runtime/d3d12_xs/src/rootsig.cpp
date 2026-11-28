@@ -140,14 +140,14 @@ Blob* make_blob(uint64_t size) {
     auto* b = static_cast<Blob*>(HeapAlloc(GetProcessHeap(), 0x8 /* zero */, sizeof(Blob) + size));
     if (b == nullptr)
         return nullptr;
-    if (g_vt_blob[0] == nullptr) {
-        init_vtable(g_vt_blob);
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_blob, &once, [](void**) {
         g_vt_blob[0] = reinterpret_cast<void*>(&blob_query);
         g_vt_blob[1] = reinterpret_cast<void*>(&blob_add_ref);
         g_vt_blob[2] = reinterpret_cast<void*>(&blob_release);
         g_vt_blob[3] = reinterpret_cast<void*>(&blob_pointer);
         g_vt_blob[4] = reinterpret_cast<void*>(&blob_size);
-    }
+    });
     b->header = Object{g_vt_blob, "d3d12_xs.dll", "ID3DBlob", &kBlobIid};
     b->refs = 1;
     b->size = size;
@@ -450,13 +450,13 @@ HRESULT create_root_signature(uint32_t node_mask, const void* blob, uint64_t siz
         HeapAlloc(GetProcessHeap(), 0, sizeof(RootSignature) + part));
     if (r == nullptr)
         return kOutOfMemory;
-    if (g_vt_rootsig[0] == nullptr) {
-        init_vtable(g_vt_rootsig);
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_rootsig, &once, [](void**) {
         g_vt_rootsig[1] = reinterpret_cast<void*>(&rootsig_add_ref);
         g_vt_rootsig[2] = reinterpret_cast<void*>(&rootsig_release);
         g_vt_rootsig[6] = reinterpret_cast<void*>(&object_set_name);
         g_vt_rootsig[7] = reinterpret_cast<void*>(&rootsig_get_device);
-    }
+    });
     *r = RootSignature{{g_vt_rootsig, "d3d12_xs.dll", "ID3D12RootSignature", &kRootSignatureIid},
                        1,
                        s,

@@ -226,6 +226,13 @@ void start(void) {
     int pass = ok("c1 root signature from the shader's RTS0",
                   ((int (*)(object*, unsigned, const void*, unsigned long long, const void*, void**))dev->vtable[16])(
                       dev, 0, blob, (unsigned long long)size, rootsig_iid, (void**)&c.rs) == 0 && c.rs);
+    if (c.rs) { /* QueryInterface takes a reference: Release(original) must leave the queried one */
+        static const unsigned char iunknown[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
+        object* q = 0;
+        const int qi = ((int (*)(object*, const void*, void**))c.rs->vtable[0])(c.rs, iunknown, (void**)&q) == 0 && q == c.rs;
+        pass &= ok("c1b QueryInterface(IUnknown) on the root signature takes a reference",
+                   qi && ((refcount_fn)c.rs->vtable[2])(c.rs) == 1);
+    }
     struct { void* rs; const void* cs; unsigned long long n; unsigned node; const void* cc; unsigned long long cn; unsigned flags; } cd =
         {c.rs, blob, (unsigned long long)size, 0, 0, 0, 0};
     pass &= ok("c2 compute pipeline (slot 62)",

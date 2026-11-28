@@ -546,3 +546,24 @@ if(HARNESS_HAVE_XSHADER_DLL)
         endforeach()
     endif()
 endif()
+
+# --- Our xg_xs.dll (libs/runtime/xg): COM ownership and argument checks ----------------------
+set(_xgx_out "${_rt_out}/xg")
+set(_xgx_dll "${CMAKE_BINARY_DIR}/runtime/xg/xg_xs.dll")
+add_custom_command(
+    OUTPUT "${_xgx_out}/xg_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xgx_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xgx_dll}" "${_xgx_out}/xg_xs.dll"
+    COMMAND ${_rt_cc} -o "${_xgx_out}/xg_test.exe" "${_rt_src}/xg/xg_test.c" "${_rt_out}/kernel32.lib"
+            -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/xg/xg_test.c" "${_rt_src}/tls/common.h" "${_xgx_dll}" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xg/xg_test.exe"
+    VERBATIM)
+add_custom_target(xg_fixture ALL DEPENDS "${_xgx_out}/xg_test.exe")
+add_dependencies(xg_fixture xg_dll)
+add_test(NAME wine_xg_com_ownership
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/xg/expected-xg-pass.txt" "${_xgx_out}/xg_test.exe")
+set_tests_properties(wine_xg_com_ownership PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_xg_com_ownership PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()

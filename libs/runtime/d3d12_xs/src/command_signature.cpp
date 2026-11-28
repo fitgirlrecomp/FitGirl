@@ -115,13 +115,13 @@ HRESULT create_command_signature(const void* desc_in, const void* root_signature
         HeapAlloc(GetProcessHeap(), 0, sizeof(CommandSignature) + arg_bytes));
     if (s == nullptr)
         return kOutOfMemory;
-    if (g_vt_signature[0] == nullptr) {
-        init_vtable(g_vt_signature);
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_signature, &once, [](void**) {
         g_vt_signature[1] = reinterpret_cast<void*>(&signature_add_ref);
         g_vt_signature[2] = reinterpret_cast<void*>(&signature_release);
         g_vt_signature[6] = reinterpret_cast<void*>(&object_set_name);
         g_vt_signature[7] = reinterpret_cast<void*>(&signature_get_device);
-    }
+    });
     *s = CommandSignature{
         {g_vt_signature, "d3d12_xs.dll", "ID3D12CommandSignature", &kCommandSignatureIid},
         1,
