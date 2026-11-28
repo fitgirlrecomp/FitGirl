@@ -26,10 +26,52 @@ __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 }
 
 namespace d3d {
+extern "C" {
+__declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+struct ProbeMemInfo {
+    void* base;
+    void* allocation_base;
+    rt::DWORD allocation_protect;
+    uint16_t partition;
+    size_t region_size;
+    rt::DWORD state, protect, type;
+};
+__declspec(dllimport) size_t VirtualQuery(const void*, ProbeMemInfo*, size_t);
+}
+
 namespace {
 
 using namespace rt::com;
 using rt::Line;
+
+// Logs how the 64 KiB guest page(s) around `va` look to the host: whether a host-pointer import of
+// the page-rounded range would be possible (every page committed, no guard / no-access).
+void probe_pages(const char* what, uint64_t va, uint64_t bytes) {
+    const uint64_t start = va & ~0xffffull, end = (va + bytes + 0xffff) & ~0xffffull;
+    uint64_t committed = 0, other = 0;
+    for (uint64_t at = start; at < end;) {
+        ProbeMemInfo m{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &m, sizeof m) == 0) {
+            other += 0x1000;
+            at += 0x1000;
+            continue;
+        }
+        const uint64_t next = reinterpret_cast<uint64_t>(m.base) + m.region_size;
+        const bool ok = m.state == 0x1000 && (m.protect & 0x101) == 0 && m.protect != 0;
+        (ok ? committed : other) += (next < end ? next : end) - at;
+        at = next;
+    }
+    Line()
+        .str("d3d12_xs.dll: guest range probe ")
+        .str(what)
+        .kv("va", va)
+        .kv("bytes", bytes)
+        .kv("rounded_start", start)
+        .kv("rounded_end", end)
+        .kv("committed_bytes", committed)
+        .kv("other_bytes", other)
+        .emit();
+}
 
 } // namespace
 
@@ -177,6 +219,34 @@ void unresolved(CommandList* l, uint64_t a, uint64_t b, uint64_t c) {
             .emit();
 }
 
+constinit const void* g_last_rt = nullptr; // render target of the latest recorded RDNA draw
+
+// Reads `bytes` of title memory at `va` when it is committed and readable.
+bool read_guest(uint64_t va, void* out, uint64_t bytes) {
+    ProbeMemInfo m{};
+    if (va < 0x10000 || VirtualQuery(reinterpret_cast<const void*>(va), &m, sizeof m) == 0 ||
+        m.state != 0x1000 || (m.protect & 0x101) != 0 || m.protect == 0 ||
+        va + bytes > reinterpret_cast<uint64_t>(m.base) + m.region_size)
+        return false;
+    __builtin_memcpy(out, reinterpret_cast<const void*>(va), bytes);
+    return true;
+}
+
+void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
+    static constinit uint64_t n = 0;
+    stats::add(stats::kRdnaDrawsRefused);
+    if (rt::should_log(rt::bump(&n), 16))
+        Line().str("d3d12_xs.dll: RDNA draw refused: ").str(why).kv("a", a).kv("b", b).emit();
+}
+
+// DrawInstanced on a final RDNA2 graphics pipeline. The shader ABI is the one decoded from the
+// first title pipeline pair (PS c4ec50ad3da88a5a, VS 66479e9f045dd1aa): VS user SGPRs s[0:1] = the
+// address of a table whose first four dwords are the V# of vertex buffer 0 (built here from the
+// IA view: stride and size of the view; typed fetch formats come from the instructions), s2 = base
+// vertex (0: gl_VertexIndex includes the first vertex); PS s8 = the 32-bit address of the root
+// descriptor table the title built in its own memory, whose first dwords are the V# of a constant
+// buffer. HYPOTHESES (not established for other pipelines): root parameter 0 is the PS table, and
+// the VS needs only vertex buffer 0.
 void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance) {
     if (bridge_active(l)) {
         graphics_draw(l, count, instances, first, first_instance);
@@ -192,34 +262,155 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
             .kv("instances", instances)
             .kv("first", first)
             .kv("pso", reinterpret_cast<uint64_t>(s ? s->pso : nullptr))
-            .kv("root_sig", reinterpret_cast<uint64_t>(s ? s->root_sig : nullptr))
             .kv("topology", s ? s->topology : 0)
             .kv("rtvs", s ? s->rtv_count : 0)
             .kv("vertex_views", s ? s->vertex_views : 0);
-        if (s != nullptr) {
-            if (s->vertex_views != 0)
-                ln.kv("vb0", s->vb[0].address).kv("vb0_bytes", s->vb[0].bytes).kv("vb0_stride", s->vb[0].stride);
-            for (uint32_t i = 0; i < 4; ++i)
-                if (s->args[i].kind != 0)
-                    ln.str(" arg").dec(i).str("=").dec(s->args[i].kind).str(":").hex(s->args[i].value);
-        }
+        if (s != nullptr && s->vertex_views != 0)
+            ln.kv("vb0", s->vb[0].address).kv("vb0_bytes", s->vb[0].bytes).kv("vb0_stride", s->vb[0].stride);
         ln.emit();
-        // Diagnostic: whether the vertex memory is reachable by the GPU (an import holds it) and
-        // what it contains (the title's memory is readable in this process at the same address).
-        if (s != nullptr && s->vertex_views != 0 && s->vb[0].bytes >= 72) {
-            uint64_t device = 0;
-            const bool mapped = va_to_device(s->vb[0].address, s->vb[0].bytes, &device);
-            Line v;
-            v.str("d3d12_xs.dll: draw vertex data").kv("va", s->vb[0].address).kv("gpu_mapped", mapped ? 1u : 0u);
-            const auto* d = reinterpret_cast<const uint32_t*>(s->vb[0].address);
-            for (unsigned i = 0; i < 18; ++i)
-                v.str(" ").hex_digits(d[i], 8);
-            v.emit();
+    }
+    if (s == nullptr || s->pso == nullptr)
+        return refuse("no final graphics pipeline bound");
+    FinalStages st{};
+    if (!final_pipeline_stages(s->pso, &st))
+        return refuse("a stage did not translate");
+    if (st.ps_textures != 0)
+        return refuse("pixel shader samples textures (tables of T#/S# not built yet)");
+    if (st.ps_flat != 0)
+        return refuse("flat attributes with the rect list emulation");
+    const bool rect = s->topology == 0x11;
+    if (!rect && s->topology != 4)
+        return refuse("topology not supported", s->topology);
+    if (rect && count != 3)
+        return refuse("rect list with a vertex count other than 3", count);
+    if (s->rtv_count != 1)
+        return refuse("render target configuration", s->rtv_count, s->dsv);
+    // A bound depth-stencil view is IGNORED (no depth test or write): the pipeline's depth state
+    // is not decoded. Such draws are counted so that a frame using them is not mistaken for a
+    // verified one.
+    if (s->dsv != 0)
+        stats::add(stats::kRdnaDrawsDepthIgnored);
+    if (s->viewports != 1 || s->scissors != 1)
+        return refuse("viewport / scissor not set");
+    if (s->vertex_views == 0 || s->vb[0].stride == 0 || s->vb[0].stride > 0x3fff)
+        return refuse("no usable vertex buffer 0");
+    if (s->args[0].kind != 1)
+        return refuse("root parameter 0 is not a descriptor table");
+    const uint64_t table_va = s->args[0].value;
+    if ((table_va >> 32) != 0)
+        return refuse("pixel-shader table address does not fit 32 bits", table_va);
+    // The render target.
+    HeapSlot slot{};
+    ImageRef img{};
+    if (!heap_locate(s->rtv[0], &slot) || slot.canonical == nullptr ||
+        slot.canonical->kind != DescriptorKind::rtv ||
+        !resource_image(slot.canonical->resource, &img) || img.format != VK_FORMAT_R8G8B8A8_UNORM)
+        return refuse("render target view does not resolve to an RGBA8 image");
+    // Guest memory the shaders read: the vertex buffer, the descriptor table and the constant
+    // buffer its first V# describes.
+    uint32_t vsharp[4] = {};
+    if (!va_import_guest(s->vb[0].address, s->vb[0].bytes) || !va_import_guest(table_va, 64) ||
+        !read_guest(table_va, vsharp, sizeof vsharp))
+        return refuse("guest memory of the vertex buffer or the table is not importable", s->vb[0].address, table_va);
+    const uint64_t cb_base = vsharp[0] | (uint64_t{vsharp[1] & 0xffff} << 32);
+    const uint64_t cb_bytes = uint64_t{(vsharp[1] >> 16) & 0x3fff} * (vsharp[2] != 0 ? vsharp[2] : 1);
+    if (cb_bytes == 0 || !va_import_guest(cb_base, cb_bytes))
+        return refuse("constant buffer of the table's first V# is not importable", cb_base, cb_bytes);
+    {
+        static constinit uint64_t shown = 0;
+        if (rt::should_log(rt::bump(&shown), 4)) {
+            Line ln;
+            ln.str("d3d12_xs.dll: draw inputs: table V#").hex_digits(vsharp[0], 8).str(" ").hex_digits(vsharp[1], 8).str(" ").hex_digits(vsharp[2], 8).str(" ").hex_digits(vsharp[3], 8).str(" CB:");
+            uint32_t cb[24] = {};
+            const uint64_t n = cb_bytes < sizeof cb ? cb_bytes : sizeof cb;
+            if (read_guest(cb_base, cb, n))
+                for (uint64_t i = 0; i < n / 4; ++i)
+                    ln.str(" ").hex_digits(cb[i], 8);
+            ln.emit();
         }
     }
+    // The vertex fetch table: one V# (4 dwords): base, stride, records, dst_sel XYZW.
+    uint8_t* host = nullptr;
+    uint64_t vs_table = 0;
+    if (!arena_alloc(64, &host, &vs_table))
+        return refuse("descriptor arena exhausted");
+    auto* v = reinterpret_cast<uint32_t*>(host);
+    v[0] = static_cast<uint32_t>(s->vb[0].address);
+    v[1] = static_cast<uint32_t>(s->vb[0].address >> 32) | (s->vb[0].stride << 16);
+    v[2] = s->vb[0].bytes / s->vb[0].stride;
+    v[3] = 0xfac;
+    RdnaDraw d{};
+    d.vs = st.vs;
+    d.ps = st.ps;
+    d.vs_bytes = st.vs_bytes;
+    d.ps_bytes = st.ps_bytes;
+    d.ps_textures = 0;
+    d.rect_list = rect;
+    if (rect) {
+        // The geometry shader passes locations 0..n-1: the vertex outputs must be exactly those.
+        const uint32_t m = st.vs_params;
+        if (m == 0 || (m & (m + 1)) != 0 || m > 0xff || (st.ps_smooth & ~m) != 0)
+            return refuse("vertex outputs are not locations 0..n-1 (rect list emulation)", m, st.ps_smooth);
+        d.gs_params = static_cast<uint32_t>(__builtin_popcount(m));
+    }
+    d.image = reinterpret_cast<uint64_t>(img.image);
+    d.format = img.format;
+    d.width = img.width;
+    d.height = img.height;
+    d.owner = const_cast<void*>(slot.canonical->resource);
+    __builtin_memcpy(d.viewport, s->viewport, sizeof d.viewport);
+    __builtin_memcpy(d.scissor, s->scissor, sizeof d.scissor);
+    auto* push = reinterpret_cast<uint32_t*>(d.push);
+    push[0] = static_cast<uint32_t>(vs_table);
+    push[1] = static_cast<uint32_t>(vs_table >> 32);
+    push[2] = 0;
+    push[16 + 8] = static_cast<uint32_t>(table_va);
+    d.vertex_count = count;
+    d.instances = instances;
+    d.first_vertex = first;
+    d.first_instance = first_instance;
+    d.cache = st.cache;
+    if (!graphics_rdna_draw(l, d))
+        return refuse("pipeline creation or recording failed");
+    stats::add(stats::kRdnaDrawsRecorded);
+    {
+        static constinit int mode = 0; // 0 unknown, 1 off, 2 on
+        if (mode == 0) {
+            char v[4] = {};
+            // D3D12XS_RDNA_IMMEDIATE: 1 execute at once; 2 prefill the target with magenta, then draw;
+            // 3 prefill only (negative control). Stored as mode + 1 (1 = off).
+            mode = GetEnvironmentVariableA("D3D12XS_RDNA_IMMEDIATE", v, sizeof v) == 1 && v[0] >= '1' && v[0] <= '3'
+                       ? 1 + (v[0] - '0')
+                       : 1;
+        }
+        static constinit uint32_t executed = 0;
+        if (mode >= 2 && executed < 6) {
+            const bool ok = graphics_rdna_draw_immediate(d, static_cast<uint32_t>(mode - 1));
+            ++executed;
+            Line().str("d3d12_xs.dll: RDNA draw executed immediately (diagnostic)").kv("ok", ok ? 1u : 0u).emit();
+            if (ok) {
+                const uint32_t w = img.width, h = img.height;
+                const uint32_t xy[] = {0, 0, w / 2, h / 2, w - 1, h - 1, w / 4, h / 4, 3 * w / 4, 3 * h / 4};
+                uint32_t px[5] = {};
+                if (resource_probe_pixels(slot.canonical->resource, xy, 5, px)) {
+                    Line ln;
+                    ln.str("d3d12_xs.dll: pixels after the draw (RGBA8):");
+                    for (unsigned i = 0; i < 5; ++i)
+                        ln.str(" (").dec(xy[2 * i]).str(",").dec(xy[2 * i + 1]).str(")=").hex_digits(px[i], 8);
+                    ln.emit();
+                }
+                resource_dump_ppm(slot.canonical->resource, "immediate-frame");
+            }
+        }
+    }
+    g_last_rt = slot.canonical->resource;
 }
 
 } // namespace
+
+const void* rdna_last_render_target() {
+    return g_last_rt;
+}
 
 void rdna_reset(CommandList* l) {
     if (l->rdna != nullptr)

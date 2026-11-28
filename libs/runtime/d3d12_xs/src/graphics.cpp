@@ -32,6 +32,9 @@ struct Gpu {
     VkDescriptorPool pool;
     XrgPipelineDesc desc;
     XrgImageDesc image_desc;
+    bool borrowed; // image: the VkImage and its memory belong to `root` (a title resource)
+    bool rdna;     // pipeline made from translated RDNA2 stages (no vertex input)
+    bool rect_list;
 };
 constinit void* gpu_vtable[kSlots]{};
 uint32_t add_ref(Gpu* p) {
@@ -53,9 +56,9 @@ uint32_t release(Gpu* p) {
             b.destroy_sampler(b.device, p->sampler, nullptr);
         if (p->view)
             b.destroy_image_view(b.device, p->view, nullptr);
-        if (p->image)
+        if (p->image && !p->borrowed)
             b.destroy_image(b.device, p->image, nullptr);
-        if (p->memory)
+        if (p->memory && !p->borrowed)
             b.free_memory(b.device, p->memory, nullptr);
         if (p->root) {
             using Release = uint32_t (*)(Object*);
@@ -770,7 +773,7 @@ extern "C" int32_t XRuntimeBeginRendering(void* list, void* color, void* depth,
     VkRenderingAttachmentInfo ca{};
     ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     ca.imageView = c->view;
-    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.imageLayout = c->borrowed ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     __builtin_memcpy(ca.clearValue.color.float32, clear, 16);
@@ -837,3 +840,303 @@ extern "C" int32_t XRuntimeSetScissor(void* list, const XrgScissor* r) {
     s->scissor = true;
     return 0;
 }
+
+// ---- RDNA2 draws (translated title stages) -------------------------------------------------------
+//
+// One render pass per draw over a borrowed title render target: its image stays in GENERAL
+// (resource.cpp), the pass LOADs the existing contents (the title's earlier clears and draws are
+// preserved) and STOREs them. Pipelines are built from the translated SPIR-V of both stages with an
+// empty vertex input (the shaders fetch vertices from guest memory through V#), a 128-byte push
+// block shared by both stages (their user SGPRs), the VA table spec constant (SpecId 100), and, for
+// rect lists, the geometry shader of rect_list.geom. Blending is disabled and the write mask full:
+// the title's blend state block is not decoded yet (LIMITATION).
+#include "rect_list_geom_1.h"
+#include "rect_list_geom_2.h"
+#include "rect_list_geom_3.h"
+#include "rect_list_geom_4.h"
+#include "rect_list_geom_5.h"
+#include "rect_list_geom_6.h"
+#include "rect_list_geom_7.h"
+#include "rect_list_geom_8.h"
+namespace {
+struct Words { const uint32_t* w; uint64_t bytes; };
+constexpr Words kRectGs[8] = {{rect_list_geom_1, sizeof rect_list_geom_1}, {rect_list_geom_2, sizeof rect_list_geom_2}, {rect_list_geom_3, sizeof rect_list_geom_3}, {rect_list_geom_4, sizeof rect_list_geom_4}, {rect_list_geom_5, sizeof rect_list_geom_5}, {rect_list_geom_6, sizeof rect_list_geom_6}, {rect_list_geom_7, sizeof rect_list_geom_7}, {rect_list_geom_8, sizeof rect_list_geom_8}};
+}
+namespace d3d {
+void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format, uint32_t width,
+                                   uint32_t height) {
+    auto* p = make(image_kind);
+    if (!p)
+        return nullptr;
+    const auto& b = vkb::get();
+    p->borrowed = true;
+    p->image = reinterpret_cast<VkImage>(image);
+    p->image_desc = {sizeof(XrgImageDesc), width, height, format,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = p->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = static_cast<VkFormat>(format);
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (b.create_image_view(b.device, &vi, nullptr, &p->view) != VK_SUCCESS) {
+        HeapFree(GetProcessHeap(), 0, p);
+        return nullptr;
+    }
+    if (owner) { // keeps the resource (and with it the image) alive while this wrapper lives
+        using AddRef = uint32_t (*)(Object*);
+        auto* o = static_cast<Object*>(owner);
+        reinterpret_cast<AddRef>(o->vtable[1])(o);
+        p->root = o;
+    }
+    return p;
+}
+
+static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
+    const auto& b = vkb::get();
+    if (!b.graphics || (d.rect_list && (!b.geometry_shader || d.gs_params < 1 || d.gs_params > 8)) ||
+        d.ps_textures != 0)
+        return nullptr;
+    Gpu* p = make(pipeline_kind);
+    if (!p)
+        return nullptr;
+    p->rdna = true;
+    p->rect_list = d.rect_list;
+    p->desc.color_format = d.format;
+    p->desc.push_bytes = 128;
+    VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
+    VkPipelineLayoutCreateInfo layout{};
+    layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout.pushConstantRangeCount = 1;
+    layout.pPushConstantRanges = &push;
+    VkResult r = b.create_pipeline_layout(b.device, &layout, nullptr, &p->layout);
+    VkShaderModule modules[3]{};
+    VkPipelineShaderStageCreateInfo stages[3]{};
+    struct Src {
+        const uint32_t* words;
+        uint64_t bytes;
+        VkShaderStageFlagBits stage;
+    } src[3] = {{d.vs, d.vs_bytes, VK_SHADER_STAGE_VERTEX_BIT},
+                {d.rect_list ? kRectGs[d.gs_params - 1].w : nullptr, d.rect_list ? kRectGs[d.gs_params - 1].bytes : 0, VK_SHADER_STAGE_GEOMETRY_BIT},
+                {d.ps, d.ps_bytes, VK_SHADER_STAGE_FRAGMENT_BIT}};
+    const uint64_t table = va_table_device_address();
+    VkSpecializationMapEntry table_entry{100, 0, 8};
+    VkSpecializationInfo spec{1, &table_entry, 8, &table};
+    uint32_t n = 0;
+    for (const auto& s : src) {
+        if (s.stage == VK_SHADER_STAGE_GEOMETRY_BIT && !d.rect_list)
+            continue;
+        VkShaderModuleCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ci.codeSize = s.bytes;
+        ci.pCode = s.words;
+        if (r == VK_SUCCESS)
+            r = b.create_shader_module(b.device, &ci, nullptr, &modules[n]);
+        stages[n].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[n].stage = s.stage;
+        stages[n].module = modules[n];
+        stages[n].pName = "main";
+        // Only the translated title stages read guest memory.
+        stages[n].pSpecializationInfo = (s.stage != VK_SHADER_STAGE_GEOMETRY_BIT && table) ? &spec : nullptr;
+        ++n;
+    }
+    VkPipelineVertexInputStateCreateInfo vertex{};
+    vertex.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth{};
+    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.colorWriteMask = 15;
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = dynamic_states;
+    const auto color = static_cast<VkFormat>(d.format);
+    VkPipelineRenderingCreateInfo rendering{};
+    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &color;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.pNext = &rendering;
+    ci.stageCount = n;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vertex;
+    ci.pInputAssemblyState = &assembly;
+    ci.pViewportState = &viewport;
+    ci.pRasterizationState = &raster;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = &depth;
+    ci.pColorBlendState = &blend;
+    ci.pDynamicState = &dynamic;
+    ci.layout = p->layout;
+    if (r == VK_SUCCESS)
+        r = b.create_graphics_pipelines(b.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipeline);
+    for (auto m : modules)
+        if (m)
+            b.destroy_shader_module(b.device, m, nullptr);
+    if (r != VK_SUCCESS) {
+        error("CreateGraphicsPipelines (RDNA)", r);
+        release(p);
+        return nullptr;
+    }
+    return p;
+}
+
+static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const RdnaDraw& d) {
+    const auto& b = vkb::get();
+    VkRenderingAttachmentInfo ca{};
+    ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    ca.imageView = target->view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; // preserve the contents rendered / cleared before
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    info.renderArea.extent = {d.width, d.height};
+    info.layerCount = 1;
+    info.colorAttachmentCount = 1;
+    info.pColorAttachments = &ca;
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           0, 1, &mb, 0, nullptr, 0, nullptr);
+    b.cmd_begin_rendering(cb, &info);
+    b.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cached->pipeline);
+    // D3D clip space has +y up; Vulkan's has +y down: a negative viewport height flips it.
+    VkViewport vp{d.viewport[0], d.viewport[1] + d.viewport[3], d.viewport[2], -d.viewport[3],
+                  d.viewport[4], d.viewport[5]};
+    b.cmd_set_viewport(cb, 0, 1, &vp);
+    VkRect2D rect{{d.scissor[0], d.scissor[1]},
+                  {static_cast<uint32_t>(d.scissor[2] - d.scissor[0]),
+                   static_cast<uint32_t>(d.scissor[3] - d.scissor[1])}};
+    b.cmd_set_scissor(cb, 0, 1, &rect);
+    b.cmd_push_constants(cb, cached->layout,
+                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, d.push);
+    b.cmd_draw(cb, d.vertex_count, d.instances, d.first_vertex, d.first_instance);
+    b.cmd_end_rendering(cb);
+    b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
+    if (!l || !l->recording || !l->ownership->valid)
+        return false;
+    const auto& b = vkb::get();
+    Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
+    if (cached && cached->desc.color_format != d.format) {
+        release(cached);
+        cached = nullptr;
+    }
+    if (!cached)
+        cached = create_rdna_pipeline(d);
+    if (!cached)
+        return false;
+    auto* target = static_cast<Gpu*>(graphics_wrap_borrowed_image(d.owner, d.image, d.format, d.width, d.height));
+    if (!target)
+        return false;
+    const bool held = hold(l, cached) && hold(l, target);
+    release(target); // the recording holds it now
+    if (!held)
+        return false;
+    l->ownership->indirect_addresses = true; // shaders read guest memory through the VA table
+    if (!retain_gpu_allocations(l->ownership))
+        return rejected(l, "RDNA draw retention"), false;
+    record_rdna_draw(l->cb, cached, target, d);
+    return true;
+}
+// Diagnostic (D3D12XS_RDNA_IMMEDIATE=1): executes the same draw at once in a private command buffer
+// and waits, so a title-originated draw can be observed even when the boot stops before the list
+// is submitted. The recorded draw of the title's list is unaffected.
+bool graphics_rdna_draw_immediate(const RdnaDraw& d, uint32_t mode) {
+    const auto& b = vkb::get();
+    Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
+    if (cached && cached->desc.color_format != d.format) {
+        release(cached);
+        cached = nullptr;
+    }
+    if (!cached)
+        cached = create_rdna_pipeline(d);
+    auto* target = static_cast<Gpu*>(graphics_wrap_borrowed_image(d.owner, d.image, d.format, d.width, d.height));
+    if (!cached || !target) {
+        if (target)
+            release(target);
+        return false;
+    }
+    static constinit VkCommandPool pool = VK_NULL_HANDLE;
+    if (!pool) {
+        VkCommandPoolCreateInfo pi{};
+        pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pi.queueFamilyIndex = b.queue_family;
+        if (b.create_command_pool(b.device, &pi, nullptr, &pool) != VK_SUCCESS) {
+            release(target);
+            return false;
+        }
+    }
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cb{};
+    VkResult r = b.allocate_command_buffers(b.device, &ai, &cb);
+    if (r == VK_SUCCESS) {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        r = b.begin_command_buffer(cb, &bi);
+        if (r == VK_SUCCESS) {
+            if (mode >= 2) { // prefill with an opaque magenta so a draw that covers the pixels is visible
+                VkClearColorValue magenta{};
+                magenta.float32[0] = 1.0f;
+                magenta.float32[2] = 1.0f;
+                magenta.float32[3] = 1.0f;
+                VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                b.cmd_clear_color_image(cb, target->image, VK_IMAGE_LAYOUT_GENERAL, &magenta, 1, &range);
+            }
+            if (mode != 3) // mode 3 is the negative control: prefill without the draw
+                record_rdna_draw(cb, cached, target, d);
+            r = b.end_command_buffer(cb);
+        }
+        if (r == VK_SUCCESS) {
+            VkCommandBufferSubmitInfo cbs{};
+            cbs.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbs.commandBuffer = cb;
+            VkSubmitInfo2 si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            si.commandBufferInfoCount = 1;
+            si.pCommandBufferInfos = &cbs;
+            r = vkb::submit_and_wait(&si, 1);
+        }
+        b.free_command_buffers(b.device, pool, 1, &cb);
+    }
+    release(target);
+    return r == VK_SUCCESS;
+}
+
+void graphics_release_pipeline(void* gpu) {
+    if (gpu)
+        release(static_cast<Gpu*>(gpu));
+}
+} // namespace d3d

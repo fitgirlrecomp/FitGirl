@@ -855,6 +855,7 @@ struct FinalPipeline {
     uint32_t count;
     IsaPipeline* base;
     uint8_t state[kFinalStateBytes];
+    void* gpu_cache[2]; // executable VkPipelines of the graphics bridge (non-rect, rect list)
 };
 constinit void* g_vt_final_pipeline[rt::com::kSlots] = {};
 uint32_t final_pipeline_add_ref(FinalPipeline* p) {
@@ -863,6 +864,8 @@ uint32_t final_pipeline_add_ref(FinalPipeline* p) {
 uint32_t final_pipeline_release(FinalPipeline* p) {
     const uint32_t left = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
+        graphics_release_pipeline(p->gpu_cache[0]);
+        graphics_release_pipeline(p->gpu_cache[1]);
         isa_pipeline_release(p->base);
         HeapFree(GetProcessHeap(), 0, p);
     }
@@ -955,6 +958,34 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
             l.kv("vs_params", b->stage[1].params);
         l.kv("caller", reinterpret_cast<uint64_t>(caller)).emit();
     }
+}
+
+bool final_pipeline_stages(const void* pso, FinalStages* out) {
+    auto* f = const_cast<FinalPipeline*>(static_cast<const FinalPipeline*>(pso));
+    if (!is_final_graphics_pipeline(pso))
+        return false;
+    IsaPipeline* b = f->base;
+    char msg[2][160] = {};
+    if (b->stages < 2 || !rdna_translate_stage(b, 0, msg[0], sizeof msg[0]) ||
+        !rdna_translate_stage(b, 1, msg[1], sizeof msg[1])) {
+        static constinit uint64_t refused = 0;
+        if (rt::should_log(rt::bump(&refused), 8))
+            Line()
+                .str("d3d12_xs.dll: final pipeline not executable: a stage did not translate")
+                .str(" ps: ").str(msg[0]).str(" vs: ").str(msg[1])
+                .emit();
+        return false;
+    }
+    out->ps = b->stage[0].words;
+    out->ps_bytes = b->stage[0].word_count * 4;
+    out->ps_textures = b->stage[0].texture_count;
+    out->ps_smooth = b->stage[0].smooth;
+    out->ps_flat = b->stage[0].flat;
+    out->vs = b->stage[1].words;
+    out->vs_bytes = b->stage[1].word_count * 4;
+    out->vs_params = b->stage[1].params;
+    out->cache = f->gpu_cache;
+    return true;
 }
 
 bool is_final_graphics_pipeline(const void* pso) {

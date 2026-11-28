@@ -35,6 +35,9 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "graphics_bound",
                                         "graphics_translatable",
                                         "rdna_draws_requested",
+                                        "rdna_draws_recorded",
+                                        "rdna_draws_depth_ignored",
+                                        "rdna_draws_refused",
                                         "final_pipelines",
                                         "clears",
                                         "presents",
@@ -43,6 +46,10 @@ constexpr const char* kNames[kCount] = {"lists_created",
 
 void add(Counter c, uint64_t n) {
     __atomic_add_fetch(&g_counters[c], n, __ATOMIC_RELAXED);
+}
+
+uint64_t get(Counter c) {
+    return __atomic_load_n(&g_counters[c], __ATOMIC_RELAXED);
 }
 
 void print_summary() {

@@ -240,6 +240,8 @@ bool create() {
     b.pipeline_statistics = f2.features.pipelineStatisticsQuery == VK_TRUE;
     enable2.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
     enable2.features.shaderInt64 = f2.features.shaderInt64;
+    enable2.features.geometryShader = f2.features.geometryShader;
+    b.geometry_shader = f2.features.geometryShader == VK_TRUE;
     enable2.features.shaderInt16 = f2.features.shaderInt16;
     enable2.features.robustBufferAccess = f2.features.robustBufferAccess;
 

@@ -75,11 +75,43 @@ struct CommandList {
 void list_setup();
 void rdna_setup(void** vtable);
 void rdna_reset(CommandList* list);
+const void* rdna_last_render_target(); // resource of the latest recorded RDNA draw, or null
 void rdna_destroy(CommandList* list);
 void rdna_pipeline_bound(CommandList* list, const void* final_pipeline);
 bool graphics_bridge_pipeline_bound(const CommandList* list);
+// One RDNA2 draw (graphics.cpp): see the section comment there. `cache` is the caller's two
+// pipeline slots (non-rect, rect list).
+struct RdnaDraw {
+    const uint32_t *vs, *ps;
+    uint64_t vs_bytes, ps_bytes;
+    uint32_t ps_textures;
+    bool rect_list;
+    uint32_t gs_params; // rect list: count of vertex outputs (locations 0..n-1), 1..8
+    uint64_t image; // VkImage handle of the borrowed render target
+    uint32_t format, width, height;
+    void* owner;    // the resource that owns the image
+    float viewport[6];
+    int32_t scissor[4];
+    alignas(4) uint8_t push[128];
+    uint32_t vertex_count, instances, first_vertex, first_instance;
+    void** cache;
+};
+bool graphics_rdna_draw(CommandList* list, const RdnaDraw& draw);
+bool graphics_rdna_draw_immediate(const RdnaDraw& draw, uint32_t mode); // diagnostic: execute now and wait
+void graphics_release_pipeline(void* gpu);
+void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format, uint32_t width,
+                                   uint32_t height);
 // The final graphics pipeline object, for SetPipelineState (pipeline.cpp); false for any other.
 bool is_final_graphics_pipeline(const void* pso);
+struct FinalStages {
+    const uint32_t *vs, *ps;
+    uint64_t vs_bytes, ps_bytes;
+    uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
+    void** cache; // two pipeline slots owned by the final pipeline
+};
+// The translated stages of a final graphics pipeline (translating them on first use); false when
+// either stage did not translate.
+bool final_pipeline_stages(const void* pso, FinalStages* out);
 void graphics_reset(CommandList* list);
 bool graphics_pipeline_known(const void* pipeline);
 bool graphics_try_set_pipeline(CommandList* list, const void* pipeline);
@@ -142,6 +174,9 @@ struct ImageRef {
 // False when `resource` is not one of our 2D textures, or its format/sample count has no
 // mapping yet (logged once per resource).
 bool resource_image(const void* resource, ImageRef* out);
+bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba);
+bool va_import_guest(uint64_t va, uint64_t bytes);
+bool arena_alloc(uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and
 // writes it as a binary PPM through dump_blob(kind, ...). False when it cannot (logged).
 bool resource_dump_ppm(const void* resource, const char* kind);
