@@ -271,6 +271,7 @@ bool create() {
     LOAD(cmd_pipeline_barrier2, PFN_vkCmdPipelineBarrier2, "vkCmdPipelineBarrier2");
     LOAD(queue_submit2, PFN_vkQueueSubmit2, "vkQueueSubmit2");
     LOAD(cmd_copy_buffer, PFN_vkCmdCopyBuffer, "vkCmdCopyBuffer");
+    LOAD(cmd_fill_buffer, PFN_vkCmdFillBuffer, "vkCmdFillBuffer");
     LOAD(create_buffer, PFN_vkCreateBuffer, "vkCreateBuffer");
     LOAD(destroy_buffer, PFN_vkDestroyBuffer, "vkDestroyBuffer");
     LOAD(allocate_memory, PFN_vkAllocateMemory, "vkAllocateMemory");
@@ -295,12 +296,13 @@ bool create() {
         LOAD(host_pointer_properties, PFN_vkGetMemoryHostPointerPropertiesEXT,
              "vkGetMemoryHostPointerPropertiesEXT");
 #undef LOAD
-    if (!b.cmd_pipeline_barrier2 || !b.queue_submit2 || !b.cmd_copy_buffer || !b.create_buffer ||
-        !b.destroy_buffer || !b.allocate_memory || !b.free_memory || !b.bind_buffer_memory ||
-        !b.buffer_memory_requirements || (b.external_memory_host && !b.host_pointer_properties) ||
-        !b.create_query_pool || !b.destroy_query_pool || !b.create_shader_module ||
-        !b.create_pipeline_layout || !b.create_compute_pipelines || !b.cmd_bind_pipeline ||
-        !b.cmd_push_constants || !b.cmd_dispatch || !b.buffer_device_address_of || !b.map_memory) {
+    if (!b.cmd_pipeline_barrier2 || !b.queue_submit2 || !b.cmd_copy_buffer || !b.cmd_fill_buffer ||
+        !b.create_buffer || !b.destroy_buffer || !b.allocate_memory || !b.free_memory ||
+        !b.bind_buffer_memory || !b.buffer_memory_requirements ||
+        (b.external_memory_host && !b.host_pointer_properties) || !b.create_query_pool ||
+        !b.destroy_query_pool || !b.create_shader_module || !b.create_pipeline_layout ||
+        !b.create_compute_pipelines || !b.cmd_bind_pipeline || !b.cmd_push_constants ||
+        !b.cmd_dispatch || !b.buffer_device_address_of || !b.map_memory) {
         rt::Line().str("d3d12_xs.dll: vulkan: submission or buffer entry points missing").emit();
         return false;
     }

@@ -137,7 +137,16 @@ static int prefix(ctx* c, int control) {
     dispatch(c, GROUPS); /* refused: param 1 not set */
     set_uav(c, 1, control ? (void*)u0 : u1);
     dispatch(c, GROUPS);
+    /* p5: console list slot 71 writes a dword into an imported buffer on the GPU (u1[200], past
+       the block totals); a stray address (never a resource) is left alone. */
+    static unsigned stray[16];
+    u1[200] = 0;
+    stray[3] = 0x77;
+    typedef void (*write_fn)(object*, unsigned long long, unsigned, unsigned long long, unsigned long long);
+    ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&u1[200], 0x5eed1234u, 0, 0);
+    ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&stray[3], 0x5eed1234u, 0, 0);
     pass &= submit(c);
+    pass &= ok("p5 slot 71 wrote the value on the GPU; stray address untouched", u1[200] == 0x5eed1234u && stray[3] == 0x77);
     int scan_ok = 1, totals_ok = 1, changed = 0;
     for (unsigned g = 0; g < GROUPS; ++g) {
         unsigned acc = 0;

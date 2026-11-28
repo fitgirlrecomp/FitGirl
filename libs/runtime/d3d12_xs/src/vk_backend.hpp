@@ -47,6 +47,7 @@ struct Backend {
     PFN_vkCmdPipelineBarrier2 cmd_pipeline_barrier2 = nullptr;
     PFN_vkQueueSubmit2 queue_submit2 = nullptr;
     PFN_vkCmdCopyBuffer cmd_copy_buffer = nullptr;
+    PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
     PFN_vkCreateBuffer create_buffer = nullptr;
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkAllocateMemory allocate_memory = nullptr;
