@@ -33,7 +33,13 @@ XSH_API uint32_t xsh_abi_version(void) {
     return XSH_ABI_VERSION;
 }
 
+XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_options* options);
+
 XSH_API xsh_result* xsh_translate(const void* blob, size_t size) {
+    return xsh_translate_with(blob, size, nullptr);
+}
+
+XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_options* in) {
     Owned* o = new (std::nothrow) Owned;
     if (o == nullptr)
         return nullptr;
@@ -44,7 +50,22 @@ XSH_API xsh_result* xsh_translate(const void* blob, size_t size) {
         } else {
             const auto bytes = std::span(static_cast<const std::byte*>(blob), size);
             o->result.format = format_code(shader::inspect(bytes).format);
-            auto r = shader::translate(bytes, shader::Options{});
+            shader::Options opts;
+            if (in != nullptr && in->size >= sizeof(xsh_options)) {
+                opts.va_table_spec_id = in->va_table_spec_id;
+                if (in->bindings != nullptr || in->root_descriptor_count != 0 ||
+                    in->root_constant_words != 0) {
+                    opts.use_root_bindings = true;
+                    opts.root_descriptors = in->root_descriptor_count;
+                    opts.root_constant_words = in->root_constant_words;
+                    for (uint32_t i = 0; in->bindings != nullptr && i < in->binding_count; ++i) {
+                        const auto& b = in->bindings[i];
+                        opts.root.push_back({static_cast<shader::RootKind>(b.kind), b.space, b.reg,
+                                             b.index, b.words});
+                    }
+                }
+            }
+            auto r = shader::translate(bytes, opts);
             if (r) {
                 o->words = std::move(r->words);
                 o->entry_point = std::move(r->entry_point);

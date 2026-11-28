@@ -24,6 +24,7 @@
 
 #include "objects.hpp"
 #include "stats.hpp"
+#include "vk_backend.hpp"
 
 extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
@@ -69,11 +70,24 @@ struct XshResult {
     const char* entry_point;
     const char* message;
 };
+// xsh_options / xsh_root_binding (ABI 2).
+struct XshRootBinding {
+    uint32_t kind, space, reg, index, words;
+};
+struct XshOptions {
+    uint32_t size, va_table_spec_id, root_descriptor_count, root_constant_words;
+    const XshRootBinding* bindings;
+    uint32_t binding_count;
+};
 struct Xshader {
     uint32_t (*abi_version)();
     XshResult* (*translate)(const void*, uint64_t);
     void (*release)(XshResult*);
+    XshResult* (*translate_with)(const void*, uint64_t, const XshOptions*);
 };
+
+// SpecId of the VA table address in translated shaders (dxil-spirv patch).
+constexpr uint32_t kVaTableSpecId = 100;
 
 // Loaded once; null when xshader.dll is absent or of another ABI version.
 const Xshader* xshader() {
@@ -86,12 +100,17 @@ const Xshader* xshader() {
             api.translate =
                 reinterpret_cast<XshResult* (*)(const void*, uint64_t)>(GetProcAddress(dll, "xsh_translate"));
             api.release = reinterpret_cast<void (*)(XshResult*)>(GetProcAddress(dll, "xsh_result_free"));
+            api.translate_with =
+                reinterpret_cast<XshResult* (*)(const void*, uint64_t, const XshOptions*)>(
+                    GetProcAddress(dll, "xsh_translate_with"));
         }
-        const bool ok = api.abi_version && api.translate && api.release && api.abi_version() == 1;
+        const bool ok = api.abi_version && api.translate && api.release && api.translate_with &&
+                        api.abi_version() >= 2;
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? "xshader.dll (ABI 1) loaded" : "unavailable (xshader.dll missing or other ABI): shaders not translated")
+            .str(ok ? "xshader.dll (ABI 2) loaded"
+                    : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
             .emit();
     }
     return state == 1 ? &api : nullptr;
@@ -113,16 +132,19 @@ struct Pipeline {
     uint64_t hash;
     uint8_t* bytecode; // copy, after the struct
     Translation spirv;
+    const RootLayout* root; // of desc.root_signature (the title keeps it alive)
+    VkPipeline vk;          // null when the pipeline cannot run
 };
 
-Translation translate_shader(const uint8_t* code, uint64_t bytes, uint64_t hash) {
+Translation translate_shader(const uint8_t* code, uint64_t bytes, uint64_t hash,
+                             const XshOptions* options = nullptr) {
     Translation t{~0u, nullptr, 0};
     const Xshader* x = xshader();
     if (x == nullptr)
         return t;
     int64_t t0 = 0, t1 = 0, freq = 1;
     QueryPerformanceCounter(&t0);
-    XshResult* r = x->translate(code, bytes);
+    XshResult* r = x->translate_with(code, bytes, options);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
     g_translate_ticks += t1 - t0;
@@ -164,11 +186,56 @@ Translation translate_shader(const uint8_t* code, uint64_t bytes, uint64_t hash)
 uint32_t pipeline_add_ref(Pipeline* p) {
     return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
 }
+// The compute VkPipeline of a translated shader, with the VA table address as its 64-bit
+// specialization constant. Null on any failure (logged).
+VkPipeline build_compute_pipeline(const Translation& spirv, const RootLayout* root, uint64_t hash) {
+    if (spirv.status != 0 || spirv.words == nullptr || root == nullptr ||
+        root->layout == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+    const auto& b = vkb::get();
+    VkShaderModuleCreateInfo smci{};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = spirv.word_count * 4;
+    smci.pCode = spirv.words;
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkResult vr = b.create_shader_module(b.device, &smci, nullptr, &module);
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (vr == VK_SUCCESS) {
+        const uint64_t table = va_table_device_address();
+        const VkSpecializationMapEntry entry{kVaTableSpecId, 0, 8};
+        VkSpecializationInfo spec{1, &entry, 8, &table};
+        VkComputePipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = module;
+        ci.stage.pName = "main";
+        ci.stage.pSpecializationInfo = &spec;
+        ci.layout = root->layout;
+        vr = b.create_compute_pipelines(b.device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+        b.destroy_shader_module(b.device, module, nullptr);
+    }
+    static constinit uint64_t built = 0;
+    if (vr != VK_SUCCESS || rt::should_log(rt::bump(&built), 16))
+        Line()
+            .str(vr == VK_SUCCESS ? "d3d12_xs.dll: compute VkPipeline built"
+                                  : "d3d12_xs.dll: compute VkPipeline FAILED")
+            .kv("hash", hash)
+            .kv("VkResult", static_cast<uint32_t>(vr))
+            .kv("push_bytes", root->push_bytes)
+            .emit();
+    return vr == VK_SUCCESS ? pipeline : VK_NULL_HANDLE;
+}
+
 uint32_t pipeline_release(Pipeline* p) {
     const uint32_t left = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
         if (p->spirv.words != nullptr)
             HeapFree(GetProcessHeap(), 0, p->spirv.words);
+        if (p->vk != VK_NULL_HANDLE) {
+            const auto& b = vkb::get();
+            b.destroy_pipeline(b.device, p->vk, nullptr);
+        }
         HeapFree(GetProcessHeap(), 0, p);
     }
     return left;
@@ -216,6 +283,16 @@ void dump_shader(const char* kind, const uint8_t* code, uint64_t bytes, uint64_t
 }
 
 } // namespace
+
+bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root) {
+    const auto* p = static_cast<const Pipeline*>(pso);
+    if (p == nullptr || p->header.magic != rt::com::kObjectMagic ||
+        p->header.vtable != g_vt_pipeline)
+        return false;
+    *pipeline = p->vk;
+    *root = p->root;
+    return true;
+}
 
 HRESULT create_compute_pipeline_x(const void* desc_in, uint64_t arg2, uint64_t arg3,
                                   const void* riid, void** out, void* caller) {
@@ -270,12 +347,37 @@ HRESULT create_compute_pipeline_x(const void* desc_in, uint64_t arg2, uint64_t a
                   d,
                   hash,
                   reinterpret_cast<uint8_t*>(p + 1),
-                  Translation{~0u, nullptr, 0}};
+                  Translation{~0u, nullptr, 0},
+                  nullptr,
+                  VK_NULL_HANDLE};
     __builtin_memcpy(p->bytecode, code, d.cs_bytes);
     p->desc.cs = p->bytecode;
     p->desc.cached = nullptr;
     p->desc.cached_bytes = 0;
-    p->spirv = translate_shader(p->bytecode, d.cs_bytes, hash);
+    // With a supported root signature the shader is translated for its Vulkan layout (root
+    // descriptors and constants in push constants, raw guest addresses through the VA table) and
+    // a compute VkPipeline is built; otherwise it is only translated with the evaluation model.
+    p->root = root_signature_layout(d.root_signature);
+    p->vk = VK_NULL_HANDLE;
+    if (p->root != nullptr && p->root->supported) {
+        XshRootBinding bindings[kMaxRootParams];
+        for (uint32_t i = 0; i < p->root->param_count; ++i) {
+            const RootParam& rp = p->root->params[i];
+            bindings[i] = XshRootBinding{rp.type, rp.space, rp.reg, rp.index, rp.words};
+        }
+        const XshOptions options{sizeof(XshOptions),      kVaTableSpecId, p->root->descriptors,
+                                 p->root->constant_words, bindings,       p->root->param_count};
+        p->spirv = translate_shader(p->bytecode, d.cs_bytes, hash, &options);
+        p->vk = build_compute_pipeline(p->spirv, p->root, hash);
+    } else {
+        p->spirv = translate_shader(p->bytecode, d.cs_bytes, hash);
+        Line()
+            .str("d3d12_xs.dll: compute pipeline without a Vulkan root layout: cannot run")
+            .kv("hash", hash)
+            .str(p->root == nullptr ? " (root signature not ours)" : " ")
+            .str(p->root == nullptr ? "" : p->root->why)
+            .emit();
+    }
     *out = p;
     return kOk;
 }

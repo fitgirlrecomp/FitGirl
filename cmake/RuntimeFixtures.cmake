@@ -485,3 +485,40 @@ if(HARNESS_HAVE_XSHADER_DLL)
         endif()
     endif()
 endif()
+
+# --- End-to-end compute through d3d12_xs + xshader (corpus shader PrefixSum64) ---------------
+if(HARNESS_HAVE_XSHADER_DLL)
+    set(_ct_out "${_rt_out}/d3d12_xs-compute")
+    add_custom_command(
+        OUTPUT "${_ct_out}/compute_test.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ct_out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_ct_out}/d3d12_xs.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_ct_out}/xshader.dll"
+        COMMAND ${_rt_cc} -o "${_ct_out}/compute_test.exe" "${_rt_src}/d3d12_xs/compute_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/d3d12_xs/compute_test.c" "${_rt_src}/tls/common.h" "${_d3_dll}"
+                "${HARNESS_XSHADER_DLL}" "${_rt_out}/kernel32.lib" xshader_pe
+        COMMENT "Runtime fixture d3d12_xs-compute/compute_test.exe"
+        VERBATIM)
+    add_custom_target(d3d12_xs_compute_fixture ALL DEPENDS "${_ct_out}/compute_test.exe")
+    add_dependencies(d3d12_xs_compute_fixture d3d12_xs_dll)
+    if(HARNESS_SHADER_CORPUS_DIR)
+        # prefix: PrefixSum64 (root descriptors); va: raw guest addresses read by the shader.
+        foreach(_ct IN ITEMS "prefix_sum:prefix:e7dfe3c0cd5384dd" "va_table:va:7e11ebce8a5bb02c")
+            string(REPLACE ":" ";" _ct "${_ct}")
+            list(GET _ct 0 _ct_name)
+            list(GET _ct 1 _ct_scenario)
+            list(GET _ct 2 _ct_hash)
+            add_test(NAME wine_d3d12_xs_compute_${_ct_name}
+                     COMMAND "${CMAKE_SOURCE_DIR}/tests/runtime/run_compute_test.sh" "${_wine_prefix}"
+                             "${_ct_out}/compute_test.exe" "${HARNESS_SHADER_CORPUS_DIR}/cs-${_ct_hash}.bin"
+                             ${_ct_scenario})
+            set_tests_properties(wine_d3d12_xs_compute_${_ct_name} PROPERTIES SKIP_RETURN_CODE 77
+                                 RESOURCE_LOCK wineprefix TIMEOUT 600)
+            if(HARNESS_PE_WINE)
+                set_tests_properties(wine_d3d12_xs_compute_${_ct_name} PROPERTIES
+                                     ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+            endif()
+        endforeach()
+    endif()
+endif()

@@ -55,6 +55,18 @@ struct Backend {
     PFN_vkGetBufferMemoryRequirements buffer_memory_requirements = nullptr;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_properties = nullptr;
     PFN_vkCreateQueryPool create_query_pool = nullptr;
+    PFN_vkMapMemory map_memory = nullptr;
+    PFN_vkCreateShaderModule create_shader_module = nullptr;
+    PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
+    PFN_vkCreatePipelineLayout create_pipeline_layout = nullptr;
+    PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
+    PFN_vkCreateComputePipelines create_compute_pipelines = nullptr;
+    PFN_vkDestroyPipeline destroy_pipeline = nullptr;
+    PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
+    PFN_vkCmdPushConstants cmd_push_constants = nullptr;
+    PFN_vkCmdDispatch cmd_dispatch = nullptr;
+    PFN_vkGetBufferDeviceAddress buffer_device_address_of = nullptr;
+    uint32_t max_push_constants = 0; // VkPhysicalDeviceLimits::maxPushConstantsSize
     PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
 };
 

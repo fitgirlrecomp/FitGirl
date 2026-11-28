@@ -32,10 +32,28 @@ struct ContainerInfo {
 // Reads the container header and part table (bounds-checked). Never throws.
 ContainerInfo inspect(std::span<const std::byte> blob);
 
+// One root parameter of a D3D12 root signature, as the backend lays it out: root descriptors
+// (CBV/SRV/UAV) become 64-bit device addresses at the start of the push constant block, in the
+// order of `index`; root constants follow them, `index` being the word offset.
+enum class RootKind : uint32_t { constants = 1, cbv = 2, srv = 3, uav = 4 };
+struct RootBinding {
+    RootKind kind;
+    uint32_t space, reg;
+    uint32_t index; // root descriptor index, or root-constant word offset
+    uint32_t words; // root constants only
+};
+
 struct Options {
-    // Evaluation binding model: SRV t<n> space s -> set s, binding n; UAV u<n> space s -> set s,
-    // binding 64 + n; raw and structured buffers as storage buffers.
+    // Without root bindings, the evaluation binding model: SRV t<n> space s -> set s, binding n;
+    // UAV u<n> space s -> set s, binding 64 + n; raw and structured buffers as storage buffers.
     uint32_t ssbo_alignment = 4;
+    // With them: every resource of the shader must be one of these (descriptor tables are not
+    // supported yet: such a shader fails to translate, with a message).
+    bool use_root_bindings = false;
+    std::vector<RootBinding> root;
+    uint32_t root_descriptors = 0, root_constant_words = 0;
+    // SpecId of the 64-bit page-table address for raw guest addresses (0: identity).
+    uint32_t va_table_spec_id = 0;
 };
 
 struct Spirv {

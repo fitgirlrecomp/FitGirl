@@ -1,6 +1,8 @@
 x1 xshader.dll loaded observed=1 expected=1 ok
 x1 exports present observed=1 expected=1 ok
-x2 ABI version 1 observed=1 expected=1 ok
+x2 ABI version 2 observed=1 expected=1 ok
+x2 xsh_translate_with exported observed=1 expected=1 ok
 x3 null blob: argument error with a message observed=1 expected=1 ok
 x4 junk: unsupported, format unknown observed=1 expected=1 ok
+x4 translate_with(null options) behaves like translate observed=1 expected=1 ok
 result PASS

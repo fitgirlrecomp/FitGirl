@@ -136,6 +136,11 @@ bool create() {
         }
     }
     b.physical = devices[pick];
+    {
+        VkPhysicalDeviceProperties p{};
+        get_props(b.physical, &p);
+        b.max_push_constants = p.limits.maxPushConstantsSize;
+    }
 
     VkQueueFamilyProperties families[32];
     uint32_t nf = 32;
@@ -165,6 +170,13 @@ bool create() {
     enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enable12.timelineSemaphore = f12.timelineSemaphore;
     enable12.bufferDeviceAddress = f12.bufferDeviceAddress;
+    // Translated shaders declare the VulkanMemoryModel capability (dxil-spirv) and use 8/16-bit
+    // storage and int64 for raw addressing: enable what the device has.
+    enable12.vulkanMemoryModel = f12.vulkanMemoryModel;
+    enable12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
+    enable12.shaderInt8 = f12.shaderInt8;
+    enable12.storageBuffer8BitAccess = f12.storageBuffer8BitAccess;
+    enable12.shaderFloat16 = f12.shaderFloat16;
     VkPhysicalDeviceVulkan13Features enable13{};
     enable13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     enable13.synchronization2 = VK_TRUE;
@@ -175,6 +187,8 @@ bool create() {
     // D3D12 pipeline-statistics query heaps (the title creates one, query.cpp).
     b.pipeline_statistics = f2.features.pipelineStatisticsQuery == VK_TRUE;
     enable2.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
+    enable2.features.shaderInt64 = f2.features.shaderInt64;
+    enable2.features.shaderInt16 = f2.features.shaderInt16;
 
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =
@@ -263,6 +277,17 @@ bool create() {
     LOAD(buffer_memory_requirements, PFN_vkGetBufferMemoryRequirements,
          "vkGetBufferMemoryRequirements");
     LOAD(create_query_pool, PFN_vkCreateQueryPool, "vkCreateQueryPool");
+    LOAD(map_memory, PFN_vkMapMemory, "vkMapMemory");
+    LOAD(create_shader_module, PFN_vkCreateShaderModule, "vkCreateShaderModule");
+    LOAD(destroy_shader_module, PFN_vkDestroyShaderModule, "vkDestroyShaderModule");
+    LOAD(create_pipeline_layout, PFN_vkCreatePipelineLayout, "vkCreatePipelineLayout");
+    LOAD(destroy_pipeline_layout, PFN_vkDestroyPipelineLayout, "vkDestroyPipelineLayout");
+    LOAD(create_compute_pipelines, PFN_vkCreateComputePipelines, "vkCreateComputePipelines");
+    LOAD(destroy_pipeline, PFN_vkDestroyPipeline, "vkDestroyPipeline");
+    LOAD(cmd_bind_pipeline, PFN_vkCmdBindPipeline, "vkCmdBindPipeline");
+    LOAD(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
+    LOAD(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
+    LOAD(buffer_device_address_of, PFN_vkGetBufferDeviceAddress, "vkGetBufferDeviceAddress");
     LOAD(destroy_query_pool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
     if (b.external_memory_host)
         LOAD(host_pointer_properties, PFN_vkGetMemoryHostPointerPropertiesEXT,
@@ -271,7 +296,9 @@ bool create() {
     if (!b.cmd_pipeline_barrier2 || !b.queue_submit2 || !b.cmd_copy_buffer || !b.create_buffer ||
         !b.destroy_buffer || !b.allocate_memory || !b.free_memory || !b.bind_buffer_memory ||
         !b.buffer_memory_requirements || (b.external_memory_host && !b.host_pointer_properties) ||
-        !b.create_query_pool || !b.destroy_query_pool) {
+        !b.create_query_pool || !b.destroy_query_pool || !b.create_shader_module ||
+        !b.create_pipeline_layout || !b.create_compute_pipelines || !b.cmd_bind_pipeline ||
+        !b.cmd_push_constants || !b.cmd_dispatch || !b.buffer_device_address_of || !b.map_memory) {
         rt::Line().str("d3d12_xs.dll: vulkan: submission or buffer entry points missing").emit();
         return false;
     }

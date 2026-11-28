@@ -175,6 +175,9 @@ bool begin(CommandList* l) {
     return true;
 }
 
+void reset_compute_state(CommandList* l);
+void list_set_pipeline_state(CommandList* l, const void* pso);
+
 HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
     static constinit uint64_t calls = 0;
     log_call(&l->meta, 10, "Reset", &calls, __builtin_return_address(0),
@@ -188,15 +191,14 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
             .emit();
         return kFail;
     }
-    if (pso != nullptr)
-        rt::stub("d3d12_xs.dll", "ID3D12GraphicsCommandList::Reset(initial pipeline state)",
-                 __builtin_return_address(0), reinterpret_cast<uint64_t>(l),
-                 reinterpret_cast<uint64_t>(allocator), reinterpret_cast<uint64_t>(pso), 0);
     const VkCommandBuffer cb = allocator_take(allocator);
     if (cb == VK_NULL_HANDLE)
         return kOutOfMemory;
     l->allocator = allocator;
     l->cb = cb;
+    reset_compute_state(l);
+    if (pso != nullptr) // initial pipeline state (D3D12): as SetPipelineState
+        list_set_pipeline_state(l, pso);
     return begin(l) ? kOk : kFail;
 }
 
@@ -219,6 +221,157 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
     vkb::get().cmd_copy_buffer(l->cb, vs, vd, 1, &c);
 }
 
+// ---- Compute (public ID3D12GraphicsCommandList slots; ASSUMED for the console list until the
+// title calls them) ---------------------------------------------------------------------------
+
+void reset_compute_state(CommandList* l) {
+    l->compute_root = nullptr;
+    l->compute_pso = nullptr;
+    l->compute_pipeline = VK_NULL_HANDLE;
+    l->root_valid = 0;
+    __builtin_memset(l->push, 0, sizeof l->push);
+}
+
+// 29 SetComputeRootSignature: binds the layout; root arguments become undefined (D3D12).
+void list_set_compute_root_signature(CommandList* l, const void* rs) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 29, "SetComputeRootSignature", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(rs));
+    l->compute_root = root_signature_layout(rs);
+    l->root_valid = 0;
+    __builtin_memset(l->push, 0, sizeof l->push);
+    if (l->compute_root == nullptr && rs != nullptr)
+        Line()
+            .str("d3d12_xs.dll: SetComputeRootSignature: not one of our root signatures")
+            .kv("rs", reinterpret_cast<uint64_t>(rs))
+            .emit();
+}
+
+// 25 SetPipelineState.
+void list_set_pipeline_state(CommandList* l, const void* pso) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 25, "SetPipelineState", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(pso));
+    VkPipeline p = VK_NULL_HANDLE;
+    const RootLayout* root = nullptr;
+    l->compute_pso = pso;
+    l->compute_pipeline = compute_pipeline_info(pso, &p, &root) ? p : VK_NULL_HANDLE;
+}
+
+const RootParam* root_param(CommandList* l, uint32_t index, uint32_t want_type, const char* what) {
+    const RootLayout* r = l->compute_root;
+    const RootParam* p = r != nullptr && index < r->param_count ? &r->params[index] : nullptr;
+    if (p == nullptr || (want_type != 0 ? p->type != want_type : p->type < 2)) {
+        Line()
+            .str("d3d12_xs.dll: ")
+            .str(what)
+            .str(": root parameter does not match the root signature")
+            .kv("index", index)
+            .kv("type", p != nullptr ? p->type : ~0u)
+            .emit();
+        return nullptr;
+    }
+    return p;
+}
+
+// 35 SetComputeRoot32BitConstants(param, count, data, offset in words); 33 sets one.
+void list_set_compute_root_constants(CommandList* l, uint32_t index, uint32_t count,
+                                     const void* data, uint32_t offset) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 35, "SetComputeRoot32BitConstants", &calls, __builtin_return_address(0),
+             index, count, offset);
+    const RootParam* p = root_param(l, index, 1, "SetComputeRoot32BitConstants");
+    if (p == nullptr || data == nullptr || offset + count > p->words)
+        return;
+    __builtin_memcpy(l->push + p->push_offset + offset * 4, data, count * 4);
+    l->root_valid |= uint64_t{1} << index;
+}
+void list_set_compute_root_constant(CommandList* l, uint32_t index, uint32_t value,
+                                    uint32_t offset) {
+    list_set_compute_root_constants(l, index, 1, &value, offset);
+}
+
+// 37/39/41 SetComputeRoot{ConstantBuffer,ShaderResource,UnorderedAccess}View(param, guest VA).
+void set_root_descriptor(CommandList* l, uint32_t index, uint64_t va, uint32_t type,
+                         const char* what) {
+    const RootParam* p = root_param(l, index, type, what);
+    if (p == nullptr)
+        return;
+    uint64_t device = 0;
+    // The view's size is unknown here (root descriptors carry none): one dword must translate,
+    // and the rest of the buffer lies in the same import (resources are imported whole).
+    const bool ok = va != 0 && va_to_device(va, 4, &device);
+    __builtin_memcpy(l->push + p->push_offset, &device, 8);
+    l->root_valid =
+        ok ? l->root_valid | (uint64_t{1} << index) : l->root_valid & ~(uint64_t{1} << index);
+    static constinit uint64_t calls = 0;
+    if (!ok || rt::should_log(rt::bump(&calls), 16))
+        Line()
+            .str("d3d12_xs.dll: ")
+            .str(what)
+            .kv("index", index)
+            .kv("va", va)
+            .kv("device", device)
+            .str(ok ? "" : " NOT translatable: dispatches using it are refused")
+            .emit();
+}
+void list_set_compute_root_cbv(CommandList* l, uint32_t index, uint64_t va) {
+    set_root_descriptor(l, index, va, 2, "SetComputeRootConstantBufferView");
+}
+void list_set_compute_root_srv(CommandList* l, uint32_t index, uint64_t va) {
+    set_root_descriptor(l, index, va, 3, "SetComputeRootShaderResourceView");
+}
+void list_set_compute_root_uav(CommandList* l, uint32_t index, uint64_t va) {
+    set_root_descriptor(l, index, va, 4, "SetComputeRootUnorderedAccessView");
+}
+
+// 14 Dispatch: binds the pipeline, pushes the whole root block, dispatches. Refused (logged,
+// nothing recorded) without a runnable pipeline, with a mismatched root signature, or with a root
+// parameter never set or not translatable.
+void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const RootLayout* pso_root = nullptr;
+    const bool has_pso = compute_pipeline_info(l->compute_pso, &pipeline, &pso_root);
+    const RootLayout* r = l->compute_root;
+    const uint64_t need =
+        r == nullptr ? 0 : (r->param_count >= 64 ? ~0ull : (uint64_t{1} << r->param_count) - 1);
+    const char* refuse =
+        !l->recording                            ? "closed list"
+        : !has_pso || pipeline == VK_NULL_HANDLE ? "no runnable compute pipeline"
+        : r == nullptr || pso_root != r          ? "root signature does not match the pipeline's"
+        : (l->root_valid & need) != need         ? "root parameter not set or not translatable"
+                                                 : nullptr;
+    if (refuse != nullptr || rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: Dispatch #")
+            .dec(n)
+            .kv("x", x)
+            .kv("y", y)
+            .kv("z", z)
+            .kv("root_valid", l->root_valid)
+            .str(refuse != nullptr ? " REFUSED: " : "")
+            .str(refuse != nullptr ? refuse : "")
+            .emit();
+    if (refuse != nullptr)
+        return;
+    const auto& b = vkb::get();
+    b.cmd_bind_pipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    if (r->push_bytes != 0)
+        b.cmd_push_constants(l->cb, r->layout, VK_SHADER_STAGE_ALL, 0, r->push_bytes, l->push);
+    b.cmd_dispatch(l->cb, x, y, z);
+    stats::add(stats::kDispatches);
+}
+
+// 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
+void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 26, "ResourceBarrier -> full barrier", &calls, __builtin_return_address(0),
+             count, reinterpret_cast<uint64_t>(barriers));
+    full_barrier(l);
+}
+
 } // namespace
 
 void list_setup() {
@@ -232,6 +385,15 @@ void list_setup() {
     g_vt_list[9] = reinterpret_cast<void*>(&list_close);
     g_vt_list[10] = reinterpret_cast<void*>(&list_reset);
     g_vt_list[15] = reinterpret_cast<void*>(&list_copy_buffer_region);
+    g_vt_list[14] = reinterpret_cast<void*>(&list_dispatch);
+    g_vt_list[25] = reinterpret_cast<void*>(&list_set_pipeline_state);
+    g_vt_list[26] = reinterpret_cast<void*>(&list_resource_barrier);
+    g_vt_list[29] = reinterpret_cast<void*>(&list_set_compute_root_signature);
+    g_vt_list[33] = reinterpret_cast<void*>(&list_set_compute_root_constant);
+    g_vt_list[35] = reinterpret_cast<void*>(&list_set_compute_root_constants);
+    g_vt_list[37] = reinterpret_cast<void*>(&list_set_compute_root_cbv);
+    g_vt_list[39] = reinterpret_cast<void*>(&list_set_compute_root_srv);
+    g_vt_list[41] = reinterpret_cast<void*>(&list_set_compute_root_uav);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
 }
@@ -282,6 +444,7 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
     l->meta = Object{g_vt_list, "d3d12_xs.dll", "console-command-list", &kListIid};
     l->allocator = allocator;
     l->cb = cb;
+    reset_compute_state(l); // zeroed already; explicit for the invariant
     l->type = allocator->type;
     l->refs = 1;
     l->recording = true;

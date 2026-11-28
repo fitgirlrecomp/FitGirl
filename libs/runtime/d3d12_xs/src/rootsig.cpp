@@ -25,6 +25,7 @@
 #include <rt/guid.hpp>
 
 #include "objects.hpp"
+#include "vk_backend.hpp"
 
 extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
@@ -273,6 +274,64 @@ bool check_rts0(const uint8_t* p, uint32_t size, Summary* s) {
     return true;
 }
 
+// Fills `out` from a checked RTS0 part (check_rts0) and creates the VkPipelineLayout.
+void build_layout(const uint8_t* p, const Summary& s, RootLayout* out) {
+    *out = RootLayout{};
+    out->supported = true;
+    out->why = "";
+    const uint32_t params_at = get32(p + 8);
+    if (s.params > kMaxRootParams) {
+        out->supported = false;
+        out->why = "more than 64 root parameters";
+        return;
+    }
+    uint32_t descriptors = 0, words = 0;
+    for (uint32_t i = 0; i < s.params; ++i) {
+        const uint8_t* h = p + params_at + 12 * i;
+        const uint32_t type = get32(h), at = get32(h + 8);
+        RootParam& rp = out->params[i];
+        rp.type = type;
+        if (type == kTable) {
+            out->supported = false;
+            out->why = "descriptor table parameter (not supported yet)";
+            continue;
+        }
+        rp.reg = get32(p + at);
+        rp.space = get32(p + at + 4);
+        if (type == kConstants) {
+            rp.words = get32(p + at + 8);
+            rp.index = words;
+            words += rp.words;
+        } else {
+            rp.index = descriptors++;
+        }
+    }
+    out->param_count = s.params;
+    out->descriptors = descriptors;
+    out->constant_words = words;
+    out->push_bytes = descriptors * 8 + words * 4;
+    for (uint32_t i = 0; i < s.params; ++i) {
+        RootParam& rp = out->params[i];
+        rp.push_offset = rp.type == kConstants ? descriptors * 8 + rp.index * 4 : rp.index * 8;
+    }
+    const auto& b = vkb::get();
+    if (out->push_bytes > b.max_push_constants) {
+        out->supported = false;
+        out->why = "root parameters exceed maxPushConstantsSize";
+    }
+    if (!out->supported || b.device == VK_NULL_HANDLE)
+        return;
+    VkPushConstantRange range{VK_SHADER_STAGE_ALL, 0, out->push_bytes};
+    VkPipelineLayoutCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    ci.pushConstantRangeCount = out->push_bytes != 0 ? 1 : 0;
+    ci.pPushConstantRanges = &range;
+    if (b.create_pipeline_layout(b.device, &ci, nullptr, &out->layout) != VK_SUCCESS) {
+        out->supported = false;
+        out->why = "vkCreatePipelineLayout failed";
+    }
+}
+
 // ---- ID3D12RootSignature
 
 constinit void* g_vt_rootsig[kSlots] = {};
@@ -281,6 +340,7 @@ struct RootSignature {
     Object header;
     uint32_t refs;
     Summary summary;
+    RootLayout vk;
     uint32_t size;
     uint8_t* rts0; // copy of the RTS0 part, after the struct
 };
@@ -290,8 +350,13 @@ uint32_t rootsig_add_ref(RootSignature* r) {
 }
 uint32_t rootsig_release(RootSignature* r) {
     const uint32_t left = __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
-    if (left == 0)
+    if (left == 0) {
+        if (r->vk.layout != VK_NULL_HANDLE) {
+            const auto& b = vkb::get();
+            b.destroy_pipeline_layout(b.device, r->vk.layout, nullptr);
+        }
         HeapFree(GetProcessHeap(), 0, r);
+    }
     return left;
 }
 HRESULT rootsig_get_device(RootSignature*, const void* riid, void** out) {
@@ -310,6 +375,14 @@ void log_blob_head(const char* what, const void* blob, uint64_t size) {
 }
 
 } // namespace
+
+const RootLayout* root_signature_layout(const void* root_signature) {
+    const auto* r = static_cast<const RootSignature*>(root_signature);
+    if (r == nullptr || r->header.magic != rt::com::kObjectMagic ||
+        r->header.vtable != g_vt_rootsig)
+        return nullptr;
+    return &r->vk;
+}
 
 HRESULT serialize_versioned_root_signature(const void* desc_in, void** blob_out, void** error_out,
                                            void* caller) {
@@ -387,9 +460,11 @@ HRESULT create_root_signature(uint32_t node_mask, const void* blob, uint64_t siz
     *r = RootSignature{{g_vt_rootsig, "d3d12_xs.dll", "ID3D12RootSignature", &kRootSignatureIid},
                        1,
                        s,
+                       RootLayout{},
                        part,
                        reinterpret_cast<uint8_t*>(r + 1)};
     __builtin_memcpy(r->rts0, rts0, part);
+    build_layout(r->rts0, s, &r->vk);
     static constinit uint64_t calls = 0;
     if (rt::should_log(rt::bump(&calls), 32))
         Line()
@@ -403,6 +478,9 @@ HRESULT create_root_signature(uint32_t node_mask, const void* blob, uint64_t siz
             .kv("root_descriptors", s.root_descriptors)
             .kv("samplers", s.samplers)
             .kv("flags", s.flags)
+            .kv("push_bytes", r->vk.push_bytes)
+            .str(r->vk.supported ? " (Vulkan layout)" : " NO Vulkan layout: ")
+            .str(r->vk.why)
             .kv("caller", reinterpret_cast<uint64_t>(caller))
             .emit();
     *out = r;

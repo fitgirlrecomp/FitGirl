@@ -24,6 +24,7 @@ typedef struct {
 typedef unsigned (*version_fn)(void);
 typedef xsh_result* (*translate_fn)(const void*, unsigned long long);
 typedef void (*free_fn)(xsh_result*);
+typedef xsh_result* (*translate_with_fn)(const void*, unsigned long long, const void*);
 
 static int ok(const char* label, int condition) { return check(label, condition != 0, 1); }
 
@@ -49,13 +50,18 @@ void start(void) {
     free_fn release = (free_fn)GetProcAddress(dll, "xsh_result_free");
     pass &= ok("x1 exports present", version && translate && release);
     if (!(version && translate && release)) finish(1, 0);
-    pass &= ok("x2 ABI version 1", version() == 1);
+    pass &= ok("x2 ABI version 2", version() == 2);
+    translate_with_fn translate_with = (translate_with_fn)GetProcAddress(dll, "xsh_translate_with");
+    pass &= ok("x2 xsh_translate_with exported", translate_with != 0);
     xsh_result* r = translate(0, 0);
     pass &= ok("x3 null blob: argument error with a message", r && r->status == 1 && r->message && r->message[0] && !r->words);
     if (r) release(r);
     static const unsigned char junk[8] = {'n', 'o', 't', 'D', 'X', 'B', 'C', 0};
     r = translate(junk, sizeof junk);
     pass &= ok("x4 junk: unsupported, format unknown", r && r->status == 2 && r->format == 0);
+    if (r) release(r);
+    r = translate_with ? translate_with(junk, sizeof junk, 0) : 0;
+    pass &= ok("x4 translate_with(null options) behaves like translate", r && r->status == 2 && r->format == 0);
     if (r) release(r);
 
     /* Differential mode: pairs IN OUT; one line per pair, failures counted. */

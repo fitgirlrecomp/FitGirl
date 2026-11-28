@@ -1,0 +1,247 @@
+/* End-to-end compute tests of d3d12_xs.dll + xshader.dll under Wine (no CRT): console shaders run
+ * through the layer's whole path, and their output is checked on the CPU.
+ *
+ *   compute_test.exe SHADER.bin SCENARIO        SCENARIO: prefix | prefix-control | va | va-control
+ *
+ * Shaders: dumped by the boot (outside the repository). Path for both: CreateRootSignature
+ * (slot 16) from the shader's own RTS0 part, compute pipeline (console slot 62: translated with
+ * the root layout, VkPipeline built with the VA table specialization constant), placed buffer
+ * resources over test memory (guest GPU VA = CPU address), list: SetComputeRootSignature (29),
+ * SetPipelineState (25), SetComputeRootUnorderedAccessView (41), SetComputeRoot32BitConstant(s)
+ * (33/35), Dispatch (14), ResourceBarrier (26), Close, ExecuteCommandLists, Signal, fence wait.
+ *
+ * prefix: cs-e7dfe3c0cd5384dd, XboxBvhBuilder PrefixSum64. RTS0: root UAVs u0 (param 0), u1
+ *   (param 1), one root constant b0 (param 2). Each 32-thread group turns its 64 elements of u0
+ *   into their exclusive prefix sum in place and, with constant bit 0 set, writes the block total
+ *   to u1[group] (tests/gpu/xbox_shader_exec established this natively). Root descriptors only:
+ *   CPU-side VA translation. A dispatch with a root parameter missing is first recorded: it must
+ *   be refused and change nothing (the second, real one would otherwise scan the scan).
+ *   prefix-control binds u0 and u1 the other way round: the comparison must fail.
+ *
+ * va: cs-7e11ebce8a5bb02c (one thread). RTS0: root UAVs u0, u1, u2 (params 0-2), root constants
+ *   b0, 4 words (param 3). Behaviour read from its SPIR-V: words 0-1 of b0 are a guest address P
+ *   that the shader dereferences itself (xbox.global_load: GPU-side VA table lookup); word 2 is a
+ *   mode. With n = *(u32*)(P+4), a = (n+1) << 6:
+ *     mode 2: k = *(i32*)P >= 0 ? *(u32*)(P+12) : 0; u0 as u64[0] = (((k<<3)+311) & ~0xff) + a,
+ *             u64[1] = k
+ *     mode 3: u1[0] = (n+1) << 2, u2[0] = n+1
+ *   P lies in the second 64 KiB page of a 128 KiB resource (level-2 index 1). va-control points P
+ *   at memory never imported: the lookup must land on the table's zeroed dummy page (no device
+ *   loss, fence still signals) and the comparison must fail.
+ *
+ * Exit 0 PASS, 1 FAIL, 77 skip (no device, shader not readable). */
+#include "../tls/common.h"
+
+__declspec(dllimport) void* LoadLibraryW(const unsigned short*);
+__declspec(dllimport) void* GetProcAddress(void*, const char*);
+__declspec(dllimport) void* VirtualAlloc(void*, unsigned long long, DWORD, DWORD);
+__declspec(dllimport) HANDLE CreateFileW(const unsigned short*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
+__declspec(dllimport) BOOL ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
+__declspec(dllimport) BOOL GetFileSizeEx(HANDLE, long long*);
+__declspec(dllimport) unsigned short* GetCommandLineW(void);
+
+typedef struct object { void** vtable; } object;
+typedef unsigned (*refcount_fn)(object*);
+typedef struct { unsigned dim; unsigned long long align, width; unsigned height; unsigned short depth, mips;
+                 unsigned format, count, quality, layout, flags; } res_desc;
+typedef struct { unsigned type; int priority; unsigned flags, node_mask; } queue_desc;
+typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned, const void*, const void*, void**);
+
+static const unsigned char device_iid[16] = {0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44,
+                                             0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39};
+static const unsigned char queue_iid[16] = {0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c,
+                                            0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed};
+static const unsigned char resource_iid[16] = {0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40,
+                                               0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad};
+static const unsigned char list_iid[16] = {0x90, 0x78, 0x82, 0xc3, 0x24, 0x40, 0x4c, 0x47,
+                                           0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74};
+static const unsigned char allocator_iid[16] = {0xe4, 0xde, 0x02, 0x61, 0x59, 0xaf, 0x09, 0x4b,
+                                                0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24};
+static const unsigned char fence_iid[16] = {0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b,
+                                            0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76};
+static const unsigned char rootsig_iid[16] = {0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e,
+                                              0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14};
+static const unsigned char pso_iid[16] = {0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c,
+                                          0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45};
+
+static int ok(const char* label, int condition) { return check(label, condition != 0, 1); }
+
+static int next_arg(unsigned short** p, unsigned short* out, int max) {
+    unsigned short* s = *p;
+    while (*s == ' ') ++s;
+    int n = 0;
+    while (*s && *s != ' ' && n < max - 1) out[n++] = *s++;
+    out[n] = 0;
+    *p = s;
+    return n;
+}
+static int same(const unsigned short* a, const char* b) {
+    while (*a && *a == (unsigned short)*b) { ++a; ++b; }
+    return *a == 0 && *b == 0;
+}
+
+typedef struct {
+    object *dev, *rs, *pso, *q, *fence, *al, *l;
+    unsigned long long fence_value;
+} ctx;
+
+static object* buffer(ctx* c, void* memory, unsigned long long bytes) {
+    res_desc d = {1, 0, bytes, 1, 1, 1, 0, 1, 0, 1, 0};
+    object* r = 0;
+    return ((placed_fn)c->dev->vtable[133])(c->dev, (unsigned long long)memory, &d, 0, 0, resource_iid, (void**)&r) == 0 ? r : 0;
+}
+static void set_rs(ctx* c) { ((void (*)(object*, object*))c->l->vtable[29])(c->l, c->rs); }
+static void set_pso(ctx* c) { ((void (*)(object*, object*))c->l->vtable[25])(c->l, c->pso); }
+static void set_uav(ctx* c, unsigned i, const void* va) {
+    ((void (*)(object*, unsigned, unsigned long long))c->l->vtable[41])(c->l, i, (unsigned long long)va);
+}
+static void set_c(ctx* c, unsigned i, unsigned v, unsigned at) {
+    ((void (*)(object*, unsigned, unsigned, unsigned))c->l->vtable[33])(c->l, i, v, at);
+}
+static void set_cs(ctx* c, unsigned i, unsigned n, const void* v, unsigned at) {
+    ((void (*)(object*, unsigned, unsigned, const void*, unsigned))c->l->vtable[35])(c->l, i, n, v, at);
+}
+static void dispatch(ctx* c, unsigned x) {
+    ((void (*)(object*, unsigned, unsigned, unsigned))c->l->vtable[14])(c->l, x, 1, 1);
+}
+static void barrier(ctx* c) { ((void (*)(object*, unsigned, const void*))c->l->vtable[26])(c->l, 0, 0); }
+static int submit(ctx* c) {
+    int pass = ok("Close", ((int (*)(object*))c->l->vtable[9])(c->l) == 0);
+    ((void (*)(object*, unsigned, object**))c->q->vtable[10])(c->q, 1, &c->l);
+    HANDLE ev = event();
+    ++c->fence_value;
+    pass &= ok("GPU signals the fence",
+               ((int (*)(object*, object*, unsigned long long))c->q->vtable[14])(c->q, c->fence, c->fence_value) == 0 &&
+               ((int (*)(object*, unsigned long long, HANDLE))c->fence->vtable[9])(c->fence, c->fence_value, ev) == 0 &&
+               WaitForSingleObject(ev, TIMEOUT_MS) == 0);
+    CloseHandle(ev);
+    return pass;
+}
+
+enum { THREADS = 32, GROUPS = 64, ELEMENTS = 2 * THREADS * GROUPS };
+
+static int prefix(ctx* c, int control) {
+    unsigned* u0 = (unsigned*)VirtualAlloc(0, ELEMENTS * 4, 0x3000, 4); /* 16 KiB of a 64 KiB reservation */
+    unsigned* u1 = (unsigned*)VirtualAlloc(0, 65536, 0x3000, 4);
+    static unsigned input[ELEMENTS];
+    unsigned seed = 12345;
+    for (unsigned i = 0; i < ELEMENTS; ++i) { seed = seed * 1103515245u + 12345u; input[i] = (seed >> 8) & 0xffff; u0[i] = input[i]; }
+    for (unsigned g = 0; g < GROUPS; ++g) u1[g] = 0xABABABABu;
+    /* Regression (2026-11-28): u0's 64 KiB-rounded import reaches uncommitted pages; trying it made
+       every later import fail (u1's). */
+    int pass = ok("p1 placed buffers u0 (partly committed reservation), u1", buffer(c, u0, ELEMENTS * 4) && buffer(c, u1, 65536));
+    set_rs(c);
+    set_pso(c);
+    set_uav(c, 0, control ? (void*)u1 : u0);
+    set_c(c, 2, 1, 0);
+    dispatch(c, GROUPS); /* refused: param 1 not set */
+    set_uav(c, 1, control ? (void*)u0 : u1);
+    dispatch(c, GROUPS);
+    pass &= submit(c);
+    int scan_ok = 1, totals_ok = 1, changed = 0;
+    for (unsigned g = 0; g < GROUPS; ++g) {
+        unsigned acc = 0;
+        for (unsigned i = 0; i < 2 * THREADS; ++i) {
+            const unsigned k = g * 2 * THREADS + i;
+            scan_ok &= u0[k] == acc;
+            changed |= u0[k] != input[k];
+            acc += input[k];
+        }
+        totals_ok &= u1[g] == acc;
+    }
+    pass &= ok("p2 the dispatch changed u0", changed);
+    pass &= ok("p3 u0 holds the exclusive prefix sum of every 64-element block", scan_ok);
+    pass &= ok("p4 u1 holds every block total", totals_ok);
+    return pass;
+}
+
+static int va(ctx* c, int control) {
+    unsigned char* src = (unsigned char*)VirtualAlloc(0, 2 * 65536, 0x3000, 4);
+    unsigned char* stray = (unsigned char*)VirtualAlloc(0, 65536, 0x3000, 4); /* never a resource */
+    unsigned long long* u0 = (unsigned long long*)VirtualAlloc(0, 65536, 0x3000, 4);
+    unsigned* u1 = (unsigned*)VirtualAlloc(0, 65536, 0x3000, 4);
+    unsigned* u2 = (unsigned*)VirtualAlloc(0, 65536, 0x3000, 4);
+    if (!src || !stray || !u0 || !u1 || !u2) return ok("v0 memory", 0);
+    const unsigned n = 9, k = 0x77;
+    unsigned char* p = control ? stray + 0x230 : src + 65536 + 0x230;
+    ((int*)p)[0] = 5;
+    ((unsigned*)p)[1] = n;
+    ((unsigned*)p)[3] = k;
+    u0[0] = u0[1] = 0xCDCDCDCDCDCDCDCDull;
+    u1[0] = u2[0] = 0xCDCDCDCDu;
+    int pass = ok("v1 placed buffers src (128 KiB), u0, u1, u2",
+                  buffer(c, src, 2 * 65536) && buffer(c, u0, 65536) && buffer(c, u1, 65536) && buffer(c, u2, 65536));
+    set_rs(c);
+    set_pso(c);
+    set_uav(c, 0, u0);
+    set_uav(c, 1, u1);
+    set_uav(c, 2, u2);
+    const unsigned long long pa = (unsigned long long)p;
+    unsigned words[4] = {(unsigned)pa, (unsigned)(pa >> 32), 2, 0};
+    set_cs(c, 3, 4, words, 0);
+    dispatch(c, 1);
+    barrier(c);
+    set_c(c, 3, 3, 2); /* mode 3, words 0-1 (P) kept */
+    dispatch(c, 1);
+    pass &= submit(c);
+    const unsigned long long a = (unsigned long long)(n + 1) << 6;
+    const unsigned long long want0 = ((((unsigned long long)k << 3) + 311) & ~0xffull) + a;
+    put("observed u0[0]="); put_int((long)u0[0]); put(" u0[1]="); put_int((long)u0[1]);
+    put(" u1[0]="); put_int((long)u1[0]); put(" u2[0]="); put_int((long)u2[0]); put("\n");
+    pass &= ok("v2 mode 2: u0[0] from *(P+4) and *(P+12) read by the shader", u0[0] == want0);
+    pass &= ok("v3 mode 2: u0[1] = *(P+12)", u0[1] == k);
+    pass &= ok("v4 mode 3: u1[0] = (*(P+4)+1) << 2", u1[0] == (n + 1) << 2);
+    pass &= ok("v5 mode 3: u2[0] = *(P+4)+1", u2[0] == n + 1);
+    return pass;
+}
+
+void start(void) {
+    unsigned short* cmd = GetCommandLineW();
+    static unsigned short self[1024], path[1024], mode[64];
+    next_arg(&cmd, self, 1024);
+    if (!next_arg(&cmd, path, 1024) || !next_arg(&cmd, mode, 64)) {
+        put("usage: compute_test.exe SHADER.bin prefix|prefix-control|va|va-control\n");
+        finish(1, 0);
+    }
+    const int is_va = same(mode, "va") || same(mode, "va-control");
+    const int control = same(mode, "prefix-control") || same(mode, "va-control");
+    if (!is_va && !same(mode, "prefix") && !control) { put("unknown scenario\n"); finish(1, 0); }
+
+    HANDLE f = CreateFileW(path, 0x80000000u, 1, 0, 3, 0x80, 0);
+    long long size = 0;
+    if (f == (HANDLE)-1 || !GetFileSizeEx(f, &size) || size <= 0) { put("SKIP: shader blob not readable\n"); flush(); ExitProcess(77); }
+    unsigned char* blob = (unsigned char*)VirtualAlloc(0, (unsigned long long)size, 0x3000, 4);
+    DWORD got = 0;
+    ReadFile(f, blob, (DWORD)size, &got, 0);
+    CloseHandle(f);
+
+    static const unsigned short dname[] = {'d', '3', 'd', '1', '2', '_', 'x', 's', '.', 'd', 'l', 'l', 0};
+    void* dll = LoadLibraryW(dname);
+    int (*create)(void*, const void*, const void*, void**) =
+        dll ? (int (*)(void*, const void*, const void*, void**))GetProcAddress(dll, "D3D12XboxCreateDevice") : 0;
+    unsigned params[24] = {0x20004, 0, 0x100000};
+    ctx c = {0};
+    if (!create || create(0, params, device_iid, (void**)&c.dev) != 0 || !c.dev) { put("SKIP: no device\n"); flush(); ExitProcess(77); }
+    object* dev = c.dev;
+    int pass = ok("c1 root signature from the shader's RTS0",
+                  ((int (*)(object*, unsigned, const void*, unsigned long long, const void*, void**))dev->vtable[16])(
+                      dev, 0, blob, (unsigned long long)size, rootsig_iid, (void**)&c.rs) == 0 && c.rs);
+    struct { void* rs; const void* cs; unsigned long long n; unsigned node; const void* cc; unsigned long long cn; unsigned flags; } cd =
+        {c.rs, blob, (unsigned long long)size, 0, 0, 0, 0};
+    pass &= ok("c2 compute pipeline (slot 62)",
+               ((int (*)(object*, const void*, unsigned long long, unsigned long long, const void*, void**))dev->vtable[62])(
+                   dev, &cd, 0, 0, pso_iid, (void**)&c.pso) == 0 && c.pso);
+    queue_desc qd = {0, 0, 0, 1};
+    unsigned ldesc[4] = {0, 2, 1, 0};
+    const int setup =
+        ((int (*)(object*, const queue_desc*, const void*, void**))dev->vtable[8])(dev, &qd, queue_iid, (void**)&c.q) == 0 &&
+        ((int (*)(object*, unsigned long long, unsigned, const void*, void**))dev->vtable[36])(dev, 0, 0, fence_iid, (void**)&c.fence) == 0 &&
+        ((int (*)(object*, unsigned, const void*, void**))dev->vtable[9])(dev, 0, allocator_iid, (void**)&c.al) == 0 &&
+        ((int (*)(object*, const void*, object*, void*, const void*, void**))dev->vtable[73])(dev, ldesc, c.al, 0, list_iid, (void**)&c.l) == 0;
+    pass &= ok("c3 queue, fence, allocator, list", setup);
+    if (!setup || !c.pso || !c.rs) finish(1, 0);
+    pass &= is_va ? va(&c, control) : prefix(&c, control);
+    ((refcount_fn)c.l->vtable[2])(c.l);
+    ((refcount_fn)c.al->vtable[2])(c.al);
+    finish(1, pass);
+}

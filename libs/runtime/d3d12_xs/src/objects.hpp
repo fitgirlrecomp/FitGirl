@@ -49,6 +49,15 @@ struct CommandList {
     uint32_t type;
     uint32_t refs;
     bool recording;
+    // Compute state (commandlist.cpp): root signature layout, pipeline, and the push constant
+    // block (root descriptors as device addresses, then root constants). A root descriptor whose
+    // guest VA could not be translated is invalid until set again, and a dispatch needing it is
+    // refused.
+    const struct RootLayout* compute_root;
+    const void* compute_pso;
+    VkPipeline compute_pipeline;
+    uint64_t root_valid; // bit per root parameter
+    alignas(8) uint8_t push[256];
 };
 void list_setup();
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
@@ -74,6 +83,11 @@ static_assert(sizeof(ResourceDesc) == 56);
 // The Vulkan buffer that shows a buffer resource to the GPU (its title memory imported on first
 // use) and the offset of the resource inside it. False when the resource cannot be backed yet.
 bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset);
+// Guest GPU VA -> device address for [va, va + bytes) when one import holds it all (resource.cpp,
+// rt/va_table.hpp); imports the live buffer resource holding `va` on first use.
+bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device);
+// Device address of the VA table's first level (for shaders), 0 when unavailable.
+uint64_t va_table_device_address();
 // The title address and desc of one of our resources; false for anything else.
 bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc);
 void resource_setup();
@@ -162,6 +176,34 @@ HRESULT create_command_signature(const void* desc, const void* root_signature, c
 
 // Console slot 86 (pipeline.cpp): pipeline from a D3D12_PIPELINE_STATE_STREAM_DESC.
 HRESULT create_pipeline_from_stream(const void* desc, const void* riid, void** out, void* caller);
+
+// The Vulkan layout of a root signature (rootsig.cpp), the layout dxil-spirv expects: root
+// descriptors (CBV/SRV/UAV) are 64-bit device addresses at the start of the push constant block,
+// in parameter order; root constants follow, word by word. Descriptor tables are not supported
+// yet (supported = false, `why` says it). Parameter types are the RTS0 ones (1 constants, 2 CBV,
+// 3 SRV, 4 UAV, 0 table).
+struct RootParam {
+    uint32_t type;
+    uint32_t space, reg;
+    uint32_t index;       // root descriptor index, or root-constant word offset
+    uint32_t words;       // constants only
+    uint32_t push_offset; // byte offset in the push constant block
+};
+constexpr uint32_t kMaxRootParams = 64;
+struct RootLayout {
+    bool supported;
+    const char* why;
+    uint32_t param_count;
+    RootParam params[kMaxRootParams];
+    uint32_t descriptors, constant_words, push_bytes;
+    VkPipelineLayout layout;
+};
+// The layout of one of our root signature objects; null for anything else.
+const RootLayout* root_signature_layout(const void* root_signature);
+
+// The compute VkPipeline (null when it cannot run) and root layout of one of our compute
+// pipeline objects; false for anything else (pipeline.cpp).
+bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);
 
 // Root signatures (rootsig.cpp).
 HRESULT serialize_versioned_root_signature(const void* desc, void** blob, void** error,

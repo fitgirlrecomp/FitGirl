@@ -19,6 +19,7 @@
 //   11 GetGPUVirtualAddress -> the address
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
+#include <rt/va_table.hpp>
 
 #include "objects.hpp"
 #include "vk_backend.hpp"
@@ -30,6 +31,15 @@ __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 __declspec(dllimport) void* VirtualAlloc(void*, size_t, rt::DWORD, rt::DWORD);
+struct MemoryInfo { // MEMORY_BASIC_INFORMATION
+    void* base;
+    void* allocation_base;
+    rt::DWORD allocation_protect;
+    uint16_t partition;
+    size_t region_size;
+    rt::DWORD state, protect, type;
+};
+__declspec(dllimport) size_t VirtualQuery(const void*, MemoryInfo*, size_t);
 __declspec(dllimport) rt::BOOL VirtualFree(void*, size_t, rt::DWORD);
 __declspec(dllimport) void* GetModuleHandleW(const wchar_t*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
@@ -56,7 +66,27 @@ struct Resource {
     uint64_t vk_offset; // offset of `address` inside the imported range
     bool owned;         // committed resource: the memory at `address` is this layer's
     bool title_heap;    // ... and came from the title's XMem allocation hook
+    uint64_t import_start, import_bytes, import_device; // the imported guest range
+    bool in_table;                                      // ... entered in g_va (64 KiB pages)
 };
+
+// ---- Guest GPU virtual addresses (rt/va_table.hpp) ----------------------------------------
+//
+// Every import of guest memory is a whole number of 64 KiB pages (the range rounded out; guest
+// GPU memory comes from 64 KiB-granular allocations) and is entered in g_va, so a guest address
+// translates to the device address of the import that holds it. Imports of the same guest page
+// may overlap (two resources in one page); releasing one keeps the pages another live import
+// shows (unmap_if, then the overlapping live imports are entered again).
+// The table storage is a host-visible coherent buffer with a device address: the CPU writes it,
+// shaders read it (va_table_device_address()). 256 level-2 pages cover 256 GiB of guest VA.
+constexpr uint64_t kVaPage = rt::VaTable::kPage;
+constexpr uint32_t kVaL2Pages = 256;
+constinit rt::VaTable g_va{};
+constinit bool g_va_ready = false;
+constinit uint64_t g_va_device = 0;
+
+constexpr uint32_t kMaxLive = 8192;
+constinit Resource* g_live[kMaxLive] = {};
 
 // The title's XMem allocation hooks. On the console, system components such as D3D allocate
 // memory through XMemAlloc, which calls the title's replacement when the title exports
@@ -100,13 +130,163 @@ uint32_t find_type(uint32_t bits) {
 }
 
 // Imports the resource's title memory. Caller holds g_import_lock.
+// Creates the table storage once. Caller holds g_import_lock.
+//
+// Storage: a plain host-visible coherent allocation with a device address, device-local when
+// such a type exists (GPU lookups then stay in VRAM; type 4 on the target host), else cached
+// host memory. Earlier plain allocations of these types failed with OUT_OF_DEVICE_MEMORY; they
+// stopped failing once imports over uncommitted memory were avoided (range_committed), which
+// poisoned the process's later allocations.
+bool va_ready() {
+    if (g_va_ready)
+        return true;
+    const auto& b = vkb::get();
+    if (!b.buffer_device_address)
+        return false;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = rt::VaTable::storage_bytes(kVaL2Pages);
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* host = nullptr;
+    VkResult vr = b.create_buffer(b.device, &bci, nullptr, &buffer);
+    uint32_t type = ~0u;
+    if (vr == VK_SUCCESS) {
+        VkMemoryRequirements req{};
+        b.buffer_memory_requirements(b.device, buffer, &req);
+        const auto& m = b.memory;
+        // Device-local + host-visible first (GPU lookups stay in VRAM), else cached host memory.
+        const VkMemoryPropertyFlags hv =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const VkMemoryPropertyFlags wants[2] = {hv | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT};
+        for (uint32_t w = 0; w < 2 && type == ~0u; ++w)
+            for (uint32_t i = 0; i < m.memoryTypeCount && type == ~0u; ++i)
+                if ((req.memoryTypeBits & (1u << i)) &&
+                    (m.memoryTypes[i].propertyFlags & wants[w]) == wants[w])
+                    type = i;
+        VkMemoryAllocateFlagsInfo flags{};
+        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = &flags;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        vr = type == ~0u ? VK_ERROR_FORMAT_NOT_SUPPORTED
+                         : b.allocate_memory(b.device, &mai, nullptr, &memory);
+        if (vr == VK_SUCCESS)
+            vr = b.bind_buffer_memory(b.device, buffer, memory, 0);
+        if (vr == VK_SUCCESS)
+            vr = b.map_memory(b.device, memory, 0, VK_WHOLE_SIZE, 0, &host);
+    }
+    if (vr != VK_SUCCESS) {
+        Line()
+            .str("d3d12_xs.dll: VA table storage could not be created")
+            .kv("VkResult", static_cast<uint32_t>(vr))
+            .kv("type", type)
+            .emit();
+        if (memory != VK_NULL_HANDLE)
+            b.free_memory(b.device, memory, nullptr);
+        if (buffer != VK_NULL_HANDLE)
+            b.destroy_buffer(b.device, buffer, nullptr);
+        return false;
+    }
+    VkBufferDeviceAddressInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    ai.buffer = buffer;
+    g_va_device = b.buffer_device_address_of(b.device, &ai);
+    g_va.init(host, g_va_device, kVaL2Pages);
+    g_va_ready = true;
+    Line()
+        .str("d3d12_xs.dll: VA table")
+        .kv("device", g_va_device)
+        .kv("bytes", bci.size)
+        .kv("type", type)
+        .emit();
+    return true;
+}
+
+void live_add(Resource* r) {
+    for (auto& s : g_live)
+        if (s == nullptr) {
+            s = r;
+            return;
+        }
+    Line().str("d3d12_xs.dll: more than 8192 live resources: not tracked for VA lookup").emit();
+}
+void live_remove(Resource* r) {
+    for (auto& s : g_live)
+        if (s == r)
+            s = nullptr;
+}
+
+// Enters the live imports overlapping [start, end) into g_va again (after a release cleared the
+// pages it owned). Caller holds g_import_lock.
+void remap_overlapping(uint64_t start, uint64_t end) {
+    for (Resource* o : g_live) {
+        if (o == nullptr || !o->in_table)
+            continue;
+        const uint64_t os = o->import_start, oe = o->import_start + o->import_bytes;
+        const uint64_t s = os > start ? os : start, e = oe < end ? oe : end;
+        if (s < e)
+            g_va.map(s, e - s, o->import_device + (s - os));
+    }
+}
+
+bool import_range(Resource* r, uint64_t align);
+
+// Imports whole 64 KiB pages around the resource (the VA table's granularity). When that range
+// cannot be imported (it may reach memory of another kind, e.g. a resource placed in a static
+// array of an image), the host import alignment is used instead: the import then serves root
+// descriptors and copies but is not in the VA table (raw shader addresses cannot reach it; logged).
 bool import_backing(Resource* r) {
     const auto& b = vkb::get();
     if (!b.external_memory_host || r->desc.dimension != 1 || r->desc.width == 0)
         return false;
-    const uint64_t align = b.host_pointer_alignment == 0 ? 4096 : b.host_pointer_alignment;
+    const uint64_t host_align = b.host_pointer_alignment == 0 ? 4096 : b.host_pointer_alignment;
+    if (import_range(r, host_align > kVaPage ? host_align : kVaPage))
+        return true;
+    return host_align < kVaPage && import_range(r, host_align);
+}
+
+// True when every page of [start, end) is committed and accessible. Measured (Proton 10, NVIDIA
+// 595, scratchpad probe 2026-11-28): one host-pointer import over a range that reaches reserved
+// but uncommitted pages fails with VK_ERROR_OUT_OF_DEVICE_MEMORY and every later import in the
+// process fails the same way, while an import failing over committed image pages does not have
+// that effect. Such ranges are therefore never handed to the driver.
+bool range_committed(uint64_t start, uint64_t end) {
+    for (uint64_t at = start; at < end;) {
+        MemoryInfo info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) == 0)
+            return false;
+        constexpr uint32_t kCommit = 0x1000, kNoAccess = 0x01, kGuard = 0x100;
+        if (info.state != kCommit || (info.protect & (kNoAccess | kGuard)) != 0 ||
+            info.protect == 0)
+            return false;
+        const uint64_t next = reinterpret_cast<uint64_t>(info.base) + info.region_size;
+        if (next <= at)
+            return false;
+        at = next;
+    }
+    return true;
+}
+
+bool import_range(Resource* r, uint64_t align) {
+    const auto& b = vkb::get();
     const uint64_t start = r->address & ~(align - 1);
     const uint64_t end = (r->address + r->desc.width + align - 1) & ~(align - 1);
+    if (!range_committed(start, end)) {
+        static constinit uint64_t skipped = 0;
+        if (rt::should_log(rt::bump(&skipped), 16))
+            Line()
+                .str("d3d12_xs.dll: import range reaches uncommitted memory, not tried")
+                .kv("at", start)
+                .kv("bytes", end - start)
+                .emit();
+        return false;
+    }
     void* host = reinterpret_cast<void*>(start);
     VkMemoryHostPointerPropertiesEXT hp{};
     hp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
@@ -128,15 +308,20 @@ bool import_backing(Resource* r) {
     bci.pNext = &ext;
     bci.size = end - start;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                (b.buffer_device_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     VkBuffer buffer = VK_NULL_HANDLE;
     if (b.create_buffer(b.device, &bci, nullptr, &buffer) != VK_SUCCESS)
         return false;
     VkMemoryRequirements req{};
     b.buffer_memory_requirements(b.device, buffer, &req);
     const uint32_t type = find_type(req.memoryTypeBits & hp.memoryTypeBits);
+    VkMemoryAllocateFlagsInfo flags{};
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkImportMemoryHostPointerInfoEXT imp{};
     imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.pNext = b.buffer_device_address ? &flags : nullptr;
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     imp.pHostPointer = host;
     VkMemoryAllocateInfo mai{};
@@ -162,12 +347,28 @@ bool import_backing(Resource* r) {
     r->vk_buffer = buffer;
     r->vk_memory = memory;
     r->vk_offset = r->address - start;
-    Line()
-        .str("d3d12_xs.dll: resource memory imported")
-        .kv("at", start)
-        .kv("bytes", end - start)
-        .kv("type", type)
-        .emit();
+    bool in_table = false;
+    if (b.buffer_device_address) {
+        VkBufferDeviceAddressInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        ai.buffer = buffer;
+        r->import_start = start;
+        r->import_bytes = end - start;
+        r->import_device = b.buffer_device_address_of(b.device, &ai);
+        in_table = va_ready() && ((start | end) & (kVaPage - 1)) == 0 &&
+                   g_va.map(start, end - start, r->import_device);
+        r->in_table = in_table;
+    }
+    static constinit uint64_t imports = 0;
+    if (rt::should_log(rt::bump(&imports), 32) || !in_table)
+        Line()
+            .str("d3d12_xs.dll: resource memory imported")
+            .kv("at", start)
+            .kv("bytes", end - start)
+            .kv("type", type)
+            .kv("device", r->import_device)
+            .str(in_table ? "" : " (NOT in the VA table)")
+            .emit();
     return true;
 }
 
@@ -179,6 +380,13 @@ uint32_t resource_release(Resource* r) {
     const uint32_t left = __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
         const auto& b = vkb::get();
+        AcquireSRWLockExclusive(&g_import_lock);
+        live_remove(r);
+        if (r->in_table) {
+            g_va.unmap_if(r->import_start, r->import_bytes, r->import_device);
+            remap_overlapping(r->import_start, r->import_start + r->import_bytes);
+        }
+        ReleaseSRWLockExclusive(&g_import_lock);
         if (r->vk_buffer != VK_NULL_HANDLE) {
             b.destroy_buffer(b.device, r->vk_buffer, nullptr);
             b.free_memory(b.device, r->vk_memory, nullptr); // the title memory stays the title's
@@ -235,6 +443,37 @@ bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset) {
     return true;
 }
 
+bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device) {
+    AcquireSRWLockExclusive(&g_import_lock);
+    bool ok = false;
+    if (va_ready()) {
+        if (g_va.translate(va) == 0) // not imported yet: the live buffer resource that holds it
+            for (Resource* r : g_live)
+                if (r != nullptr && r->vk_buffer == VK_NULL_HANDLE && va >= r->address &&
+                    va - r->address < r->desc.width)
+                    import_backing(r);
+        ok = g_va.contiguous(va, bytes);
+        if (ok)
+            *device = g_va.translate(va);
+        // Imports outside the table (host-aligned fallback) still serve whole ranges they hold.
+        for (Resource* r : g_live)
+            if (!ok && r != nullptr && r->import_bytes != 0 && va >= r->import_start &&
+                va + bytes <= r->import_start + r->import_bytes) {
+                *device = r->import_device + (va - r->import_start);
+                ok = true;
+            }
+    }
+    ReleaseSRWLockExclusive(&g_import_lock);
+    return ok;
+}
+
+uint64_t va_table_device_address() {
+    AcquireSRWLockExclusive(&g_import_lock);
+    const uint64_t d = va_ready() ? g_va_device : 0;
+    ReleaseSRWLockExclusive(&g_import_lock);
+    return d;
+}
+
 bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc) {
     const auto* r = static_cast<const Resource*>(resource);
     if (r == nullptr || r->header.magic != rt::com::kObjectMagic ||
@@ -289,7 +528,18 @@ HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                   VK_NULL_HANDLE,
                   0,
                   false,
+                  false,
+                  0,
+                  0,
+                  0,
                   false};
+    AcquireSRWLockExclusive(&g_import_lock);
+    live_add(r);
+    // Buffers are imported at creation: shaders may reach them through raw addresses, which
+    // must be in the VA table before any dispatch.
+    if (desc->dimension == 1)
+        import_backing(r);
+    ReleaseSRWLockExclusive(&g_import_lock);
     static constinit uint64_t created = 0;
     static constinit uint64_t bytes = 0;
     const uint64_t n = rt::bump(&created);

@@ -1,0 +1,177 @@
+Xbox raw guest addresses through the d3d12_xs VA table (on top of 0001).
+
+dxil_spv_converter_set_xbox_va_table_spec_id(converter, id): with id != 0, every xbox.global_* /
+s_load_* address (guest GPU VA = title CPU address) is translated in the shader through the
+two-level table of rt::VaTable (libs/runtime/common/include/rt/va_table.hpp): the table's device
+address is a 64-bit OpSpecConstant decorated SpecId id; l2 = table[va >> 30],
+page = l2[(va >> 16) & 0x3fff], address = page + (va & 0xffff). The byte offset of an access is
+added before translating. id == 0 keeps the identity mapping (evaluation, native tests).
+
+Own code, MIT (this repository); applies to dxil-spirv 4096eb8d after 0001.
+
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 45909a32..695a7fa4 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -99,6 +99,11 @@ void Converter::set_can_feed_rasterizer(bool enable)
+ 	impl->can_feed_rasterizer = enable;
+ }
+ 
++void Converter::set_xbox_va_table_spec_id(uint32_t spec_id)
++{
++	impl->xbox.va_table_spec_id = spec_id;
++}
++
+ void Converter::get_workgroup_dimensions(uint32_t &x, uint32_t &y, uint32_t &z) const
+ {
+ 	x = impl->execution_mode_meta.workgroup_threads[0];
+diff --git a/dxil_converter.hpp b/dxil_converter.hpp
+index 3b388dec..3f7b3d65 100644
+--- a/dxil_converter.hpp
++++ b/dxil_converter.hpp
+@@ -1110,6 +1110,7 @@ public:
+ 
+ 	void set_patch_location_offset(uint32_t offset);
+ 	void set_can_feed_rasterizer(bool enable);
++	void set_xbox_va_table_spec_id(uint32_t spec_id);
+ 
+ 	// After compilation, query CS workgroup size.
+ 	void get_workgroup_dimensions(uint32_t &x, uint32_t &y, uint32_t &z) const;
+diff --git a/dxil_spirv_c.cpp b/dxil_spirv_c.cpp
+index 5ab6f4dc..cdfc067c 100644
+--- a/dxil_spirv_c.cpp
++++ b/dxil_spirv_c.cpp
+@@ -424,6 +424,7 @@ struct dxil_spv_converter_s
+ 	bool uses_subgroup_size = false;
+ 	bool is_multiview_compatible = false;
+ 	bool can_feed_rasterizer = true;
++	unsigned xbox_va_table_spec_id = 0;
+ 	uint32_t workgroup_size[3] = {};
+ 	uint32_t patch_vertex_count = 0;
+     uint32_t patch_location_offset = UINT32_MAX;
+@@ -766,6 +767,7 @@ dxil_spv_result dxil_spv_converter_run(dxil_spv_converter converter)
+ 	if (converter->patch_location_offset != UINT32_MAX)
+ 		dxil_converter.set_patch_location_offset(converter->patch_location_offset);
+ 	dxil_converter.set_can_feed_rasterizer(converter->can_feed_rasterizer);
++	dxil_converter.set_xbox_va_table_spec_id(converter->xbox_va_table_spec_id);
+ 
+ 	for (auto &mapping : converter->root_parameter_mappings)
+ 		dxil_converter.add_root_parameter_mapping(mapping.first, mapping.second);
+@@ -1680,6 +1682,11 @@ void dxil_spv_converter_set_can_feed_rasterizer(
+ 	converter->can_feed_rasterizer = enable == DXIL_SPV_TRUE;
+ }
+ 
++void dxil_spv_converter_set_xbox_va_table_spec_id(dxil_spv_converter converter, unsigned spec_id)
++{
++	converter->xbox_va_table_spec_id = spec_id;
++}
++
+ unsigned dxil_spv_parsed_blob_get_num_rdat_subobjects(dxil_spv_parsed_blob blob)
+ {
+ 	return unsigned(blob->rdat_subobjects.size());
+diff --git a/dxil_spirv_c.h b/dxil_spirv_c.h
+index 355aa506..0d7fd329 100644
+--- a/dxil_spirv_c.h
++++ b/dxil_spirv_c.h
+@@ -1096,6 +1096,12 @@ DXIL_SPV_PUBLIC_API void dxil_spv_converter_set_patch_location_offset(
+ DXIL_SPV_PUBLIC_API void dxil_spv_converter_set_can_feed_rasterizer(
+ 	dxil_spv_converter converter, dxil_spv_bool enable);
+ 
++/* Xbox DXIL: raw GPU virtual addresses (xbox.global_* and xbox.s_load_*) go through a two-level
++ * page table whose device address is a 64-bit specialization constant with this SpecId. 0 (the
++ * default) uses the addresses as Vulkan device addresses unchanged. */
++DXIL_SPV_PUBLIC_API void dxil_spv_converter_set_xbox_va_table_spec_id(
++	dxil_spv_converter converter, unsigned spec_id);
++
+ /* After setting up converter, runs the converted to SPIR-V. */
+ DXIL_SPV_PUBLIC_API dxil_spv_result dxil_spv_converter_run(dxil_spv_converter converter);
+ 
+diff --git a/opcodes/converter_impl.hpp b/opcodes/converter_impl.hpp
+index 690e7650..5993df7b 100644
+--- a/opcodes/converter_impl.hpp
++++ b/opcodes/converter_impl.hpp
+@@ -517,6 +517,11 @@ struct Converter::Impl
+ 	unsigned root_constant_num_words = 0;
+ 	bool root_constant_arrayed = false;
+ 	bool can_feed_rasterizer = true;
++	struct
++	{
++		uint32_t va_table_spec_id = 0; // 0: guest VAs used as device addresses
++		spv::Id va_table_id = 0;       // the OpSpecConstant, created on first use
++	} xbox;
+ 	unsigned patch_location_offset = ~0u;
+ 	unsigned descriptor_qa_counter = 0;
+ 	spv::Id primitive_index_array_id = 0;
+diff --git a/opcodes/dxil/dxil_xbox.cpp b/opcodes/dxil/dxil_xbox.cpp
+index 0f19f27a..bfad2070 100644
+--- a/opcodes/dxil/dxil_xbox.cpp
++++ b/opcodes/dxil/dxil_xbox.cpp
+@@ -153,19 +153,63 @@ spv::Id mask_bit(Converter::Impl &impl, spv::Id mask, spv::Id lane)
+ 	return emit(impl, spv::OpINotEqual, boolean, { bit, b.makeUintConstant(0) });
+ }
+ 
+-// The single point where a guest GPU virtual address becomes a host device address.
+-spv::Id translate_address(Converter::Impl &, spv::Id address)
++spv::Id load_u64_at(Converter::Impl &impl, spv::Id address)
+ {
+-	return address;
++	auto &b = impl.builder();
++	const spv::Id u64 = b.makeUintType(64);
++	const spv::Id pointer = b.makePointer(spv::StorageClassPhysicalStorageBuffer, u64);
++	spv::Id ptr = emit(impl, spv::OpConvertUToPtr, pointer, { address });
++	auto *o = impl.allocate(spv::OpLoad, u64);
++	o->add_id(ptr);
++	o->add_literal(spv::MemoryAccessAlignedMask);
++	o->add_literal(8);
++	impl.add(o);
++	return o->id;
+ }
+ 
++// The single point where a guest GPU virtual address becomes a host device address. With a
++// page-table SpecId set, the table (a 64-bit specialization constant: its device address) is
++// read: l2 = table[va >> 30]; page = l2[(va >> 16) & 0x3fff]; result = page + (va & 0xffff),
++// with 1 GiB first-level and 64 KiB second-level entries over a 40-bit guest VA space. The
++// compatibility layer fills the table from its imports of guest memory (d3d12_xs va_table).
++spv::Id translate_address(Converter::Impl &impl, spv::Id address)
++{
++	if (impl.xbox.va_table_spec_id == 0)
++		return address;
++	auto &b = impl.builder();
++	const spv::Id u64 = b.makeUintType(64);
++	b.addCapability(spv::CapabilityInt64);
++	if (impl.xbox.va_table_id == 0)
++	{
++		impl.xbox.va_table_id = b.makeUint64Constant(0, true);
++		b.addDecoration(impl.xbox.va_table_id, spv::DecorationSpecId, int(impl.xbox.va_table_spec_id));
++	}
++	const spv::Id c30 = b.makeUint64Constant(30), c16 = b.makeUint64Constant(16), c3 = b.makeUint64Constant(3);
++	const spv::Id l2_mask = b.makeUint64Constant(0x3fff), page_mask = b.makeUint64Constant(0xffff);
++	spv::Id l1_index = emit(impl, spv::OpShiftRightLogical, u64, { address, c30 });
++	spv::Id l1_entry = emit(impl, spv::OpIAdd, u64,
++	                        { impl.xbox.va_table_id, emit(impl, spv::OpShiftLeftLogical, u64, { l1_index, c3 }) });
++	spv::Id l2 = load_u64_at(impl, l1_entry);
++	spv::Id l2_index = emit(impl, spv::OpBitwiseAnd, u64,
++	                        { emit(impl, spv::OpShiftRightLogical, u64, { address, c16 }), l2_mask });
++	spv::Id l2_entry = emit(impl, spv::OpIAdd, u64, { l2, emit(impl, spv::OpShiftLeftLogical, u64, { l2_index, c3 }) });
++	spv::Id page = load_u64_at(impl, l2_entry);
++	return emit(impl, spv::OpIAdd, u64, { page, emit(impl, spv::OpBitwiseAnd, u64, { address, page_mask }) });
++}
++
++// The offset is added to the guest address before translation: a dwordx4 may cross a 64 KiB
++// page boundary into a page of another import.
+ spv::Id physical_pointer(Converter::Impl &impl, spv::Id address, uint32_t byte_offset, spv::Id element_type)
+ {
+ 	auto &b = impl.builder();
+ 	spv::Id u64 = b.makeUintType(64);
+-	spv::Id addr = translate_address(impl, address);
++	spv::Id addr = address;
+ 	if (byte_offset)
+-		addr = emit(impl, spv::OpIAdd, u64, { addr, b.makeUint64Constant(byte_offset) });
++	{
++		const spv::Id offset = b.makeUint64Constant(byte_offset);
++		addr = emit(impl, spv::OpIAdd, u64, { addr, offset });
++	}
++	addr = translate_address(impl, addr);
+ 	const spv::Id pointer = b.makePointer(spv::StorageClassPhysicalStorageBuffer, element_type);
+ 	return emit(impl, spv::OpConvertUToPtr, pointer, { addr });
+ }
