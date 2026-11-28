@@ -57,12 +57,14 @@ VKAPI_ATTR VkBool32 VKAPI_CALL on_message(VkDebugUtilsMessageSeverityFlagBitsEXT
     return VK_FALSE;
 }
 
-std::vector<uint32_t> assemble(const std::string& path) {
+std::vector<uint32_t> assemble(const std::string& path, bool wave64) {
     namespace fs = std::filesystem;
     const std::string stem =
         (fs::temp_directory_path() / ("rdna-exec-" + std::to_string(::getpid()))).string();
-    const std::vector<std::string> as{
+    std::vector<std::string> as{
         "llvm-mc-19", "-arch=amdgcn", "-mcpu=gfx1030", "-filetype=obj", "-o", stem + ".o", path};
+    if (wave64)
+        as.push_back("-mattr=+wavefrontsize64");
     auto r = harness::process::run_capture(as, std::chrono::seconds(60));
     if (!r)
         die(77, "llvm-mc-19 not available");
@@ -89,22 +91,27 @@ constexpr VkDeviceSize kBytes = 4096;
 int main(int argc, char** argv) {
     std::string path;
     uint32_t groups = 1;
-    bool fault = false;
+    bool fault = false, wave64 = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--groups" && i + 1 < argc)
             groups = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--fault")
             fault = true;
+        else if (a == "--wave64")
+            wave64 = true;
         else
             path = a;
     }
-    const auto words = assemble(path);
+    const auto words = assemble(path, wave64);
     auto program = shader::rdna::decode(words);
     if (!program)
         die(1, "decode failed: " + program.error().message);
     shader::rdna::ComputeOptions options;
     options.user_sgprs = 2;
+    const unsigned lanes = wave64 ? 64 : 32;
+    options.wave_size = lanes;
+    options.local_size[0] = lanes; // one wave per workgroup
     auto spirv = shader::rdna::translate_compute(*program, options);
     if (!spirv)
         die(1, "translation failed: " + spirv.error());
@@ -282,10 +289,13 @@ int main(int argc, char** argv) {
         }};
     for (uint32_t g = 0; g < groups; ++g) {
         shader::rdna::Wave w;
+        w.lanes = lanes;
         w.s[0] = pc[0];
         w.s[1] = pc[1];
         w.s[shader::rdna::op::kExecLo] = 0xffffffffu;
-        for (unsigned l = 0; l < 32; ++l)
+        if (wave64)
+            w.s[shader::rdna::op::kExecHi] = 0xffffffffu;
+        for (unsigned l = 0; l < lanes; ++l)
             w.v[0][l] = l;
         auto r = shader::rdna::run(*program, w, cpu_mem);
         if (!r)

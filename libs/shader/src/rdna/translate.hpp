@@ -31,7 +31,12 @@ namespace shader::rdna {
 struct ComputeOptions {
     uint32_t user_sgprs = 0;             // push constant words copied to s0..
     int tgid_sgpr[3] = {-1, -1, -1};     // SGPR receiving WorkgroupId.x/y/z
-    uint32_t local_size[3] = {32, 1, 1}; // product: a multiple of 32
+    uint32_t local_size[3] = {32, 1, 1}; // threads: a multiple of the wave size
+    uint32_t local_id_vgprs = 1; // v0 = x, v1 = y, v2 = z (COMPUTE_PGM_RSRC2.TIDIG_COMP_CNT + 1)
+    // 32, or 64: two logical lanes per invocation (lane l and l + 32 of a wave in invocation l of
+    // one 32-wide subgroup; every VGPR exists per half, EXEC/VCC are SGPR pairs). The Vulkan
+    // workgroup then has half the threads.
+    uint32_t wave_size = 32;
 };
 
 std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
