@@ -773,3 +773,67 @@ add_test(NAME wine_d3d12_xs_allocation_owner_validation COMMAND "${_vkval}" "${_
 set_tests_properties(wine_d3d12_xs_allocation_owner wine_d3d12_xs_allocation_owner_validation
     PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120
     ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+
+# DXC -> xshader -> device slot 86 -> slot 25 -> Draw/DrawIndexed -> GPU pixel oracle/WSI.
+if(HARNESS_DXC AND HARNESS_HAVE_XSHADER_DLL AND HARNESS_GLSLANG AND HARNESS_SPIRV_VAL)
+    set(_stream_out "${_rt_out}/d3d12_xs-stream")
+    foreach(stage vertex fragment)
+        if(stage STREQUAL "vertex")
+            set(_sm vs_6_0)
+            set(_shader_name dxil_vs)
+        else()
+            set(_sm ps_6_0)
+            set(_shader_name dxil_ps)
+        endif()
+        add_custom_command(OUTPUT "${_stream_out}/dxil_${stage}.h"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stream_out}"
+            COMMAND "${HARNESS_DXC}" -T "${_sm}" -E "${stage}_main" -Fh "${_stream_out}/dxil_${stage}.h"
+                    -Vn "${_shader_name}" "${_rt_src}/d3d12_xs/geometry.hlsl"
+            DEPENDS "${_rt_src}/d3d12_xs/geometry.hlsl" VERBATIM)
+    endforeach()
+    add_custom_command(OUTPUT "${_stream_out}/dxil_vertex_resource.h"
+        COMMAND "${HARNESS_DXC}" -T vs_6_0 -E vertex_main -DVS_RESOURCE=1
+            -Fh "${_stream_out}/dxil_vertex_resource.h" -Vn dxil_vs_resource "${_rt_src}/d3d12_xs/geometry.hlsl"
+        DEPENDS "${_rt_src}/d3d12_xs/geometry.hlsl" "${_stream_out}/dxil_vertex.h" VERBATIM)
+    foreach(variant test texture)
+        set(_stream_flags -DGRAPHICS_STREAM)
+        set(_stream_verdict 0)
+        set(_stream_expected "${_rt_src}/d3d12_xs/expected-stream.txt")
+        if(variant STREQUAL "texture")
+            list(APPEND _stream_flags -DGRAPHICS_CONTROL_TEXTURE)
+            set(_stream_verdict fail-verdict)
+            set(_stream_expected -)
+        endif()
+        add_custom_command(OUTPUT "${_stream_out}/stream_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_stream_out}/d3d12_xs.dll"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_stream_out}/xshader.dll"
+            COMMAND ${_rt_cc} ${_stream_flags} -I "${_gfx_out}" -I "${_stream_out}" -I "${_gfx_include}"
+                    -o "${_stream_out}/stream_${variant}.exe" "${_rt_src}/d3d12_xs/graphics_test.c"
+                    "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rt_src}/d3d12_xs/graphics_test.c" "${_rt_src}/d3d12_xs/stream_fixture.h"
+                    "${_stream_out}/dxil_vertex.h" "${_stream_out}/dxil_fragment.h" "${_stream_out}/dxil_vertex_resource.h"
+                    "${_gfx_out}/geometry_vert.h" "${_gfx_out}/geometry_frag.h"
+                    "${_gfx_include}/xruntime_graphics.h" "${_rt_src}/tls/common.h"
+                    "${_rt_out}/kernel32.lib" "${_d3_dll}" "${HARNESS_XSHADER_DLL}" xshader_pe VERBATIM)
+        list(APPEND _stream_outputs "${_stream_out}/stream_${variant}.exe")
+        add_test(NAME wine_d3d12_xs_stream_${variant} COMMAND "${_run_wine}" "${_wine_prefix}"
+            "${_stream_verdict}" "${_stream_expected}" "${_stream_out}/stream_${variant}.exe")
+        set_tests_properties(wine_d3d12_xs_stream_${variant} PROPERTIES SKIP_RETURN_CODE 77
+            RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endforeach()
+    add_custom_target(d3d12_xs_stream_fixture ALL DEPENDS ${_stream_outputs})
+    add_dependencies(d3d12_xs_stream_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_stream_validation COMMAND "${_vkval}" "${_wine_prefix}"
+        clean "${_stream_out}/stream_test.exe")
+    set_tests_properties(wine_d3d12_xs_stream_validation PROPERTIES SKIP_RETURN_CODE 77
+        RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+find_program(HARNESS_MINGW_CC NAMES x86_64-w64-mingw32-gcc-posix x86_64-w64-mingw32-gcc)
+if(HARNESS_MINGW_CC)
+    add_test(NAME sdk_graphics_abi COMMAND "${HARNESS_MINGW_CC}" -std=c11 -c
+        "${_rt_src}/d3d12_xs/abi_contract.c" -I "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include"
+        -o "${_rt_out}/sdk_graphics_abi.o")
+endif()
+add_test(NAME vk_validation_verdict_control COMMAND "${CMAKE_SOURCE_DIR}/tests/runtime/test_vk_validation_verdict.sh" "${CMAKE_SOURCE_DIR}")
+set_tests_properties(vk_validation_verdict_control PROPERTIES SKIP_RETURN_CODE 77)

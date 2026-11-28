@@ -73,6 +73,14 @@ struct CommandList {
 };
 void list_setup();
 void graphics_reset(CommandList* list);
+bool graphics_pipeline_known(const void* pipeline);
+bool graphics_try_set_pipeline(CommandList* list, const void* pipeline);
+bool graphics_pipeline_attach_root(void* pipeline, void* root);
+bool graphics_root_contract(const void* root);
+HRESULT create_graphics_stream(const void* desc, const void* riid, void** out);
+void graphics_viewports(CommandList*, uint32_t, const void*);
+void graphics_scissors(CommandList*, uint32_t, const void*);
+void graphics_topology(CommandList*, uint32_t);
 void graphics_destroy(CommandList* list);
 void graphics_close(CommandList* list);
 bool graphics_active(const CommandList* list);

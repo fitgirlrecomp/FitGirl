@@ -1,6 +1,8 @@
 // Generic graphics execution over the same command buffers and retirement owners as compute.
 // The explicit bridge is declared in xruntime_graphics.h; no console PSO layout is inferred.
 #include <rt/diag.hpp>
+#include <rt/guid.hpp>
+#include <rt/spirv_stage.hpp>
 
 #include "../include/xruntime_graphics.h"
 #include "objects.hpp"
@@ -19,6 +21,7 @@ struct Gpu {
     Object header;
     uint32_t refs;
     Kind kind;
+    Object* root;
     VkPipeline pipeline;
     VkPipelineLayout layout;
     VkDescriptorSetLayout set_layout;
@@ -54,6 +57,10 @@ uint32_t release(Gpu* p) {
             b.destroy_image(b.device, p->image, nullptr);
         if (p->memory)
             b.free_memory(b.device, p->memory, nullptr);
+        if (p->root) {
+            using Release = uint32_t (*)(Object*);
+            reinterpret_cast<Release>(p->root->vtable[2])(p->root);
+        }
         HeapFree(GetProcessHeap(), 0, p);
     }
     return left;
@@ -62,7 +69,11 @@ HRESULT query(Gpu* p, const void* iid, void** out) {
     if (!out)
         return kPointer;
     *out = nullptr;
-    if (!iid || !rt::same(iid, rt::kIUnknown))
+    if (!iid || (!rt::same(iid, rt::kIUnknown) &&
+                 !(p->kind == pipeline_kind &&
+                   (rt::same(iid, rt::guid("765a30f3-f624-4c6f-a828-ace948622445")) ||
+                    rt::same(iid, rt::guid("c4fec28f-7966-4e95-9f94-f431cb56c3b8")) ||
+                    rt::same(iid, rt::guid("905db94b-a00c-4140-9df5-2b64ca9ea357"))))))
         return kNoInterface;
     add_ref(p);
     *out = p;
@@ -72,12 +83,26 @@ Gpu* object(void* p, Kind kind) {
     auto* g = static_cast<Gpu*>(p);
     return g && g->header.vtable == gpu_vtable && g->kind == kind ? g : nullptr;
 }
+HRESULT gpu_get_device(Gpu*, const void* iid, void** out) {
+    using Query = HRESULT (*)(Object*, const void*, void**);
+    auto* d = device();
+    return reinterpret_cast<Query>(d->vtable[0])(d, iid, out);
+}
+HRESULT gpu_cached_blob(Gpu*, void** out) {
+    if (!out)
+        return kPointer;
+    *out = nullptr;
+    return static_cast<HRESULT>(0x80004001);
+}
 Gpu* make(Kind kind) {
     static constinit uint32_t once = 0;
     init_vtable_once(gpu_vtable, &once, [](void** v) {
         v[0] = reinterpret_cast<void*>(&query);
         v[1] = reinterpret_cast<void*>(&add_ref);
         v[2] = reinterpret_cast<void*>(&release);
+        v[6] = reinterpret_cast<void*>(&object_set_name);
+        v[7] = reinterpret_cast<void*>(&gpu_get_device);
+        v[8] = reinterpret_cast<void*>(&gpu_cached_blob);
     });
     auto* p = static_cast<Gpu*>(HeapAlloc(GetProcessHeap(), 8, sizeof(Gpu)));
     if (p) {
@@ -119,6 +144,7 @@ struct GraphicsState {
     uint64_t vertex_offset, index_offset;
     uint32_t vertex_bytes, stride, index_bytes, index_size;
     bool rendering, viewport, scissor, constants;
+    uint32_t topology;
     uint8_t push[128];
 };
 namespace {
@@ -224,7 +250,8 @@ bool draw_state(CommandList* l) {
     if (!s || !s->rendering || !s->pipeline || !s->vertex || !s->viewport || !s->scissor)
         return rejected(l, "draw state incomplete"), false;
     const auto& d = s->pipeline->desc;
-    if (d.stride != s->stride || d.color_format != s->color->image_desc.format ||
+    if ((s->topology && s->topology != d.topology) || d.stride != s->stride ||
+        d.color_format != s->color->image_desc.format ||
         d.depth_format != (s->depth ? s->depth->image_desc.format : 0) ||
         (d.push_bytes && !s->constants))
         return rejected(l, "pipeline/attachment/vertex/constant mismatch"), false;
@@ -242,6 +269,57 @@ bool draw_state(CommandList* l) {
     return true;
 }
 } // namespace
+bool graphics_pipeline_known(const void* pipeline) {
+    return object(const_cast<void*>(pipeline), pipeline_kind) != nullptr;
+}
+bool graphics_try_set_pipeline(CommandList* l, const void* pipeline) {
+    if (!graphics_pipeline_known(pipeline)) {
+        if (l->graphics)
+            l->graphics->pipeline = nullptr;
+        return false;
+    }
+    auto* next = object(const_cast<void*>(pipeline), pipeline_kind);
+    auto* old = l->graphics ? l->graphics->pipeline : nullptr;
+    const bool preserve = l->graphics && l->graphics->constants && old && next->root &&
+                          old->root == next->root && old->desc.push_bytes == next->desc.push_bytes;
+    if (XRuntimeSetGraphicsPipeline(l, const_cast<void*>(pipeline)) == 0 && preserve)
+        l->graphics->constants = true;
+    return true;
+}
+
+bool graphics_pipeline_attach_root(void* pipeline, void* root) {
+    auto* p = object(pipeline, pipeline_kind);
+    if (!p || p->root || !root)
+        return false;
+    using AddRef = uint32_t (*)(Object*);
+    auto* owner = static_cast<Object*>(root);
+    reinterpret_cast<AddRef>(owner->vtable[1])(owner);
+    p->root = owner;
+    return true;
+}
+void graphics_viewports(CommandList* l, uint32_t count, const void* p) {
+    if (count != 1) {
+        rejected(l, "only one viewport supported");
+        return;
+    }
+    XRuntimeSetViewport(l, static_cast<const XrgViewport*>(p));
+}
+void graphics_scissors(CommandList* l, uint32_t count, const void* p) {
+    if (count != 1) {
+        rejected(l, "only one scissor supported");
+        return;
+    }
+    XRuntimeSetScissor(l, static_cast<const XrgScissor*>(p));
+}
+void graphics_topology(CommandList* l, uint32_t topology) {
+    auto* s = state(l);
+    if (!s || (topology != 4 && topology != 5)) {
+        rejected(l, "unsupported IA topology");
+        return;
+    }
+    s->topology =
+        topology == 4 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+}
 void graphics_destroy(CommandList* l) {
     if (l->graphics)
         HeapFree(GetProcessHeap(), 0, l->graphics);
@@ -295,8 +373,10 @@ extern "C" int32_t XRuntimeCreateGraphicsPipeline(const XrgPipelineDesc* d, void
     if (!d || d->size != sizeof(*d) || d->version != XRG_VERSION || !vkb::init())
         return fail;
     const auto& b = vkb::get();
-    if (!b.graphics || !b.robust_buffers || !shader_valid(d->vertex) ||
-        !shader_valid(d->fragment) || !d->stride ||
+    if (!b.graphics || !b.robust_buffers ||
+        !rt::spirv_entry_stage(d->vertex.words, d->vertex.bytes, d->vertex.entry, 1) ||
+        !rt::spirv_entry_stage(d->fragment.words, d->fragment.bytes, d->fragment.entry, 16) ||
+        !shader_valid(d->vertex) || !shader_valid(d->fragment) || !d->stride ||
         d->stride > b.limits.maxVertexInputBindingStride || !d->attribute_count ||
         d->attribute_count > 8 || d->attribute_count > b.limits.maxVertexInputAttributes ||
         (d->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
