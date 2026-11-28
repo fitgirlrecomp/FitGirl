@@ -38,7 +38,7 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
     o->result.base.format = XSH_FORMAT_UNKNOWN;
     try {
         if (code == nullptr || bytes == 0 || (bytes & 3) != 0 || in == nullptr ||
-            in->size < sizeof(xsh_rdna_options) || in->stage < XSH_RDNA_COMPUTE ||
+            in->size != sizeof(xsh_rdna_options) || in->stage < XSH_RDNA_COMPUTE ||
             in->stage > XSH_RDNA_FRAGMENT) {
             o->result.base.status = XSH_ERROR_ARGUMENT;
             o->message = "bad arguments (null, unaligned code, or bad options)";
@@ -69,6 +69,7 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                     opt.local_size[i] = in->local_size[i];
                 }
                 opt.local_id_vgprs = in->local_id_vgprs;
+                opt.va_table_spec_id = in->va_table_spec_id;
                 auto r = shader::rdna::translate_stage(*d, opt);
                 if (!r) {
                     o->message = std::move(r.error());

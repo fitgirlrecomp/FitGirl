@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "../../../libs/runtime/common/include/rt/va_table.hpp"
 #include "../../../libs/shader/src/rdna/interp.hpp"
 #include "../../../libs/shader/src/rdna/translate.hpp"
 
@@ -99,7 +100,11 @@ std::vector<uint32_t> assemble(const std::string& path, bool wave64) {
     return w;
 }
 
-constexpr VkDeviceSize kBytes = 8192;
+VkDeviceSize kBytes = 8192; // 1 MiB in --va mode
+// --va layout (byte offsets): device pages P0, P1, P2 and the page table
+constexpr uint32_t kP0 = 0, kP1 = 0x10000, kP2 = 0x20000, kVaTable = 0x40000;
+constexpr uint64_t kGuest = 0x300000000ull;
+constexpr uint32_t kVaSpecId = 100;
 // Image kernel layout (bytes from the buffer start).
 constexpr uint32_t kTable = 512, kIn = 1024, kOut = 4096, kW = 32, kH = 16;
 constexpr uint32_t kGroupsX = kW / 8, kGroupsY = kH / 8;
@@ -118,13 +123,15 @@ void image_descriptor(uint32_t* d, uint64_t base, uint32_t width, uint32_t heigh
 
 int main(int argc, char** argv) {
     std::string path;
-    bool fault = false, wave64 = false, image_kernel = false;
+    bool fault = false, wave64 = false, image_kernel = false, va_mode = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--fault")
             fault = true;
         else if (a == "--wave64")
             wave64 = true;
+        else if (a == "--va")
+            va_mode = true;
         else if (a == "--image-kernel")
             image_kernel = wave64 = true;
         else
@@ -145,6 +152,11 @@ int main(int argc, char** argv) {
         options.local_size[0] = 8;
         options.local_size[1] = 8;
         options.local_id_vgprs = 2;
+    } else if (va_mode) {
+        options.user_sgprs = 6;
+        options.local_size[0] = lanes;
+        options.va_table_spec_id = kVaSpecId;
+        kBytes = 1 << 20;
     } else {
         options.user_sgprs = 2;
         options.local_size[0] = lanes;
@@ -260,6 +272,8 @@ int main(int argc, char** argv) {
 
     // Initial contents, shared by the GPU and the interpreter.
     std::vector<uint32_t> init(kBytes / 4);
+    rt::VaTable va_table;
+    std::vector<uint32_t> va_init;
     for (size_t i = 0; i < init.size(); ++i)
         init[i] = static_cast<uint32_t>(i * 2654435761u) ^ 0x5a5a5a5au;
     std::vector<uint32_t> push;
@@ -270,6 +284,20 @@ int main(int argc, char** argv) {
         image_descriptor(&init[kTable / 4], address + kIn, kW, kH);
         image_descriptor(&init[kTable / 4 + 8], address + kOut, kW, kH);
         push = {0, 0, 0, 0, static_cast<uint32_t>(address + kTable)};
+    } else if (va_mode) {
+        // Pages of the device buffer; the table maps guest pages 0, 1, 2 to P1, P0, P1.
+        for (size_t i = 0; i < 3 * 0x10000 / 4; ++i)
+            init[i] = static_cast<uint32_t>(i * 2654435761u + 77u);
+        va_table.init(reinterpret_cast<uint8_t*>(init.data()) + kVaTable, address + kVaTable, 2);
+        if (!va_table.map(kGuest, 0x10000, address + kP1) ||
+            !va_table.map(kGuest + 0x10000, 0x10000, address + kP0) ||
+            !va_table.map(kGuest + 0x20000, 0x10000, address + kP1))
+            die(1, "VaTable::map failed");
+        va_init = init;
+        const uint64_t invalid = 1ull << 48, unmapped = 0x500000000ull;
+        push = {static_cast<uint32_t>(kGuest), static_cast<uint32_t>(kGuest >> 32),
+                static_cast<uint32_t>(invalid), static_cast<uint32_t>(invalid >> 32),
+                static_cast<uint32_t>(unmapped), static_cast<uint32_t>(unmapped >> 32)};
     } else {
         const uint64_t data = address + 256;
         init[0] = static_cast<uint32_t>(data);
@@ -300,6 +328,11 @@ int main(int argc, char** argv) {
     cpci.stage.module = module;
     cpci.stage.pName = "main";
     cpci.layout = layout;
+    const uint64_t table_address = address + kVaTable;
+    VkSpecializationMapEntry spec_entry{kVaSpecId, 0, 8};
+    VkSpecializationInfo spec_info{1, &spec_entry, 8, &table_address};
+    if (va_mode)
+        cpci.stage.pSpecializationInfo = &spec_info;
     VkPipeline pipeline{};
     check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline),
           "vkCreateComputePipelines");
@@ -331,17 +364,33 @@ int main(int argc, char** argv) {
     check(vkQueueWaitIdle(queue), "vkQueueWaitIdle");
     std::vector<uint32_t> gpu(kBytes / 4);
     std::memcpy(gpu.data(), map, kBytes);
+    if (va_mode) // the table is part of the init; compare mapped memory only (below)
+        va_init.resize(kBytes / 4);
 
     // Reference: the interpreter, one wave per workgroup (image kernel: 64 threads = one wave64).
     std::vector<uint32_t> cpu = init;
     shader::rdna::Memory cpu_mem{
         [&](uint64_t a, void* out, uint32_t b) {
+            if (va_mode) { // guest address: the CPU page table; unmapped reads give zeros
+                const uint64_t dev = va_table.translate(a);
+                if (dev == 0) {
+                    std::memset(out, 0, b);
+                    return true;
+                }
+                a = dev;
+            }
             if (a < address || a + b > address + kBytes)
                 return false;
             std::memcpy(out, reinterpret_cast<uint8_t*>(cpu.data()) + (a - address), b);
             return true;
         },
         [&](uint64_t a, const void* in, uint32_t b) {
+            if (va_mode) { // unmapped stores go to the dummy page on the GPU: nothing is mapped
+                const uint64_t dev = va_table.translate(a);
+                if (dev == 0)
+                    return true;
+                a = dev;
+            }
             if (a < address || a + b > address + kBytes)
                 return false;
             std::memcpy(reinterpret_cast<uint8_t*>(cpu.data()) + (a - address), in, b);
@@ -374,11 +423,11 @@ int main(int argc, char** argv) {
                 die(1, "interpreter: " + r.error().message);
         }
     if (fault)
-        cpu[image_kernel ? kOut / 4 + 5 : 40] ^= 1u;
+        cpu[image_kernel ? kOut / 4 + 5 : va_mode ? (kP0 + 0x400) / 4 + 3 : 40] ^= 1u;
 
     size_t differ = 0;
     for (size_t i = 0; i < gpu.size(); ++i)
-        if (gpu[i] != cpu[i]) {
+        if (gpu[i] != cpu[i] && !(va_mode && i * 4 >= kVaTable)) { // (table + dummy page excluded)
             if (differ++ < 8)
                 std::printf("dword %zu: GPU 0x%08x, interpreter 0x%08x\n", i, gpu[i], cpu[i]);
         }
@@ -388,11 +437,37 @@ int main(int argc, char** argv) {
             const uint32_t r = init[kIn / 4 + i] & 0xff;
             closed_form &= gpu[kOut / 4 + i] == r * 0x01010101u;
         }
+    if (va_mode) {
+        // Independent closed form (guest page 0 = P1, guest page 1 = P0, guest page 2 = P1):
+        // the table region and the unmapped / invalid stores must leave everything else alone.
+        std::vector<uint32_t> want = va_init;
+        const uint32_t boundary_last = va_init[(kP1 + 0xfffc) / 4], boundary_first = va_init[kP0 / 4];
+        for (uint32_t l = 0; l < 32; ++l) {
+            want[(kP1) / 4 + l] = 0xa5a50000u | l; // store through the alias page
+            want[(kP0 + 0x400) / 4 + l] = boundary_last;
+            want[(kP0 + 0x480) / 4 + l] = boundary_first;
+            want[(kP0 + 0x500) / 4 + l] = 0; // invalid address
+            want[(kP0 + 0x580) / 4 + l] = 0; // unmapped address
+            want[(kP0 + 0x600) / 4 + l] = 0xa5a50000u | l; // alias read back
+        }
+        size_t bad = 0;
+        for (size_t i = 0; i < gpu.size(); ++i)
+            if (i * 4 < kVaTable && gpu[i] != want[i] && bad++ < 8)
+                std::printf("closed form dword %zu: GPU 0x%08x, expected 0x%08x\n", i, gpu[i], want[i]);
+        // The stores to the invalid and the unmapped address must have landed in the dummy page.
+        const uint64_t dummy_off = va_table.dummy_device() - address;
+        for (uint32_t l = 0; l < 32; ++l)
+            if (gpu[dummy_off / 4 + l] != (0xa5a50000u | l)) {
+                std::printf("dummy page dword %u is 0x%08x\n", l, gpu[dummy_off / 4 + l]);
+                ++bad;
+            }
+        closed_form = bad == 0;
+    }
     const bool modified = gpu != init;
     std::printf(
         "GPU wrote the buffer: %s; dwords differing from the interpreter: %zu; closed form: %s; "
         "validation messages: %u\n",
-        modified ? "yes" : "NO", differ, image_kernel ? (closed_form ? "yes" : "NO") : "n/a",
+        modified ? "yes" : "NO", differ, (image_kernel || va_mode) ? (closed_form ? "yes" : "NO") : "n/a",
         g_messages);
     const bool pass = differ == 0 && modified && closed_form && g_messages == 0;
     std::printf("result %s\n", pass ? "PASS" : "FAIL");

@@ -599,13 +599,51 @@ private:
         const uint32_t l = op1(m_.t_u64, OpUConvert, lo), h = op1(m_.t_u64, OpUConvert, hi);
         return op2(m_.t_u64, OpBitwiseOr, l, op2(m_.t_u64, OpShiftLeftLogical, h, m_.u64(32)));
     }
+    // Guest GPU virtual address -> device address through the d3d12_xs page table (rt::VaTable:
+    // level 1 = 1024 entries of 1 GiB, level 2 = 16384 entries of 64 KiB, both of 8 bytes; an
+    // entry is the device address of the next level / of the guest page; unmapped pages point at
+    // a zeroed dummy page). The table's device address is a 64-bit specialization constant
+    // (opt_.va_table_spec_id; the dxil-spirv patch uses the same). Addresses at or above 2^40
+    // are mapped through address 0 (unmapped: the dummy page), never wrapped into the table.
+    // Each access is translated alone, so an access never spans two pages. Identity when
+    // va_table_spec_id is 0.
+    uint32_t va(uint32_t address) {
+        if (opt_.va_table_spec_id == 0)
+            return address;
+        const uint32_t U64 = m_.t_u64, B = m_.t_bool;
+        if (va_table_ == 0) {
+            va_table_ = m_.id();
+            m_.globals.push_back((5u << 16) | 50 /* OpSpecConstant */);
+            m_.globals.insert(m_.globals.end(), {U64, va_table_, 0u, 0u});
+            put(m_.decorations, OpDecorate, {va_table_, 1 /* SpecId */, opt_.va_table_spec_id});
+        }
+        auto load64 = [&](uint32_t at) {
+            const uint32_t p = op1(m_.ptr(kSCPsb, U64), OpConvertUToPtr, at);
+            const uint32_t r = m_.id();
+            put(cur(), OpLoad, {U64, r, p, kAligned, 8});
+            return r;
+        };
+        const uint32_t high = op2(B, OpINotEqual, op2(U64, OpShiftRightLogical, address, m_.u64(40)),
+                                  m_.u64(0));
+        const uint32_t a = select(U64, high, m_.u64(0), address);
+        const uint32_t l1i = op2(U64, OpBitwiseAnd, op2(U64, OpShiftRightLogical, a, m_.u64(30)),
+                                 m_.u64(0x3ff));
+        const uint32_t l2 = load64(op2(U64, OpIAdd, va_table_, op2(U64, OpIMul, l1i, m_.u64(8))));
+        const uint32_t l2i = op2(U64, OpBitwiseAnd, op2(U64, OpShiftRightLogical, a, m_.u64(16)),
+                                 m_.u64(0x3fff));
+        const uint32_t page = load64(op2(U64, OpIAdd, l2, op2(U64, OpIMul, l2i, m_.u64(8))));
+        return op2(U64, OpIAdd, page, op2(U64, OpBitwiseAnd, a, m_.u64(0xffff)));
+    }
+    uint32_t va_table_ = 0;
     uint32_t mem_load(uint32_t address) {
+        address = va(address);
         const uint32_t p = op1(m_.ptr(kSCPsb, m_.t_u32), OpConvertUToPtr, address);
         const uint32_t r = m_.id();
         put(cur(), OpLoad, {m_.t_u32, r, p, kAligned, 4});
         return r;
     }
     void mem_store(uint32_t address, uint32_t value) {
+        address = va(address);
         const uint32_t p = op1(m_.ptr(kSCPsb, m_.t_u32), OpConvertUToPtr, address);
         put(cur(), OpStore, {p, value, kAligned, 4});
     }
@@ -617,12 +655,14 @@ private:
         return u8_;
     }
     uint32_t mem_load8(uint32_t address) {
+        address = va(address);
         const uint32_t p = op1(m_.ptr(kSCPsb, t_u8()), OpConvertUToPtr, address);
         const uint32_t r = m_.id();
         put(cur(), OpLoad, {t_u8(), r, p, kAligned, 1});
         return op1(m_.t_u32, OpUConvert, r);
     }
     void mem_store8(uint32_t address, uint32_t value) {
+        address = va(address);
         const uint32_t p = op1(m_.ptr(kSCPsb, t_u8()), OpConvertUToPtr, address);
         put(cur(), OpStore, {p, op1(t_u8(), OpUConvert, value), kAligned, 1});
     }

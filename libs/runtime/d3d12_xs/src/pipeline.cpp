@@ -87,6 +87,7 @@ struct XshRdnaOptions {
     int32_t tgid_sgpr[3];
     uint32_t local_size[3];
     uint32_t local_id_vgprs;
+    uint32_t va_table_spec_id;
 };
 struct XshRdnaSource {
     uint32_t kind, sgpr, offset;
@@ -627,6 +628,7 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
     o.local_size[0] = 32;
     o.local_size[1] = o.local_size[2] = 1;
     o.local_id_vgprs = 1;
+    o.va_table_spec_id = kVaTableSpecId; // guest addresses go through the VA table (SpecId 100)
     XshRdnaResult* r = x->translate_rdna(p->blob[2 + 2 * k], p->bytes[2 + 2 * k], &o);
     if (r == nullptr) {
         s.state = 2;
