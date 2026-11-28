@@ -22,6 +22,7 @@ enum Counter : unsigned {
     kViewsTexture,      // SRV/UAV of a texture resource (canonical only, no guest encoding)
     kSamplers,          // console slot 61 samplers (canonical raw desc only)
     kDispatches,        // vkCmdDispatch recorded
+    kComputePipelines,  // compute VkPipelines built
     kDescriptorCopies,  // CopyDescriptorsSimple descriptors copied
     kShadersTranslated, // pipeline shaders translated by xshader.dll
     kShadersFailed,     // ... that it rejected

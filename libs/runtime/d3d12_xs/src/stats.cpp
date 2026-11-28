@@ -9,7 +9,7 @@ constexpr const char* kNames[kCount] = {
     "lists_created",     "lists_closed",         "console_syncs",      "full_barriers",
     "fence_signals_cpu", "fence_waits_blocking", "fence_wait_threads", "queue_submits",
     "views_null",        "views_at_address",     "views_buffer",       "views_texture",
-    "samplers",          "dispatches",           "descriptor_copies",  "shaders_translated",
+    "samplers",          "dispatches",         "compute_pipelines",           "descriptor_copies",  "shaders_translated",
     "shaders_failed",    "shader_translate_us"};
 } // namespace
 

@@ -224,6 +224,8 @@ VkPipeline build_compute_pipeline(const Translation& spirv, const RootLayout* ro
             .kv("VkResult", static_cast<uint32_t>(vr))
             .kv("push_bytes", root->push_bytes)
             .emit();
+    if (vr == VK_SUCCESS)
+        stats::add(stats::kComputePipelines);
     return vr == VK_SUCCESS ? pipeline : VK_NULL_HANDLE;
 }
 
