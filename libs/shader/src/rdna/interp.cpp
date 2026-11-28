@@ -157,6 +157,8 @@ enum class K {
     s_cmp_eq_u64,
     s_cmp_lg_u64,
     v_readlane_b32,
+    image_load,
+    image_store,
     s_endpgm,
     s_branch,
     s_cbranch_scc0,
@@ -288,6 +290,8 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(s_cmp_eq_u64);
         S(s_cmp_lg_u64);
         S(v_readlane_b32);
+        S(image_load);
+        S(image_store);
         S(v_mov_b32);
         S(v_not_b32);
         S(v_cvt_f32_u32);
@@ -365,6 +369,42 @@ const std::unordered_map<std::string_view, Entry>& table() {
         return m;
     }();
     return t;
+}
+
+// T# (image resource, AMD RDNA2 ISA guide table 45) fields used by image_load / image_store.
+struct ImageDesc {
+    uint64_t base;
+    uint32_t format, width, height, sel[4], sw_mode, type;
+};
+ImageDesc image_desc(const Wave& w, uint16_t sgpr) {
+    const uint32_t* d = &w.s[sgpr];
+    ImageDesc t{};
+    t.base = ((uint64_t{d[1] & 0xff} << 32) | d[0]) << 8;
+    t.format = (d[1] >> 20) & 0x1ff;
+    t.width = ((d[1] >> 30) | ((d[2] & 0x3fff) << 2)) + 1;
+    t.height = ((d[2] >> 14) & 0xffff) + 1;
+    for (unsigned c = 0; c < 4; ++c)
+        t.sel[c] = (d[3] >> (3 * c)) & 7;
+    t.sw_mode = (d[3] >> 20) & 0x1f;
+    t.type = d[3] >> 28;
+    return t;
+}
+// Bytes per texel of the supported data formats (table 47), 0 otherwise.
+unsigned texel_bytes(uint32_t format) {
+    switch (format) {
+    case 1:
+        return 1; // 8_UNORM
+    case 20:
+        return 4; // 32_UINT
+    case 22:
+        return 4; // 32_FLOAT
+    case 56:
+        return 4; // 8_8_8_8_UNORM
+    case 77:
+        return 16; // 32_32_32_32_FLOAT
+    default:
+        return 0;
+    }
 }
 
 bool compare(unsigned kind, uint32_t a, uint32_t b) {
@@ -726,6 +766,101 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             wave.s[op::kExecLo] = static_cast<uint32_t>(ex);
             wave.s[op::kExecHi] = static_cast<uint32_t>(ex >> 32);
             wave.scc = ex != 0;
+            break;
+        }
+        case K::image_load:
+        case K::image_store: {
+            // Linear (SW mode 0) 1D / 2D images. Loads: texel -> 4 channels (missing: 0, 0, 0, 1),
+            // dst_sel, then one VGPR per dmask bit; out of bounds reads 0. Stores: one VGPR per
+            // dmask bit, written to those channels; out of bounds is dropped.
+            const ImageDesc t = image_desc(wave, static_cast<uint16_t>(in.srsrc * 4));
+            const unsigned bpp = texel_bytes(t.format);
+            if (t.sw_mode != 0)
+                return err("image with a tiled layout (SW mode " + std::to_string(t.sw_mode) + ")");
+            if (bpp == 0)
+                return err("image data format not supported: " + std::to_string(t.format));
+            if (in.dim > 1)
+                return err("image dimension not supported: " + std::to_string(in.dim));
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const uint32_t x = wave.v[in.vaddr][lane];
+                const uint32_t y = in.dim == 1 ? wave.v[in.vaddr + 1][lane] : 0;
+                const bool inside = x < t.width && y < t.height;
+                const uint64_t at = t.base + (uint64_t{y} * t.width + x) * bpp;
+                uint32_t ch[4] = {0, 0, 0, 0x3f800000};
+                if (e.k == K::image_load) {
+                    if (inside) {
+                        uint8_t raw[16] = {};
+                        if (!memory.read(at, raw, bpp))
+                            return err("image load out of memory");
+                        uint32_t wv[4];
+                        std::memcpy(wv, raw, 16);
+                        switch (t.format) {
+                        case 1:
+                            ch[0] = u(static_cast<float>(raw[0]) / 255.0f);
+                            break;
+                        case 20:
+                        case 22:
+                            ch[0] = wv[0];
+                            if (t.format == 20)
+                                ch[3] = 1;
+                            break;
+                        case 56:
+                            for (unsigned k = 0; k < 4; ++k)
+                                ch[k] = u(static_cast<float>(raw[k]) / 255.0f);
+                            break;
+                        case 77:
+                            std::memcpy(ch, wv, 16);
+                            break;
+                        }
+                    } else {
+                        ch[3] = 0; // out of bounds: all zero
+                    }
+                    uint32_t sw[4];
+                    for (unsigned k = 0; k < 4; ++k) {
+                        const uint32_t s = t.sel[k];
+                        sw[k] = s == 0   ? 0
+                                : s == 1 ? (t.format == 20 ? 1u : 0x3f800000u)
+                                : s >= 4 ? (inside ? ch[s - 4] : 0)
+                                         : 0;
+                    }
+                    unsigned out = 0;
+                    for (unsigned k = 0; k < 4; ++k)
+                        if ((in.dmask >> k) & 1)
+                            wave.v[in.vdata + out++][lane] = sw[k];
+                } else {
+                    unsigned src = 0;
+                    for (unsigned k = 0; k < 4; ++k)
+                        if ((in.dmask >> k) & 1)
+                            ch[k] = wave.v[in.vdata + src++][lane];
+                    if (!inside)
+                        continue;
+                    uint8_t raw[16] = {};
+                    auto unorm8 = [](uint32_t bits) {
+                        const float v = std::fmin(std::fmax(f(bits), 0.0f), 1.0f);
+                        return static_cast<uint8_t>(std::floor(v * 255.0f + 0.5f));
+                    };
+                    switch (t.format) {
+                    case 1:
+                        raw[0] = unorm8(ch[0]);
+                        break;
+                    case 20:
+                    case 22:
+                        std::memcpy(raw, ch, 4);
+                        break;
+                    case 56:
+                        for (unsigned k = 0; k < 4; ++k)
+                            raw[k] = unorm8(ch[k]);
+                        break;
+                    case 77:
+                        std::memcpy(raw, ch, 16);
+                        break;
+                    }
+                    if (!memory.write(at, raw, bpp))
+                        return err("image store out of memory");
+                }
+            }
             break;
         }
         case K::v_readlane_b32: { // VOP3: scalar destination in the vdst field, lane from src1
