@@ -21,6 +21,8 @@ struct Backend {
     bool pipeline_statistics = false; // VkPhysicalDeviceFeatures::pipelineStatisticsQuery enabled
     bool buffer_device_address = false;
     bool swapchain = false;
+    bool robust_buffers = false;
+    uint64_t storage_buffer_alignment = 0, max_storage_buffer_range = 0;
     bool external_memory_host = false; // VK_EXT_external_memory_host enabled
     uint64_t host_pointer_alignment = 0;
     VkPhysicalDeviceMemoryProperties memory{};
@@ -62,6 +64,13 @@ struct Backend {
     PFN_vkCreatePipelineLayout create_pipeline_layout = nullptr;
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
     PFN_vkCreateComputePipelines create_compute_pipelines = nullptr;
+    PFN_vkCreateDescriptorSetLayout create_descriptor_set_layout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroy_descriptor_set_layout = nullptr;
+    PFN_vkCreateDescriptorPool create_descriptor_pool = nullptr;
+    PFN_vkDestroyDescriptorPool destroy_descriptor_pool = nullptr;
+    PFN_vkAllocateDescriptorSets allocate_descriptor_sets = nullptr;
+    PFN_vkUpdateDescriptorSets update_descriptor_sets = nullptr;
+    PFN_vkCmdBindDescriptorSets cmd_bind_descriptor_sets = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
     PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
     PFN_vkCmdPushConstants cmd_push_constants = nullptr;

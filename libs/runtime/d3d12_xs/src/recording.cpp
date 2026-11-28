@@ -33,7 +33,7 @@ Recording* recording_create(CommandAllocator* allocator) {
     if (!r)
         return nullptr;
     ref(allocator, 1);
-    *r = {1, allocator, allocator->generation, 0, true, nullptr};
+    *r = {1, allocator, allocator->generation, 0, true, false, nullptr};
     return r;
 }
 void recording_retain(Recording* r) {
@@ -81,6 +81,7 @@ constinit void* lock = nullptr;
 constinit void* changed = nullptr;
 constinit VkSemaphore timeline = VK_NULL_HANDLE;
 constinit uint64_t next_serial = 0;
+constinit uint64_t retired_serial = 0;
 constinit Submission* head = nullptr;
 constinit Submission* tail = nullptr;
 
@@ -118,7 +119,12 @@ rt::DWORD retire(void*) {
         if (!head)
             tail = nullptr;
         ReleaseSRWLockExclusive(&lock);
+        const uint64_t serial = s->serial;
         release_submission(s);
+        AcquireSRWLockExclusive(&lock);
+        retired_serial = serial;
+        WakeAllConditionVariable(&changed);
+        ReleaseSRWLockExclusive(&lock);
     }
 }
 
@@ -152,7 +158,7 @@ bool initialize() {
 } // namespace
 
 VkResult submit_recordings(const VkSubmitInfo2& info, Recording* const* recordings, uint32_t count,
-                           void* fence) {
+                           void* fence, uint64_t* serial) {
     // Existing queue paths signal at most one application semaphore.
     if (info.signalSemaphoreInfoCount > 1)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -181,6 +187,12 @@ VkResult submit_recordings(const VkSubmitInfo2& info, Recording* const* recordin
         }
         recording_retain(r);
         s->recordings[s->count++] = r;
+        if (r->indirect_addresses && !retain_gpu_allocations(r)) {
+            ReleaseSRWLockExclusive(&lock);
+            s->fence = nullptr;
+            release_submission(s);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
     }
     if (fence)
         ref(fence, 1);
@@ -198,6 +210,8 @@ VkResult submit_recordings(const VkSubmitInfo2& info, Recording* const* recordin
     submitted.pSignalSemaphoreInfos = signals;
     VkResult result = vkb::submit(&submitted, 1);
     if (result == VK_SUCCESS) {
+        if (serial)
+            *serial = s->serial;
         for (uint32_t i = 0; i < count; ++i)
             recordings[i]->allocator->last_submission = s->serial;
         if (tail)
@@ -222,5 +236,13 @@ bool allocator_busy(CommandAllocator* allocator) {
          completed < allocator->last_submission);
     ReleaseSRWLockExclusive(&lock);
     return busy;
+}
+void wait_for_retirement(uint64_t serial) {
+    if (!serial)
+        return;
+    AcquireSRWLockExclusive(&lock);
+    while (retired_serial < serial)
+        SleepConditionVariableSRW(&changed, &lock, 0xffffffff, 0);
+    ReleaseSRWLockExclusive(&lock);
 }
 } // namespace d3d

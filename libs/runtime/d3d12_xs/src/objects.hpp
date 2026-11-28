@@ -68,6 +68,7 @@ struct CommandList {
     // Bound shader-visible descriptor heaps (console slot 32, SetDescriptorHeaps): [0] CBV/SRV/UAV,
     // [1] sampler; null when none.
     const void* descriptor_heaps[2];
+    uint64_t descriptor_tables[64];
 };
 void list_setup();
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
@@ -159,6 +160,8 @@ struct HeapSlot {
 };
 // False when the handle is in no live heap or not on a slot boundary.
 bool heap_locate(uint64_t cpu_handle, HeapSlot* out);
+bool heap_snapshot(const void* heap, uint64_t handle, CanonicalDescriptor* out);
+bool bind_compute_tables(CommandList* list);
 // Type (D3D12_DESCRIPTOR_HEAP_TYPE), count and flags of one of our descriptor heaps; false for
 // anything else (descriptor_heap.cpp).
 bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flags);
@@ -202,6 +205,7 @@ struct RootParam {
     uint32_t index;       // root descriptor index, or root-constant word offset
     uint32_t words;       // constants only
     uint32_t push_offset; // byte offset in the push constant block
+    uint32_t table_kind, table_offset; // ABI 3 table SRV=5, UAV=6; descriptor offset
 };
 constexpr uint32_t kMaxRootParams = 64;
 struct RootLayout {
@@ -211,6 +215,8 @@ struct RootLayout {
     RootParam params[kMaxRootParams];
     uint32_t descriptors, constant_words, push_bytes;
     VkPipelineLayout layout;
+    VkDescriptorSetLayout table_layout;
+    uint32_t table_count;
 };
 // The layout of one of our root signature objects; null for anything else.
 const RootLayout* root_signature_layout(const void* root_signature);
@@ -262,6 +268,7 @@ void queue_setup(void** queue_vtable);
 
 // The timeline semaphore of a fence object (null for anything else).
 VkSemaphore fence_semaphore(void* fence);
+void fence_track_submission(void* fence, uint64_t value, uint64_t serial);
 
 // ID3D12Fence over a Vulkan timeline semaphore (fence.cpp).
 void fence_setup();

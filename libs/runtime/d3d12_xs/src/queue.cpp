@@ -80,7 +80,10 @@ HRESULT semaphore_op(Object* self, unsigned slot, void* fence, uint64_t value, b
         si.pWaitSemaphoreInfos = &ss;
     }
     stats::add(stats::kQueueSubmits);
-    const VkResult r = submit_recordings(si, nullptr, 0, fence);
+    uint64_t serial = 0;
+    const VkResult r = submit_recordings(si, nullptr, 0, fence, &serial);
+    if (signal && r == VK_SUCCESS)
+        fence_track_submission(fence, value, serial);
     return r == VK_SUCCESS ? kOk : kFail;
 }
 

@@ -242,6 +242,10 @@ void list_set_descriptor_heaps(CommandList* l, uint32_t count, void* const* heap
     }
     if (!recording_hold(l->ownership, bound[0]) || !recording_hold(l->ownership, bound[1]))
         return;
+    if (l->compute_root && (bound[0] != l->descriptor_heaps[0] || bound[1] != l->descriptor_heaps[1]))
+        for (uint32_t i = 0; i < l->compute_root->param_count; ++i)
+            if (l->compute_root->params[i].type == 0)
+                l->root_valid &= ~(uint64_t{1} << i);
     l->descriptor_heaps[0] = bound[0];
     l->descriptor_heaps[1] = bound[1];
 }
@@ -404,7 +408,7 @@ void list_set_pipeline_state(CommandList* l, const void* pso) {
 const RootParam* root_param(CommandList* l, uint32_t index, uint32_t want_type, const char* what) {
     const RootLayout* r = l->compute_root;
     const RootParam* p = r != nullptr && index < r->param_count ? &r->params[index] : nullptr;
-    if (p == nullptr || (want_type != 0 ? p->type != want_type : p->type < 2)) {
+    if (p == nullptr || (want_type == ~0u ? p->type < 2 : p->type != want_type)) {
         Line()
             .str("d3d12_xs.dll: ")
             .str(what)
@@ -415,6 +419,21 @@ const RootParam* root_param(CommandList* l, uint32_t index, uint32_t want_type, 
         return nullptr;
     }
     return p;
+}
+
+// Console slot 35 follows the public root-table position plus the observed console shift.
+// The synthetic fixture validates this layer's call shape; title compatibility remains partial.
+void list_set_compute_root_table(CommandList* l, uint32_t index, uint64_t handle) {
+    const RootParam* param = root_param(l, index, 0, "SetComputeRootDescriptorTable");
+    if (!param)
+        return;
+    l->descriptor_tables[index] = handle;
+    CanonicalDescriptor ignored{};
+    const bool valid = heap_snapshot(l->descriptor_heaps[0], handle, &ignored);
+    l->root_valid = valid ? l->root_valid | (uint64_t{1} << index)
+                         : l->root_valid & ~(uint64_t{1} << index);
+    if (!valid)
+        Line().str("d3d12_xs.dll: descriptor-table handle is outside the bound heap").emit();
 }
 
 // 39 SetComputeRoot32BitConstants (public 35)(param, count, data, offset in words); 37 sets one.
@@ -500,7 +519,8 @@ void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     if (refuse != nullptr)
         return;
     const auto& b = vkb::get();
-    if (!retain_gpu_allocations(l->ownership))
+    l->ownership->indirect_addresses = true;
+    if (!bind_compute_tables(l) || !retain_gpu_allocations(l->ownership))
         return;
     b.cmd_bind_pipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     if (r->push_bytes != 0)
@@ -543,6 +563,7 @@ void list_setup() {
     g_vt_list[25] = reinterpret_cast<void*>(&list_set_pipeline_state);
     g_vt_list[26] = reinterpret_cast<void*>(&list_resource_barrier);
     g_vt_list[33] = reinterpret_cast<void*>(&list_set_compute_root_signature);
+    g_vt_list[35] = reinterpret_cast<void*>(&list_set_compute_root_table);
     g_vt_list[37] = reinterpret_cast<void*>(&list_set_compute_root_constant);
     g_vt_list[39] = reinterpret_cast<void*>(&list_set_compute_root_constants);
     g_vt_list[41] = reinterpret_cast<void*>(&list_set_compute_root_cbv);

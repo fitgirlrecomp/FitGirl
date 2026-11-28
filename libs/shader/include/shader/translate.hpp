@@ -35,7 +35,7 @@ ContainerInfo inspect(std::span<const std::byte> blob);
 // One root parameter of a D3D12 root signature, as the backend lays it out: root descriptors
 // (CBV/SRV/UAV) become 64-bit device addresses at the start of the push constant block, in the
 // order of `index`; root constants follow them, `index` being the word offset.
-enum class RootKind : uint32_t { constants = 1, cbv = 2, srv = 3, uav = 4 };
+enum class RootKind : uint32_t { constants = 1, cbv = 2, srv = 3, uav = 4, table_srv = 5, table_uav = 6 };
 struct RootBinding {
     RootKind kind;
     uint32_t space, reg;
@@ -47,8 +47,8 @@ struct Options {
     // Without root bindings, the evaluation binding model: SRV t<n> space s -> set s, binding n;
     // UAV u<n> space s -> set s, binding 64 + n; raw and structured buffers as storage buffers.
     uint32_t ssbo_alignment = 4;
-    // With them: every resource of the shader must be one of these (descriptor tables are not
-    // supported yet: such a shader fails to translate, with a message).
+    // With them every shader resource must match a root binding. ABI 3 table_srv/table_uav
+    // select one bounded storage-buffer binding in set 0; texture/array tables remain unsupported.
     bool use_root_bindings = false;
     std::vector<RootBinding> root;
     uint32_t root_descriptors = 0, root_constant_words = 0;
