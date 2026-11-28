@@ -100,6 +100,7 @@ typedef struct xsh_rdna_options {
     int32_t tgid_sgpr[3];    /* compute: SGPRs receiving the workgroup id (-1: none) */
     uint32_t local_size[3];  /* compute */
     uint32_t local_id_vgprs; /* compute */
+    uint32_t va_table_spec_id; /* SpecId of the 64-bit guest-VA page table address (0: identity) */
 } xsh_rdna_options;
 
 /* Where a descriptor comes from, in terms of the stage's user SGPRs (rdna::DescriptorSource). */

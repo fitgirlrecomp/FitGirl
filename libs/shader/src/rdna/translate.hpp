@@ -32,6 +32,9 @@ namespace shader::rdna {
 enum class Stage : uint8_t { compute, vertex, fragment };
 
 struct ComputeOptions {
+    // SpecId of the 64-bit device address of the guest VA page table (rt::VaTable); every guest
+    // memory access is translated through it. 0: guest addresses are device addresses.
+    uint32_t va_table_spec_id = 0;
     // compute: as below. vertex / fragment (translate_stage): one invocation per lane; the
     // title's VS/PS are wave64 in code and run with the upper half of the wave absent (EXEC and
     // lane masks have a zero upper half), which check_partial_wave64 must accept first.

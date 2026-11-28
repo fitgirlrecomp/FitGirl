@@ -37,3 +37,12 @@ if(HARNESS_RDNA_CORPUS_DIR AND EXISTS "${HARNESS_RDNA_CORPUS_DIR}/isa-code-33012
     set_tests_properties(gpu_rdna_title_image_kernel PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK gpu
                          ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
 endif()
+# Guest virtual address translation through the d3d12_xs page table (rt::VaTable): swapped
+# neighbour pages, an aliased page, a page boundary, an address >= 2^40 and an unmapped one;
+# GPU == interpreter (CPU table) == closed form. Control: a perturbed reference.
+add_test(NAME gpu_rdna_va_guest COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/va_guest.s" --va)
+add_test(NAME gpu_rdna_va_guest_control_fails
+         COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/va_guest.s" --va --fault)
+set_tests_properties(gpu_rdna_va_guest_control_fails PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(gpu_rdna_va_guest gpu_rdna_va_guest_control_fails PROPERTIES SKIP_RETURN_CODE 77
+                     TIMEOUT 120 RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
