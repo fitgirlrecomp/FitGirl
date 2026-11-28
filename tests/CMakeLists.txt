@@ -27,6 +27,7 @@ add_executable(harness_tests
     test_runtime_guid.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
+    test_spirv_contract.cpp
     test_va_table.cpp
     test_inflate.cpp
     test_rdna_decode.cpp
