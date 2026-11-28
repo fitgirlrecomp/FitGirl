@@ -551,6 +551,7 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
     p->stages = stages;
     p->root_signature = reinterpret_cast<void*>(q[0]);
     const uint32_t blobs = 2 + 2 * stages;
+    uint64_t hashes[kIsaBlobs] = {};
     for (uint32_t i = 0; i < blobs; ++i) {
         const auto* at = reinterpret_cast<const uint8_t*>(q[1 + 2 * i]);
         const uint64_t bytes = q[2 + 2 * i];
@@ -575,6 +576,7 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
         __builtin_memcpy(p->blob[i], at, bytes);
         p->bytes[i] = bytes;
         const uint64_t hash = fnv1a64(at, bytes);
+        hashes[i] = hash;
         const bool code = i >= 2 && (i % 2) == 0;
         dump_shader(i == 0   ? "isa-a"
                     : i == 1 ? "isa-b"
@@ -583,6 +585,18 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
                     at, bytes, hash);
         if (code)
             p->code_hash[(i - 2) / 2] = hash;
+    }
+    // With D3D12XS_SHADER_DUMP: one manifest line per pipeline pairing its dumped blobs (code and
+    // metadata of each stage, a, b), for the metadata study (not rate-limited).
+    {
+        char dir[8];
+        if (GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir) != 0) {
+            Line l;
+            l.str("isa-manifest ").str(graphics ? "gfx" : "cs").kv("a", hashes[0]).kv("b", hashes[1]);
+            for (uint32_t k = 0; k < stages; ++k)
+                l.kv("code", hashes[2 + 2 * k]).kv("meta", hashes[3 + 2 * k]);
+            l.emit();
+        }
     }
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
