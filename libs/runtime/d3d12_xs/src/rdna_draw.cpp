@@ -204,6 +204,18 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
                     ln.str(" arg").dec(i).str("=").dec(s->args[i].kind).str(":").hex(s->args[i].value);
         }
         ln.emit();
+        // Diagnostic: whether the vertex memory is reachable by the GPU (an import holds it) and
+        // what it contains (the title's memory is readable in this process at the same address).
+        if (s != nullptr && s->vertex_views != 0 && s->vb[0].bytes >= 72) {
+            uint64_t device = 0;
+            const bool mapped = va_to_device(s->vb[0].address, s->vb[0].bytes, &device);
+            Line v;
+            v.str("d3d12_xs.dll: draw vertex data").kv("va", s->vb[0].address).kv("gpu_mapped", mapped ? 1u : 0u);
+            const auto* d = reinterpret_cast<const uint32_t*>(s->vb[0].address);
+            for (unsigned i = 0; i < 18; ++i)
+                v.str(" ").hex_digits(d[i], 8);
+            v.emit();
+        }
     }
 }
 
