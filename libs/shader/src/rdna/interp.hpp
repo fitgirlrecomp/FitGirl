@@ -23,6 +23,16 @@ struct Memory {
     // Reads/writes `bytes` at a 64-bit address; false when out of range (the run stops).
     std::function<bool(uint64_t address, void* out, uint32_t bytes)> read;
     std::function<bool(uint64_t address, const void* in, uint32_t bytes)> write;
+    // Graphics stages (optional). attribute: the three vertex values P0, P1, P2 of channel `chan`
+    // of parameter `attr` for `lane` (AMD interpolation: p1: D = (P1 - P0) * I + P0,
+    // p2: D = (P2 - P0) * J + D; mov: P0, P10 or P20 by its source field). exports: an `exp`
+    // for one lane: target (0-7 MRT, 8 MRTZ, 12-15 POS0-3, 32-63 PARAM0-31), the four 32-bit
+    // sources with `enable` bits, compr (two f16 per source), and whether the lane's EXEC bit was
+    // set (vm exports with it clear kill the pixel).
+    std::function<bool(unsigned lane, unsigned attr, unsigned chan, float p[3])> attribute;
+    std::function<void(unsigned lane, unsigned target, const uint32_t v[4], unsigned enable,
+                       bool compr, bool done, bool vm, bool exec)>
+        exports;
 };
 
 struct Wave {
