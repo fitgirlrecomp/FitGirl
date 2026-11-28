@@ -238,6 +238,21 @@ void start(void) {
     pass &= ok("c2 compute pipeline (slot 62)",
                ((int (*)(object*, const void*, unsigned long long, unsigned long long, const void*, void**))dev->vtable[62])(
                    dev, &cd, 0, 0, pso_iid, (void**)&c.pso) == 0 && c.pso);
+    { /* c2b: console slot 67 (precompiled RDNA2 compute pipeline), synthetic blobs: accepted and
+         kept (not runnable), a missing blob refused, Release frees. */
+        static unsigned char a[0x1c], b[0x14], code[0x180], meta[0x118];
+        unsigned long long d67[12] = {(unsigned long long)c.rs, (unsigned long long)a, sizeof a,
+                                      (unsigned long long)b, sizeof b, (unsigned long long)code, sizeof code,
+                                      (unsigned long long)meta, sizeof meta, 0, 0, 0};
+        typedef int (*slot67_fn)(object*, const void*, const void*, void**);
+        object* isa = 0;
+        const int made = ((slot67_fn)dev->vtable[67])(dev, d67, pso_iid, (void**)&isa) == 0 && isa;
+        d67[5] = 0;
+        object* none = (object*)1;
+        const int refused = ((slot67_fn)dev->vtable[67])(dev, d67, pso_iid, (void**)&none) == (int)0x80070057 && !none;
+        pass &= ok("c2b slot 67 ISA pipeline kept; missing blob refused; Release frees",
+                   made && refused && ((refcount_fn)isa->vtable[2])(isa) == 0);
+    }
     queue_desc qd = {0, 0, 0, 1};
     unsigned ldesc[4] = {0, 2, 1, 0};
     const int setup =

@@ -205,6 +205,13 @@ const RootLayout* root_signature_layout(const void* root_signature);
 // pipeline objects; false for anything else (pipeline.cpp).
 bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);
 
+// Console device slot 67 (pipeline.cpp).
+HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void* caller);
+
+// Writes `bytes` at `data` to D3D12XS_SHADER_DUMP as <kind>-<fnv1a64>.bin when that variable is
+// set (derived from the title: outside the repository); returns the hash (pipeline.cpp).
+uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes);
+
 // Root signatures (rootsig.cpp).
 HRESULT serialize_versioned_root_signature(const void* desc, void** blob, void** error,
                                            void* caller);
