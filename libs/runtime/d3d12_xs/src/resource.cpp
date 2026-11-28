@@ -1417,27 +1417,33 @@ namespace d3d {
 // are not tracked); recordings retain it like every live allocation (retain_gpu_allocations).
 // A title that frees and reuses such memory for something else gets a partial-overlap refusal
 // instead of a wrong mapping. Tracked limitation.
-bool va_import_guest(uint64_t va, uint64_t bytes) {
-    if (!bytes || va > UINT64_MAX - bytes || !vkb::get().external_memory_host)
+bool va_import_guest(uint64_t va, uint64_t bytes, Recording* recording) {
+    if (!bytes || va > UINT64_MAX - bytes || !recording || !vkb::get().external_memory_host)
         return false;
     uint64_t device = 0;
-    if (va_to_device(va, bytes, &device))
+    if (va_to_device(va, bytes, &device, recording)) // covered already: just retain it
         return true;
     Resource pseudo{};
     pseudo.header.magic = rt::com::kObjectMagic;
     pseudo.address = va;
     pseudo.desc.dimension = 1;
     pseudo.desc.width = bytes;
-    const uint64_t align = kVaPage;
     AcquireSRWLockExclusive(&g_import_lock);
-    const bool ok = import_range(&pseudo, align);
+    const bool imported = import_range(&pseudo, kVaPage);
     ReleaseSRWLockExclusive(&g_import_lock);
-    if (!ok)
+    if (!imported)
         return false;
+    // The import was created with one reference (the pseudo owner's). The recording takes its own;
+    // dropping ours leaves the recording as the only owner, so the allocation is unmapped and
+    // released when the recording retires (allocation_release unmaps it from the VA table).
+    Allocation* a = pseudo.allocation;
+    const bool held = a != nullptr && recording_hold(recording, a);
+    if (a != nullptr)
+        allocation_release(a);
     static constinit uint64_t imports = 0;
     if (rt::should_log(rt::bump(&imports), 16))
-        Line().str("d3d12_xs.dll: on-demand guest import").kv("va", va).kv("bytes", bytes).emit();
-    return va_to_device(va, bytes, &device);
+        Line().str("d3d12_xs.dll: on-demand guest import (held by the recording)").kv("va", va).kv("bytes", bytes).kv("held", held ? 1u : 0u).emit();
+    return held && va_to_device(va, bytes, &device, recording);
 }
 
 // Descriptor arena: a layer-owned host-visible buffer mapped into the guest VA space at a

@@ -8,6 +8,7 @@
 #include "../tls/common.h"
 __declspec(dllimport) void* LoadLibraryW(const unsigned short*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
+__declspec(dllimport) void Sleep(DWORD);
 __declspec(dllimport) void* VirtualAlloc(void*, unsigned long long, DWORD, DWORD);
 typedef struct object {
     void** vtable;
@@ -180,6 +181,7 @@ void start(void) {
     for (int i = 0; i < 8; ++i) { xy[2 * i] = pts[i][0]; xy[2 * i + 1] = pts[i][1]; }
     /* 1: clear to opaque blue, then draw: inside the rectangle the interpolated colors times the
      * constant buffer; outside, the clear color (the render pass loads, it does not clear). */
+    for (int round = 0; round < 3; ++round) { /* repeated: imports are held by the recording and re-made after retirement */
     job j = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
     pass &= check("draw executes through the queue", run(&j, fin), 1);
     pass &= check("pixels readable", probe(rt, xy, 8, px) == 0, 1);
@@ -202,6 +204,8 @@ void start(void) {
         }
     }
     pass &= check("rect list interpolation x constant buffer matches the oracle; load preserved outside", good, 1);
+    Sleep(round == 1 ? 50 : 0);
+    }
     /* 2 (negative): no root table set: the draw is refused, the clear color stays. */
     job n1 = {0, 0, (unsigned long long)mem, 1, {0, 1, 0, 1}};
     pass &= check("no root table: list still executes", run(&n1, fin), 1);
