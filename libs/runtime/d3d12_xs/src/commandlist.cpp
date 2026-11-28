@@ -203,7 +203,7 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
             .emit();
         return kFail;
     }
-    if (pso && !graphics_pipeline_known(pso)) {
+    if (pso && !graphics_pipeline_known(pso) && !is_final_graphics_pipeline(pso)) {
         VkPipeline pipeline{}; const RootLayout* root=nullptr;
         if(!compute_pipeline_info(pso,&pipeline,&root)) return kInvalidArg;
     }
@@ -721,7 +721,7 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
     }
     if (allocator == nullptr || desc == nullptr || allocator->recording_count)
         return kInvalidArg;
-    if (pso && !graphics_pipeline_known(pso)) {
+    if (pso && !graphics_pipeline_known(pso) && !is_final_graphics_pipeline(pso)) {
         VkPipeline pipeline{}; const RootLayout* root=nullptr;
         if(!compute_pipeline_info(pso,&pipeline,&root)) return kInvalidArg;
     }

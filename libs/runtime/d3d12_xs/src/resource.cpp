@@ -943,6 +943,7 @@ void create_image_backing(Resource* r) {
 
 } // namespace
 
+bool resource_image_owner(const void* resource, ImageRef* out);
 bool resource_image(const void* resource, ImageRef* out) {
     auto* r = const_cast<Resource*>(static_cast<const Resource*>(resource));
     if (r == nullptr || r->header.magic != rt::com::kObjectMagic ||
@@ -984,6 +985,69 @@ uint8_t to_u8(float v) {
 }
 
 } // namespace
+
+// Reads `count` RGBA8 pixels (x, y pairs) of a title render target and logs them: a few
+// texels instead of a 33 MB dump, so it finishes before a boot that is about to end. Returns
+// false when the image cannot be read.
+bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba) {
+    ImageRef img{};
+    if (count == 0 || count > 16 || !resource_image(resource, &img) ||
+        img.format != VK_FORMAT_R8G8B8A8_UNORM)
+        return false;
+    const auto& b = vkb::get();
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 4 * 16;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (b.create_buffer(b.device, &bci, nullptr, &buf) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req{};
+    b.buffer_memory_requirements(b.device, buf, &req);
+    uint32_t type = ~0u;
+    constexpr VkMemoryPropertyFlags kWant = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < b.memory.memoryTypeCount; ++i)
+        if ((req.memoryTypeBits & (1u << i)) && (b.memory.memoryTypes[i].propertyFlags & kWant) == kWant) {
+            type = i;
+            break;
+        }
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    bool ok = false;
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    if (type != ~0u && b.allocate_memory(b.device, &mai, nullptr, &mem) == VK_SUCCESS &&
+        b.bind_buffer_memory(b.device, buf, mem, 0) == VK_SUCCESS) {
+        AcquireSRWLockExclusive(&g_image_lock);
+        const VkResult vr = one_shot([&](VkCommandBuffer cb) {
+            VkMemoryBarrier mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+            b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            for (uint32_t i = 0; i < count; ++i) {
+                VkBufferImageCopy c{};
+                c.bufferOffset = 4 * i;
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.imageOffset = {static_cast<int32_t>(xy[2 * i]), static_cast<int32_t>(xy[2 * i + 1]), 0};
+                c.imageExtent = {1, 1, 1};
+                b.cmd_copy_image_to_buffer(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &c);
+            }
+        });
+        ReleaseSRWLockExclusive(&g_image_lock);
+        if (vr == VK_SUCCESS && b.map_memory(b.device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
+            __builtin_memcpy(rgba, mapped, 4 * count);
+            b.unmap_memory(b.device, mem);
+            ok = true;
+        }
+    }
+    if (mem != VK_NULL_HANDLE)
+        b.free_memory(b.device, mem, nullptr);
+    b.destroy_buffer(b.device, buf, nullptr);
+    return ok;
+}
 
 bool resource_dump_ppm(const void* resource, const char* kind) {
     ImageRef img{};
@@ -1339,4 +1403,127 @@ HRESULT register_memory_pool(uint64_t address, uint32_t pages, void* out, void* 
     return kOk;
 }
 
+} // namespace d3d
+
+// ---- On-demand imports of title memory and the descriptor arena ------------------------------------
+namespace d3d {
+
+// Makes [va, va + bytes) reachable by shaders: when no allocation covers it, imports the title's
+// committed memory around it (the whole VirtualAlloc allocation when that is 64 KiB aligned and
+// fully committed, else the 64 KiB pages around the range) as an allocation without resource
+// owners. Measured on the title's first draw: its vertex and descriptor memory lies in fully
+// committed 64 KiB-granular regions (guest range probe), so the import is zero-copy and coherent.
+// LIFETIME: the import holds a reference of its own and is never released (the title's XMem frees
+// are not tracked); recordings retain it like every live allocation (retain_gpu_allocations).
+// A title that frees and reuses such memory for something else gets a partial-overlap refusal
+// instead of a wrong mapping. Tracked limitation.
+bool va_import_guest(uint64_t va, uint64_t bytes) {
+    if (!bytes || va > UINT64_MAX - bytes || !vkb::get().external_memory_host)
+        return false;
+    uint64_t device = 0;
+    if (va_to_device(va, bytes, &device))
+        return true;
+    Resource pseudo{};
+    pseudo.header.magic = rt::com::kObjectMagic;
+    pseudo.address = va;
+    pseudo.desc.dimension = 1;
+    pseudo.desc.width = bytes;
+    const uint64_t align = kVaPage;
+    AcquireSRWLockExclusive(&g_import_lock);
+    const bool ok = import_range(&pseudo, align);
+    ReleaseSRWLockExclusive(&g_import_lock);
+    if (!ok)
+        return false;
+    static constinit uint64_t imports = 0;
+    if (rt::should_log(rt::bump(&imports), 16))
+        Line().str("d3d12_xs.dll: on-demand guest import").kv("va", va).kv("bytes", bytes).emit();
+    return va_to_device(va, bytes, &device);
+}
+
+// Descriptor arena: a layer-owned host-visible buffer mapped into the guest VA space at a
+// reserved range, for descriptors the layer builds itself (the vertex fetch table). Bump
+// allocation, never reused (64 MiB; an exhausted arena refuses, loudly). The range is reserved in
+// the process (VirtualAlloc MEM_RESERVE) so the title cannot allocate over it; it lies above 4 GiB
+// (the vertex shader's table pointer is 64-bit: s[0:1]); a 32-bit table address would need a
+// range below 4 GiB, which the first draw does not require (its pixel-shader table is the title's
+// own memory).
+constexpr uint64_t kArenaBytes = 64ull << 20, kArenaVa = 0xfe00000000ull;
+constinit uint8_t* g_arena_host = nullptr;
+constinit uint64_t g_arena_used = 0, g_arena_va = 0;
+constinit void* g_arena_lock = nullptr;
+
+static bool arena_create() {
+    const auto& b = vkb::get();
+    if (!b.buffer_device_address || !va_table_device_address())
+        return false;
+    // Reserve the guest range (fail: another range).
+    uint64_t va = kArenaVa;
+    for (int i = 0; i < 8; ++i, va += 0x10000000ull)
+        if (VirtualAlloc(reinterpret_cast<void*>(va), kArenaBytes, 0x2000 /* MEM_RESERVE */, 1))
+            break;
+        else if (i == 7)
+            return false;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = kArenaBytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (b.create_buffer(b.device, &bci, nullptr, &buffer) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req{};
+    b.buffer_memory_requirements(b.device, buffer, &req);
+    const uint32_t type = find_type(req.memoryTypeBits);
+    VkMemoryAllocateFlagsInfo flags{};
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &flags;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* host = nullptr;
+    if (type == ~0u || b.allocate_memory(b.device, &mai, nullptr, &memory) != VK_SUCCESS ||
+        b.bind_buffer_memory(b.device, buffer, memory, 0) != VK_SUCCESS ||
+        b.map_memory(b.device, memory, 0, VK_WHOLE_SIZE, 0, &host) != VK_SUCCESS) {
+        Line().str("d3d12_xs.dll: descriptor arena allocation failed").emit();
+        return false;
+    }
+    VkBufferDeviceAddressInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    ai.buffer = buffer;
+    const uint64_t device = b.buffer_device_address_of(b.device, &ai);
+    AcquireSRWLockExclusive(&g_import_lock);
+    const bool mapped = g_va.map(va, kArenaBytes, device);
+    ReleaseSRWLockExclusive(&g_import_lock);
+    if (!mapped)
+        return false;
+    g_arena_host = static_cast<uint8_t*>(host);
+    g_arena_va = va;
+    Line().str("d3d12_xs.dll: descriptor arena").kv("va", va).kv("bytes", kArenaBytes).emit();
+    return true;
+}
+
+// `bytes` (rounded to 16) of zeroed arena memory: host pointer and guest VA. False when exhausted.
+bool arena_alloc(uint64_t bytes, uint8_t** host, uint64_t* va) {
+    bytes = (bytes + 15) & ~15ull;
+    AcquireSRWLockExclusive(&g_arena_lock);
+    bool ok = g_arena_host != nullptr || arena_create();
+    if (ok && g_arena_used + bytes <= kArenaBytes) {
+        *host = g_arena_host + g_arena_used;
+        *va = g_arena_va + g_arena_used;
+        g_arena_used += bytes;
+        for (uint64_t i = 0; i < bytes; ++i)
+            (*host)[i] = 0;
+    } else {
+        ok = false;
+    }
+    ReleaseSRWLockExclusive(&g_arena_lock);
+    return ok;
+}
+
+// The borrowed image of a title texture, with the owner that keeps it alive.
+bool resource_render_target(const void* resource, ImageRef* out) {
+    return resource_image(resource, out);
+}
 } // namespace d3d

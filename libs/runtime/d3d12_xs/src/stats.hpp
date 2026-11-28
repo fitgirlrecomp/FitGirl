@@ -35,6 +35,9 @@ enum Counter : unsigned {
     kGraphicsBound,        // SetPipelineState with a final graphics pipeline
     kGraphicsTranslatable, // ... whose VS and PS both translated (still no VkPipeline)
     kRdnaDrawsRequested,   // DrawInstanced calls on the console path (RDNA pipelines): requested, not executed
+    kRdnaDrawsRecorded,    // RDNA draws recorded into a command buffer (execution is proven by output)
+    kRdnaDrawsDepthIgnored, // ... of which with a depth-stencil view bound that was ignored
+    kRdnaDrawsRefused,     // RDNA draws refused (reason logged)
     kFinalPipelines,       // console slot 55 final graphics pipelines (recorded, not executable)
     kClears,               // ClearRenderTargetView recorded (vkCmdClearColorImage)
     kPresents,             // queue slot 35 present requests (recorded; no display output yet)
@@ -43,6 +46,7 @@ enum Counter : unsigned {
 };
 
 void add(Counter c, uint64_t n = 1);
+uint64_t get(Counter c);
 void print_summary();
 
 } // namespace d3d::stats

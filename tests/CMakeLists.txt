@@ -94,6 +94,7 @@ set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RE
 add_subdirectory(gpu/null_descriptor)
 add_subdirectory(gpu/rdna_exec)
 add_subdirectory(gpu/rdna_gfx)
+add_subdirectory(gpu/rect_list)
 
 # Shader translation over a corpus of dumped title shaders (outside the repository; set
 # HARNESS_SHADER_CORPUS_DIR to a directory of .bin files and HARNESS_SHADER_CORPUS_EXPECT to the

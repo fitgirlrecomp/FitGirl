@@ -1,4 +1,17 @@
 # d3d12_xs.dll, the console's Direct3D 12 (see src/d3d12_xs.cpp).   runtime/d3d12_xs/d3d12_xs.dll
+# Rect list emulation geometry shaders (GLSL -> SPIR-V words in a generated header), one per count
+# of vertex outputs (1..8).
+find_program(HARNESS_GLSLANG_RT glslangValidator REQUIRED)
+set(_d3_gen "${CMAKE_BINARY_DIR}/runtime/d3d12_xs-gen")
+set(_gs_headers)
+foreach(np RANGE 1 8)
+    add_custom_command(OUTPUT "${_d3_gen}/rect_list_geom_${np}.h"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_d3_gen}"
+        COMMAND "${HARNESS_GLSLANG_RT}" -V --target-env vulkan1.3 -DNP=${np} --vn rect_list_geom_${np}
+                -o "${_d3_gen}/rect_list_geom_${np}.h" "${CMAKE_CURRENT_SOURCE_DIR}/rect_list.geom"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rect_list.geom" VERBATIM)
+    list(APPEND _gs_headers "${_d3_gen}/rect_list_geom_${np}.h")
+endforeach()
 set(_d3_args
                     SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics_stream.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/presentation.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/bindings.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12_xs.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/fence.cpp"
@@ -16,8 +29,8 @@ set(_d3_args
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/query.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/command_signature.cpp"
                             "${HARNESS_RUNTIME_COMMON}/src/com.cpp"
-                    INCLUDES "${HARNESS_RUNTIME_VK_INCLUDE}"
-                    DEPENDS "${HARNESS_RUNTIME_COMMON}/include/rt/spirv_stage.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_memory.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_graphics.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/dxgi_formats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
+                    INCLUDES "${HARNESS_RUNTIME_VK_INCLUDE}" "${CMAKE_BINARY_DIR}/runtime/d3d12_xs-gen"
+                    DEPENDS ${_gs_headers} "${HARNESS_RUNTIME_COMMON}/include/rt/spirv_stage.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_memory.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_graphics.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/dxgi_formats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
                     DEF "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_xs.def")
 harness_runtime_dll(d3d12_xs d3d12_xs ${_d3_args})
 # Negative control for the validation-layer test: records a barrier into a closed list.
