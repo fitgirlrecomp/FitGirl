@@ -309,12 +309,12 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     // Guest memory the shaders read: the vertex buffer, the descriptor table and the constant
     // buffer its first V# describes.
     uint32_t vsharp[4] = {};
-    if (!va_import_guest(s->vb[0].address, s->vb[0].bytes) || !va_import_guest(table_va, 64) ||
+    if (!va_import_guest(s->vb[0].address, s->vb[0].bytes, l->ownership) || !va_import_guest(table_va, 64, l->ownership) ||
         !read_guest(table_va, vsharp, sizeof vsharp))
         return refuse("guest memory of the vertex buffer or the table is not importable", s->vb[0].address, table_va);
     const uint64_t cb_base = vsharp[0] | (uint64_t{vsharp[1] & 0xffff} << 32);
     const uint64_t cb_bytes = uint64_t{(vsharp[1] >> 16) & 0x3fff} * (vsharp[2] != 0 ? vsharp[2] : 1);
-    if (cb_bytes == 0 || !va_import_guest(cb_base, cb_bytes))
+    if (cb_bytes == 0 || !va_import_guest(cb_base, cb_bytes, l->ownership))
         return refuse("constant buffer of the table's first V# is not importable", cb_base, cb_bytes);
     {
         static constinit uint64_t shown = 0;
