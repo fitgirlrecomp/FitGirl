@@ -1,0 +1,159 @@
+// RDNA2 CPU reference interpreter (libs/shader/src/rdna/interp.*) on programs assembled by
+// llvm-mc, against closed-form expectations. These programs are also the GPU execution tests'
+// programs (tests/gpu/rdna_exec), so interpreter and translated SPIR-V are compared on them.
+#include <doctest/doctest.h>
+
+#include <cstring>
+#include <vector>
+
+#include "../libs/shader/src/rdna/interp.hpp"
+#include "rdna_test_util.hpp"
+
+using namespace shader::rdna;
+
+namespace {
+
+constexpr uint64_t kBase = 0x10000000;
+
+struct Buffer {
+    std::vector<uint8_t> bytes;
+    Memory memory() {
+        return Memory{[this](uint64_t a, void* out, uint32_t n) {
+                          if (a < kBase || a + n > kBase + bytes.size())
+                              return false;
+                          std::memcpy(out, bytes.data() + (a - kBase), n);
+                          return true;
+                      },
+                      [this](uint64_t a, const void* in, uint32_t n) {
+                          if (a < kBase || a + n > kBase + bytes.size())
+                              return false;
+                          std::memcpy(bytes.data() + (a - kBase), in, n);
+                          return true;
+                      }};
+    }
+    uint32_t dword(size_t i) const {
+        uint32_t v;
+        std::memcpy(&v, bytes.data() + i * 4, 4);
+        return v;
+    }
+    void set(size_t i, uint32_t v) { std::memcpy(bytes.data() + i * 4, &v, 4); }
+};
+
+// A fresh wave: s[0:1] = buffer address, v0 = lane id, EXEC = all lanes.
+Wave fresh() {
+    Wave w;
+    w.s[0] = static_cast<uint32_t>(kBase);
+    w.s[1] = static_cast<uint32_t>(kBase >> 32);
+    w.s[op::kExecLo] = 0xffffffffu;
+    for (unsigned l = 0; l < Wave::kLanes; ++l)
+        w.v[0][l] = l;
+    return w;
+}
+
+std::optional<std::vector<Inst>> program(const char* text) {
+    auto words = rdna_test::assemble(text);
+    if (!words)
+        return std::nullopt;
+    auto d = decode(*words);
+    REQUIRE(d.has_value());
+    return *d;
+}
+
+} // namespace
+
+// Shared with tests/gpu/rdna_exec (same text): out[lane] = lane < 16 ? lane * 3 + 7 : 100, then
+// out[32] = sum of 1..10 computed by a scalar loop.
+extern const char kRdnaExecProgram[];
+const char kRdnaExecProgram[] = R"(
+  v_mov_b32 v1, 100
+  v_cmp_gt_u32 vcc_lo, 16, v0
+  s_and_saveexec_b32 s4, vcc_lo
+  v_mul_u32_u24 v1, v0, 3
+  v_add_nc_u32 v1, 7, v1
+  s_mov_b32 exec_lo, s4
+  v_lshlrev_b32 v2, 2, v0
+  global_store_dword v2, v1, s[0:1]
+  s_mov_b32 s5, 0
+  s_mov_b32 s6, 1
+loop:
+  s_add_u32 s5, s5, s6
+  s_add_u32 s6, s6, 1
+  s_cmp_le_u32 s6, 10
+  s_cbranch_scc1 loop
+  v_mov_b32 v3, s5
+  v_mov_b32 v4, 0
+  s_mov_b32 exec_lo, 1
+  global_store_dword v4, v3, s[0:1] offset:128
+  s_endpgm
+)";
+
+TEST_CASE("rdna interp: EXEC masking, lane compare, scalar loop, global stores") {
+    auto p = program(kRdnaExecProgram);
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Buffer buf{std::vector<uint8_t>(256, 0xcd)};
+    Wave w = fresh();
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    for (unsigned l = 0; l < 32; ++l)
+        CHECK(buf.dword(l) == (l < 16 ? l * 3 + 7 : 100u));
+    CHECK(buf.dword(32) == 55u);
+    CHECK(w.s[op::kExecLo] == 1u);
+}
+
+TEST_CASE("rdna interp: scalar and global loads, floats with VOP3 modifiers, cndmask") {
+    auto p = program(R"(
+  s_load_dwordx2 s[2:3], s[0:1], 0x0
+  s_waitcnt lgkmcnt(0)
+  v_lshlrev_b32 v1, 2, v0
+  global_load_dword v2, v1, s[2:3]
+  s_waitcnt vmcnt(0)
+  v_cvt_f32_u32 v3, v2
+  v_mul_f32 v3, 0.5, v3
+  v_add_f32_e64 v4, -v3, |v3| clamp
+  v_cmp_lt_f32 vcc_lo, 4.0, v3
+  v_cndmask_b32 v5, 0, v3, vcc_lo
+  v_cvt_u32_f32 v5, v5
+  v_add_nc_u32 v1, 0x80, v1
+  global_store_dword v1, v5, s[2:3]
+  global_store_dword v1, v4, s[2:3] offset:128
+  s_endpgm
+)");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    // [0]: pointer to [64] (data: 64 + 2 * lane), out at data + 128 and data + 256
+    Buffer buf{std::vector<uint8_t>(1024, 0)};
+    const uint64_t data = kBase + 256;
+    buf.set(0, static_cast<uint32_t>(data));
+    buf.set(1, static_cast<uint32_t>(data >> 32));
+    for (unsigned l = 0; l < 32; ++l)
+        buf.set(64 + l, 2 * l);
+    Wave w = fresh();
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    for (unsigned l = 0; l < 32; ++l) {
+        const float half = static_cast<float>(2 * l) * 0.5f; // = l
+        CHECK(buf.dword(64 + 32 + l) == (half > 4.0f ? l : 0u));
+        float z;
+        const uint32_t bits = buf.dword(64 + 64 + l);
+        std::memcpy(&z, &bits, 4);
+        CHECK(z == 0.0f); // clamp(-x + |x|) = 0 for x >= 0
+    }
+}
+
+TEST_CASE("rdna interp: unsupported instructions stop with their name") {
+    auto p = program("v_sin_f32 v1, v0\ns_endpgm\n");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Buffer buf{std::vector<uint8_t>(16, 0)};
+    Wave w = fresh();
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().message.find("v_sin_f32") != std::string::npos);
+}

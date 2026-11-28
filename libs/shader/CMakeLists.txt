@@ -9,7 +9,7 @@ target_link_libraries(shader_container PRIVATE harness_options)
 
 # RDNA2 frontend (own code, no dependency): decoder first; always built (unit-tested against
 # llvm-mc as the oracle, tests/test_rdna_decode.cpp).
-add_library(shader_rdna STATIC src/rdna/decode.cpp)
+add_library(shader_rdna STATIC src/rdna/decode.cpp src/rdna/interp.cpp)
 target_include_directories(shader_rdna PUBLIC include)
 target_link_libraries(shader_rdna PRIVATE harness_options)
 
