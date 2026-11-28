@@ -63,6 +63,7 @@ uint32_t list_release(CommandList* l) {
         if (l->recording)
             --l->allocator->recording_count;
         graphics_destroy(l);
+        rdna_destroy(l);
         recording_release(l->ownership);
         HeapFree(GetProcessHeap(), 0, l);
     }
@@ -217,6 +218,7 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
     l->allocator = allocator;
     l->cb = cb;
     graphics_reset(l);
+    rdna_reset(l);
     reset_compute_state(l);
     if (!begin(l)) return kFail;
     if (pso != nullptr) // initial pipeline state (D3D12): as SetPipelineState
@@ -507,6 +509,7 @@ void list_set_pipeline_state(CommandList* l, const void* pso) {
     static constinit uint64_t calls = 0;
     log_call(&l->meta, 25, "SetPipelineState", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(pso));
+    rdna_pipeline_bound(l, is_final_graphics_pipeline(pso) ? pso : nullptr);
     if (graphics_try_set_pipeline(l,pso)) {
         l->compute_pso=nullptr; l->compute_pipeline=VK_NULL_HANDLE; return;
     }
@@ -674,14 +677,11 @@ void list_setup() {
     g_vt_list[8] = reinterpret_cast<void*>(&list_get_type);
     g_vt_list[9] = reinterpret_cast<void*>(&list_close);
     g_vt_list[10] = reinterpret_cast<void*>(&list_reset);
-    g_vt_list[12] = reinterpret_cast<void*>(&graphics_draw);
     g_vt_list[13] = reinterpret_cast<void*>(&graphics_draw_indexed);
     g_vt_list[15] = reinterpret_cast<void*>(&list_copy_buffer_region);
     g_vt_list[14] = reinterpret_cast<void*>(&list_dispatch);
     // Public prefix call shapes, tested independently; console title compatibility remains partial.
-    g_vt_list[20] = reinterpret_cast<void*>(&graphics_topology);
-    g_vt_list[21] = reinterpret_cast<void*>(&graphics_viewports);
-    g_vt_list[22] = reinterpret_cast<void*>(&graphics_scissors);
+    rdna_setup(g_vt_list);
     g_vt_list[25] = reinterpret_cast<void*>(&list_set_pipeline_state);
     g_vt_list[26] = reinterpret_cast<void*>(&list_resource_barrier);
     g_vt_list[33] = reinterpret_cast<void*>(&list_set_compute_root_signature);
@@ -756,6 +756,7 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
     l->allocator = allocator;
     l->cb = cb;
     graphics_reset(l);
+    rdna_reset(l);
     reset_compute_state(l); // zeroed already; explicit for the invariant
     l->type = allocator->type;
     l->refs = 1;

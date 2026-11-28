@@ -70,8 +70,16 @@ struct CommandList {
     const void* descriptor_heaps[2];
     uint64_t descriptor_tables[64];
     struct GraphicsState* graphics;
+    struct RdnaState* rdna; // console graphics state and RDNA draw (rdna_draw.cpp)
 };
 void list_setup();
+void rdna_setup(void** vtable);
+void rdna_reset(CommandList* list);
+void rdna_destroy(CommandList* list);
+void rdna_pipeline_bound(CommandList* list, const void* final_pipeline);
+bool graphics_bridge_pipeline_bound(const CommandList* list);
+// The final graphics pipeline object, for SetPipelineState (pipeline.cpp); false for any other.
+bool is_final_graphics_pipeline(const void* pso);
 void graphics_reset(CommandList* list);
 bool graphics_pipeline_known(const void* pipeline);
 bool graphics_try_set_pipeline(CommandList* list, const void* pipeline);

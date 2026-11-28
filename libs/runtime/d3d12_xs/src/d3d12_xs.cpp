@@ -71,7 +71,12 @@ using namespace rt::com;
 
 namespace {
 
-constexpr rt::Guid kDeviceIid = rt::guid("5405c344-d457-444e-b4dd-2366e45aee39");
+// The title reads one byte at device + 0x18 (exe+0x14247924f: `cmpb $0, 0x18(%rcx)`) and takes
+// its inline path only when it is zero; otherwise it calls device slot 17. In this layer that
+// offset is the low byte of `Object::iid` (the pointer to this GUID), so the GUID is aligned to
+// 256 bytes: the low byte is then always 0 and the path does not depend on where the linker
+// happens to place the constant. (Boots before 2026-11-28 relied on that luck.)
+alignas(256) constexpr rt::Guid kDeviceIid = rt::guid("5405c344-d457-444e-b4dd-2366e45aee39");
 constexpr rt::Guid kCommandQueueIid = rt::guid("0ec870a6-5d7e-4c22-8cfc-5baae07616ed");
 constexpr HRESULT kFail = static_cast<HRESULT>(0x80004005);
 
