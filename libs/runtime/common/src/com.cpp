@@ -58,6 +58,12 @@ HRESULT query_interface(const Object* self, const void* iid, void** out) {
     l.str(known ? " -> self" : " -> E_NOINTERFACE").emit();
     if (!known)
         return kNoInterface;
+    // A successful query hands out a reference (COM rule): through the object's own AddRef, so
+    // heap objects with real counts (their slot 1) stay alive until the queried pointer is
+    // released too; static objects keep the counting-free add_ref below. Regression:
+    // tests/fixtures/runtime/xg/xg_test.c x3 (Release(original) returned 0 and freed the object).
+    using AddRef = uint32_t (*)(Object*);
+    reinterpret_cast<AddRef>(self->vtable[1])(const_cast<Object*>(self));
     *out = const_cast<Object*>(self);
     return kOk;
 }

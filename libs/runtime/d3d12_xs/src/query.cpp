@@ -111,13 +111,13 @@ HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, vo
         b.destroy_query_pool(b.device, pool, nullptr);
         return kOutOfMemory;
     }
-    if (g_vt_query_heap[0] == nullptr) {
-        init_vtable(g_vt_query_heap);
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_query_heap, &once, [](void**) {
         g_vt_query_heap[1] = reinterpret_cast<void*>(&query_heap_add_ref);
         g_vt_query_heap[2] = reinterpret_cast<void*>(&query_heap_release);
         g_vt_query_heap[6] = reinterpret_cast<void*>(&object_set_name);
         g_vt_query_heap[7] = reinterpret_cast<void*>(&query_heap_get_device);
-    }
+    });
     *q = QueryHeap{{g_vt_query_heap, "d3d12_xs.dll", "ID3D12QueryHeap", &kQueryHeapIid},
                    1,
                    type,

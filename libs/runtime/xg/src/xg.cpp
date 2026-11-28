@@ -182,12 +182,12 @@ HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
     auto* c = static_cast<Computer*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Computer)));
     if (c == nullptr)
         return kOutOfMemory;
-    if (g_vt_computer[0] == nullptr) {
-        rt::com::init_vtable(g_vt_computer);
+    static constinit uint32_t once = 0;
+    rt::com::init_vtable_once(g_vt_computer, &once, [](void**) {
         g_vt_computer[1] = reinterpret_cast<void*>(&computer_add_ref);
         g_vt_computer[2] = reinterpret_cast<void*>(&computer_release);
         g_vt_computer[8] = reinterpret_cast<void*>(&computer_copy_into_subresource);
-    }
+    });
     *c = Computer{{g_vt_computer, "xg_xs.dll", "XGTextureAddressComputer", &kComputerIid}, 1, shape};
     *out = c;
     return kOk;

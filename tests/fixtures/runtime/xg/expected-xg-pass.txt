@@ -1,0 +1,7 @@
+x1 computer created observed=1 expected=1 ok
+x2 QueryInterface(IUnknown) -> same object observed=1 expected=1 ok
+x3 Release(original) leaves the queried reference observed=1 expected=1 ok
+x4 AddRef(queried) observed=2 expected=2 ok
+x5 last Release frees observed=0 expected=0 ok
+x6 multisampled texture refused (E_INVALIDARG) observed=1 expected=1 ok
+result PASS
