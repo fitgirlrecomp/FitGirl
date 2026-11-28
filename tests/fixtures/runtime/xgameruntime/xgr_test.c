@@ -50,6 +50,10 @@ typedef int (*strbuf_used_fn)(object*, unsigned long long, char*, unsigned long 
 typedef unsigned char (*bool_fn)(object*);
 typedef int (*monitor_fn)(object*, const char*, unsigned, void*, unsigned, void*, void**);
 typedef struct { unsigned long long total, installed, launch; unsigned char launched, completed; } progress_t;
+typedef int (*register_fn)(object*, void*, void*, void (*)(void*, void*), u64*);
+typedef unsigned char (*unregister_fn)(object*, void*, u64, unsigned char);
+typedef void (*close_monitor_fn)(object*, void*);
+static void changed(void* context, void* monitor) { (void)context; (void)monitor; }
 typedef void (*progress_fn)(object*, void*, progress_t*);
 static int streq(const char* a, const char* b) { while (*a && *a == *b) a++, b++; return *a == *b; }
 
@@ -104,6 +108,25 @@ void start(void) {
         progress_t pr = {0};
         if (mon) ((progress_fn)pkg->vtable[7])(pkg, mon, &pr);
         pass &= ok("p5 installation complete, bytes counted", pr.completed && pr.launched && pr.total != 0 && pr.total == pr.installed);
+        void* other = 0;
+        monitor_fn create = (monitor_fn)pkg->vtable[5];
+        register_fn reg = (register_fn)pkg->vtable[9];
+        unregister_fn unreg = (unregister_fn)pkg->vtable[10];
+        close_monitor_fn close = (close_monitor_fn)pkg->vtable[6];
+        u64 token = 0;
+        if (!mon || create(pkg, ident, 0, 0, 5000, 0, &other) || reg(pkg, mon, 0, changed, &token))
+            finish(0, 0);
+        pass &= ok("p5 another monitor cannot unregister this token", !unreg(pkg, other, token, 1));
+        pass &= ok("p5 owner unregisters exactly once", unreg(pkg, mon, token, 1) && !unreg(pkg, mon, token, 1));
+        close(pkg, mon);
+        close(pkg, other);
+        int reclaimed = 1;
+        for (unsigned i = 0; i < 65; ++i) {
+            if (create(pkg, ident, 0, 0, 5000, 0, &mon)) finish(0, 0);
+            reclaimed &= reg(pkg, mon, 0, changed, &token) == 0;
+            close(pkg, mon);
+        }
+        pass &= ok("p5 close reclaims notification registrations", reclaimed);
     }
     object* st = 0;
     char path[64] = {0};

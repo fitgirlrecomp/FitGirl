@@ -1,0 +1,75 @@
+// Private ABI and ownership shared by XCRDAPI's heap-backed COM objects.
+#pragma once
+
+#include <rt/com.hpp>
+
+extern "C" {
+__declspec(dllimport) void* GetProcessHeap();
+__declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+__declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+__declspec(dllimport) void AcquireSRWLockExclusive(void**);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void**);
+__declspec(dllimport) rt::BOOL SleepConditionVariableSRW(void**, void**, rt::DWORD, rt::DWORD);
+__declspec(dllimport) void WakeAllConditionVariable(void**);
+}
+
+namespace ds {
+using namespace rt::com;
+
+template <class T>
+uint32_t add_ref(T* obj) {
+    return __atomic_add_fetch(&obj->refs, 1, __ATOMIC_RELAXED);
+}
+
+template <class T>
+HRESULT query(T* obj, const void* iid, void** out) {
+    if (!out)
+        return kPointer;
+    *out = nullptr;
+    if (!iid || !(rt::same(iid, rt::kIUnknown) || rt::same(iid, *obj->header.iid)))
+        return kNoInterface;
+    add_ref(obj);
+    *out = obj;
+    return kOk;
+}
+
+struct File {
+    Object header;
+    void* handle;
+    uint32_t refs;
+    void* lock;
+    void* drained;
+    uint32_t outstanding;
+    bool closing;
+};
+bool begin_file_io(File* file);
+void end_file_io(File* file);
+uint32_t file_release(File* file);
+
+HRESULT from_win32(rt::DWORD error);
+extern void* g_vt_file[kSlots];
+extern uint32_t g_staging_bytes;
+bool register_storage_object(bool needs_staging);
+void unregister_storage_object();
+void setup_queues(void** factory);
+
+struct Request {
+    uint64_t options;
+    void* destination;
+    uint64_t destination_page_offset;
+    uint32_t destination_size;
+    void* source;
+    uint64_t offset;
+    uint32_t source_size;
+    uint32_t intermediate_size;
+    uint64_t tag;
+    const char* name;
+};
+static_assert(sizeof(Request) == 72 && offsetof(Request, source) == 32 &&
+              offsetof(Request, tag) == 56);
+
+constexpr uint64_t kMemory = 1ull << 22;
+constexpr HRESULT kUnsupported = static_cast<HRESULT>(0x80070032);
+HRESULT execute(const Request& request, bool memory_queue);
+
+} // namespace ds
