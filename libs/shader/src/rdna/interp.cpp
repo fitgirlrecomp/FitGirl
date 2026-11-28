@@ -65,9 +65,9 @@ struct Ctx {
         if (code == op::kScc)
             return w.scc ? 1 : 0;
         if (code == op::kVccz)
-            return w.s[op::kVccLo] == 0 ? 1 : 0;
+            return w.mask(op::kVccLo) == 0 ? 1 : 0;
         if (code == op::kExecz)
-            return w.s[op::kExecLo] == 0 ? 1 : 0;
+            return w.exec() == 0 ? 1 : 0;
         fail("unsupported scalar operand " + std::to_string(code));
         return 0;
     }
@@ -96,6 +96,7 @@ struct Ctx {
             fail("scalar write to operand " + std::to_string(code));
     }
     bool active(unsigned lane) const { return (w.exec() >> lane) & 1; }
+    unsigned lanes() const { return w.lanes; }
 };
 
 enum class K {
@@ -139,6 +140,23 @@ enum class K {
     s_cmp_le_i32,
     s_cmp_gt_i32,
     s_cmp_ge_i32,
+    s_and_b64,
+    s_or_b64,
+    s_xor_b64,
+    s_andn2_b64,
+    s_orn2_b64,
+    s_not_b64,
+    s_cselect_b64,
+    s_and_saveexec_b64,
+    s_or_saveexec_b64,
+    s_andn2_saveexec_b64,
+    s_wqm_b32,
+    s_wqm_b64,
+    s_bcnt1_i32_b32,
+    s_bcnt1_i32_b64,
+    s_cmp_eq_u64,
+    s_cmp_lg_u64,
+    v_readlane_b32,
     s_endpgm,
     s_branch,
     s_cbranch_scc0,
@@ -253,6 +271,23 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(s_cbranch_vccnz);
         S(s_cbranch_execz);
         S(s_cbranch_execnz);
+        S(s_and_b64);
+        S(s_or_b64);
+        S(s_xor_b64);
+        S(s_andn2_b64);
+        S(s_orn2_b64);
+        S(s_not_b64);
+        S(s_cselect_b64);
+        S(s_and_saveexec_b64);
+        S(s_or_saveexec_b64);
+        S(s_andn2_saveexec_b64);
+        S(s_wqm_b32);
+        S(s_wqm_b64);
+        S(s_bcnt1_i32_b32);
+        S(s_bcnt1_i32_b64);
+        S(s_cmp_eq_u64);
+        S(s_cmp_lg_u64);
+        S(v_readlane_b32);
         S(v_mov_b32);
         S(v_not_b32);
         S(v_cvt_f32_u32);
@@ -598,17 +633,106 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             branch(wave.scc);
             break;
         case K::s_cbranch_vccz:
-            branch(wave.s[op::kVccLo] == 0);
+            branch(wave.mask(op::kVccLo) == 0);
             break;
         case K::s_cbranch_vccnz:
-            branch(wave.s[op::kVccLo] != 0);
+            branch(wave.mask(op::kVccLo) != 0);
             break;
         case K::s_cbranch_execz:
-            branch(wave.s[op::kExecLo] == 0);
+            branch(wave.exec() == 0);
             break;
         case K::s_cbranch_execnz:
-            branch(wave.s[op::kExecLo] != 0);
+            branch(wave.exec() != 0);
             break;
+        case K::s_and_b64:
+        case K::s_or_b64:
+        case K::s_xor_b64:
+        case K::s_andn2_b64:
+        case K::s_orn2_b64:
+        case K::s_cselect_b64:
+        case K::s_cmp_eq_u64:
+        case K::s_cmp_lg_u64: {
+            const uint64_t x = c.sread64(in.src[0]), y = c.sread64(in.src[1]);
+            uint64_t r = 0;
+            switch (e.k) {
+            case K::s_and_b64:
+                r = x & y;
+                break;
+            case K::s_or_b64:
+                r = x | y;
+                break;
+            case K::s_xor_b64:
+                r = x ^ y;
+                break;
+            case K::s_andn2_b64:
+                r = x & ~y;
+                break;
+            case K::s_orn2_b64:
+                r = x | ~y;
+                break;
+            case K::s_cselect_b64:
+                r = wave.scc ? x : y;
+                break;
+            case K::s_cmp_eq_u64:
+                wave.scc = x == y;
+                break;
+            default:
+                wave.scc = x != y;
+                break;
+            }
+            if (e.k == K::s_cmp_eq_u64 || e.k == K::s_cmp_lg_u64)
+                break;
+            c.swrite(d, static_cast<uint32_t>(r));
+            c.swrite(static_cast<uint16_t>(d + 1), static_cast<uint32_t>(r >> 32));
+            if (e.k != K::s_cselect_b64)
+                wave.scc = r != 0;
+            break;
+        }
+        case K::s_not_b64:
+        case K::s_wqm_b64:
+        case K::s_wqm_b32:
+        case K::s_bcnt1_i32_b32:
+        case K::s_bcnt1_i32_b64: {
+            const bool wide =
+                e.k == K::s_not_b64 || e.k == K::s_wqm_b64 || e.k == K::s_bcnt1_i32_b64;
+            const uint64_t x = wide ? c.sread64(in.src[0]) : a;
+            uint64_t r = 0;
+            if (e.k == K::s_not_b64) {
+                r = ~x;
+            } else if (e.k == K::s_wqm_b64 ||
+                       e.k == K::s_wqm_b32) { // a quad with any lane set: all 4
+                for (unsigned q = 0; q < (wide ? 64u : 32u); q += 4)
+                    if ((x >> q) & 0xf)
+                        r |= uint64_t{0xf} << q;
+            } else {
+                r = static_cast<uint64_t>(std::popcount(x));
+            }
+            c.swrite(d, static_cast<uint32_t>(r));
+            if (e.k == K::s_not_b64 || e.k == K::s_wqm_b64)
+                c.swrite(static_cast<uint16_t>(d + 1), static_cast<uint32_t>(r >> 32));
+            wave.scc = r != 0;
+            break;
+        }
+        case K::s_and_saveexec_b64:
+        case K::s_or_saveexec_b64:
+        case K::s_andn2_saveexec_b64: {
+            const uint64_t x = c.sread64(in.src[0]);
+            const uint64_t old = wave.s[op::kExecLo] | (uint64_t{wave.s[op::kExecHi]} << 32);
+            const uint64_t ex = e.k == K::s_and_saveexec_b64  ? (x & old)
+                                : e.k == K::s_or_saveexec_b64 ? (x | old)
+                                                              : (x & ~old);
+            c.swrite(d, static_cast<uint32_t>(old));
+            c.swrite(static_cast<uint16_t>(d + 1), static_cast<uint32_t>(old >> 32));
+            wave.s[op::kExecLo] = static_cast<uint32_t>(ex);
+            wave.s[op::kExecHi] = static_cast<uint32_t>(ex >> 32);
+            wave.scc = ex != 0;
+            break;
+        }
+        case K::v_readlane_b32: { // VOP3: scalar destination in the vdst field, lane from src1
+            const unsigned lane = c.sread(in.src[1]) & (wave.lanes - 1);
+            c.swrite(static_cast<uint16_t>(d - op::kVgpr), c.read(in.src[0], lane));
+            break;
+        }
         case K::s_load:
         case K::s_buffer_load: {
             uint64_t addr = 0;
@@ -633,7 +757,7 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
         }
         case K::global_load:
         case K::global_store: {
-            for (unsigned lane = 0; lane < Wave::kLanes; ++lane) {
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
                 if (!c.active(lane))
                     continue;
                 uint64_t addr = 0;
@@ -664,42 +788,44 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             break;
         }
         case K::v_cmp: {
-            uint32_t mask = 0;
-            for (unsigned lane = 0; lane < Wave::kLanes; ++lane)
+            uint64_t mask = 0;
+            for (unsigned lane = 0; lane < wave.lanes; ++lane)
                 if (c.active(lane) && compare(e.n, fmod_src(in, 0, c.read(in.src[0], lane)),
                                               fmod_src(in, 1, c.read(in.src[1], lane))))
-                    mask |= 1u << lane;
+                    mask |= uint64_t{1} << lane;
             if (e.n & 32) // v_cmpx: EXEC (gfx10: and no other destination)
-                wave.s[op::kExecLo] = mask;
+                wave.set_mask(op::kExecLo, mask);
             else
-                c.swrite(in.format == Format::vop3 ? d : op::kVccLo, mask);
+                wave.set_mask(in.format == Format::vop3 ? d : op::kVccLo, mask);
             break;
         }
         case K::v_add_co_u32:
         case K::v_add_co_ci_u32: {
-            uint32_t carry_out = 0;
+            uint64_t carry_out = 0;
             const uint16_t sd = in.format == Format::vop3 ? in.sdst : op::kVccLo;
-            const uint32_t carry_in =
+            const uint16_t cin_code = in.format == Format::vop3 ? in.src[2] : op::kVccLo;
+            const uint64_t carry_in =
                 e.k == K::v_add_co_ci_u32
-                    ? c.sread(in.format == Format::vop3 ? in.src[2] : op::kVccLo)
+                    ? (cin_code < 128 ? wave.mask(cin_code) : c.sread(cin_code))
                     : 0;
-            for (unsigned lane = 0; lane < Wave::kLanes; ++lane) {
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
                 if (!c.active(lane))
                     continue;
                 const uint64_t r = uint64_t{c.read(in.src[0], lane)} + c.read(in.src[1], lane) +
                                    ((carry_in >> lane) & 1);
                 wave.v[d - op::kVgpr][lane] = static_cast<uint32_t>(r);
-                carry_out |= static_cast<uint32_t>(r >> 32) << lane;
+                carry_out |= (r >> 32) << lane;
             }
-            c.swrite(sd, carry_out);
+            wave.set_mask(sd, carry_out);
             break;
         }
         default: { // per-lane VALU writing a VGPR
             if (d < op::kVgpr)
                 return err(std::string("VALU destination is not a VGPR: ") + in.name);
-            const uint32_t vcc = c.sread(
-                in.format == Format::vop3 && e.k == K::v_cndmask_b32 ? in.src[2] : op::kVccLo);
-            for (unsigned lane = 0; lane < Wave::kLanes; ++lane) {
+            const uint16_t vcc_code =
+                in.format == Format::vop3 && e.k == K::v_cndmask_b32 ? in.src[2] : op::kVccLo;
+            const uint64_t vcc = vcc_code < 128 ? wave.mask(vcc_code) : c.sread(vcc_code);
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
                 if (!c.active(lane))
                     continue;
                 const uint32_t x = c.read(in.src[0], lane);

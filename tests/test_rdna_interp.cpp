@@ -48,13 +48,13 @@ Wave fresh() {
     w.s[0] = static_cast<uint32_t>(kBase);
     w.s[1] = static_cast<uint32_t>(kBase >> 32);
     w.s[op::kExecLo] = 0xffffffffu;
-    for (unsigned l = 0; l < Wave::kLanes; ++l)
+    for (unsigned l = 0; l < w.lanes; ++l)
         w.v[0][l] = l;
     return w;
 }
 
-std::optional<std::vector<Inst>> program(const char* text) {
-    auto words = rdna_test::assemble(text);
+std::optional<std::vector<Inst>> program(const char* text, bool wave64 = false) {
+    auto words = rdna_test::assemble(text, wave64);
     if (!words)
         return std::nullopt;
     auto d = decode(*words);
@@ -111,6 +111,29 @@ TEST_CASE("rdna interp: scalar and global loads, floats with VOP3 modifiers, cnd
         std::memcpy(&z, &bits, 4);
         CHECK(z == 0.0f); // clamp(-x + |x|) = 0 for x >= 0
     }
+}
+
+TEST_CASE("rdna interp: wave64 masks, saveexec_b64, readlane from the upper half, wqm, bcnt") {
+    auto p = program(program_text("wave64.s").c_str(), true);
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Buffer buf{std::vector<uint8_t>(512, 0xcd)};
+    Wave w = fresh();
+    w.lanes = 64;
+    w.s[op::kExecHi] = 0xffffffffu;
+    for (unsigned l = 0; l < 64; ++l)
+        w.v[0][l] = l;
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    for (unsigned l = 0; l < 64; ++l)
+        CHECK(buf.dword(l) == (l < 40 ? l * 5 : 1000u));
+    CHECK(buf.dword(64) == 180u);
+    CHECK(buf.dword(65) == 20u);
+    CHECK(buf.dword(66) == 40u);
+    CHECK(buf.dword(67) == 0x00000f0fu);
+    CHECK(buf.dword(68) == 0x000000ffu); // 0x12: bits 1 and 4, quads 0 and 1
 }
 
 TEST_CASE("rdna interp: unsupported instructions stop with their name") {

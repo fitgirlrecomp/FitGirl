@@ -26,11 +26,22 @@ struct Memory {
 };
 
 struct Wave {
-    static constexpr unsigned kLanes = 32;
+    static constexpr unsigned kMaxLanes = 64;
+    unsigned lanes = 32;           // wave size: 32 or 64 (EXEC and VCC are then SGPR pairs)
     std::array<uint32_t, 128> s{}; // operand codes 0..127: SGPRs, VCC_LO/HI, M0, EXEC_LO/HI
     bool scc = false;
-    std::array<std::array<uint32_t, kLanes>, 256> v{};
-    uint32_t exec() const { return s[op::kExecLo]; }
+    std::array<std::array<uint32_t, kMaxLanes>, 256> v{};
+    // A lane mask held at `code` (an SGPR pair in wave64).
+    uint64_t mask(uint16_t code) const {
+        return s[code] | (lanes == 64 && code < 127 ? uint64_t{s[code + 1]} << 32 : 0);
+    }
+    void set_mask(uint16_t code, uint64_t m) {
+        if (code < 128 && code != op::kNull)
+            s[code] = static_cast<uint32_t>(m);
+        if (lanes == 64 && code < 127 && code != op::kNull)
+            s[code + 1] = static_cast<uint32_t>(m >> 32);
+    }
+    uint64_t exec() const { return mask(op::kExecLo); }
 };
 
 struct RunError {
