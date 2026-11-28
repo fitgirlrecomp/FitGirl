@@ -40,6 +40,7 @@ target_link_libraries(harness_tests PRIVATE harness_common topology_core inspect
                       harness_loader harness_options xmem_headers runtime_common_headers shader_container
                       ${HARNESS_DOCTEST})
 target_compile_definitions(harness_tests PRIVATE
+    RDNA_PROGRAMS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/gpu/rdna_exec"
     HARNESS_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
     HARNESS_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/tmp"
     HARNESS_PE_FIXTURES="${HARNESS_PE_FIXTURE_DIR}")
@@ -89,6 +90,7 @@ set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RE
 
 # T4: null descriptors read zero (ADR-0001), under the validation layer with controls.
 add_subdirectory(gpu/null_descriptor)
+add_subdirectory(gpu/rdna_exec)
 
 # Shader translation over a corpus of dumped title shaders (outside the repository; set
 # HARNESS_SHADER_CORPUS_DIR to a directory of .bin files and HARNESS_SHADER_CORPUS_EXPECT to the

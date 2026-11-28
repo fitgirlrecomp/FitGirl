@@ -4,6 +4,9 @@
 #include <doctest/doctest.h>
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 #include "../libs/shader/src/rdna/interp.hpp"
@@ -61,34 +64,15 @@ std::optional<std::vector<Inst>> program(const char* text) {
 
 } // namespace
 
-// Shared with tests/gpu/rdna_exec (same text): out[lane] = lane < 16 ? lane * 3 + 7 : 100, then
-// out[32] = sum of 1..10 computed by a scalar loop.
-extern const char kRdnaExecProgram[];
-const char kRdnaExecProgram[] = R"(
-  v_mov_b32 v1, 100
-  v_cmp_gt_u32 vcc_lo, 16, v0
-  s_and_saveexec_b32 s4, vcc_lo
-  v_mul_u32_u24 v1, v0, 3
-  v_add_nc_u32 v1, 7, v1
-  s_mov_b32 exec_lo, s4
-  v_lshlrev_b32 v2, 2, v0
-  global_store_dword v2, v1, s[0:1]
-  s_mov_b32 s5, 0
-  s_mov_b32 s6, 1
-loop:
-  s_add_u32 s5, s5, s6
-  s_add_u32 s6, s6, 1
-  s_cmp_le_u32 s6, 10
-  s_cbranch_scc1 loop
-  v_mov_b32 v3, s5
-  v_mov_b32 v4, 0
-  s_mov_b32 exec_lo, 1
-  global_store_dword v4, v3, s[0:1] offset:128
-  s_endpgm
-)";
+// Programs shared with the GPU execution test (tests/gpu/rdna_exec/*.s).
+std::string program_text(const char* file) {
+    std::ifstream f(std::string(RDNA_PROGRAMS_DIR) + "/" + file);
+    REQUIRE_MESSAGE(f.good(), "program not found: " << file);
+    return std::string((std::istreambuf_iterator<char>(f)), {});
+}
 
 TEST_CASE("rdna interp: EXEC masking, lane compare, scalar loop, global stores") {
-    auto p = program(kRdnaExecProgram);
+    auto p = program(program_text("exec_mask.s").c_str());
     if (!p) {
         MESSAGE("llvm-mc-19 not available: skipped");
         return;
@@ -104,23 +88,7 @@ TEST_CASE("rdna interp: EXEC masking, lane compare, scalar loop, global stores")
 }
 
 TEST_CASE("rdna interp: scalar and global loads, floats with VOP3 modifiers, cndmask") {
-    auto p = program(R"(
-  s_load_dwordx2 s[2:3], s[0:1], 0x0
-  s_waitcnt lgkmcnt(0)
-  v_lshlrev_b32 v1, 2, v0
-  global_load_dword v2, v1, s[2:3]
-  s_waitcnt vmcnt(0)
-  v_cvt_f32_u32 v3, v2
-  v_mul_f32 v3, 0.5, v3
-  v_add_f32_e64 v4, -v3, |v3| clamp
-  v_cmp_lt_f32 vcc_lo, 4.0, v3
-  v_cndmask_b32 v5, 0, v3, vcc_lo
-  v_cvt_u32_f32 v5, v5
-  v_add_nc_u32 v1, 0x80, v1
-  global_store_dword v1, v5, s[2:3]
-  global_store_dword v1, v4, s[2:3] offset:128
-  s_endpgm
-)");
+    auto p = program(program_text("loads_floats.s").c_str());
     if (!p) {
         MESSAGE("llvm-mc-19 not available: skipped");
         return;
@@ -156,4 +124,45 @@ TEST_CASE("rdna interp: unsupported instructions stop with their name") {
     auto r = run(*p, w, buf.memory());
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().message.find("v_sin_f32") != std::string::npos);
+}
+
+#include <filesystem>
+#include <fstream>
+
+#include "../libs/shader/src/rdna/translate.hpp"
+
+TEST_CASE("rdna translate: the shared program translates to valid SPIR-V (spirv-val, Vulkan 1.2)") {
+    auto p = program(program_text("exec_mask.s").c_str());
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    ComputeOptions o;
+    o.user_sgprs = 2;
+    auto spv = translate_compute(*p, o);
+    REQUIRE_MESSAGE(spv.has_value(), (spv ? "" : spv.error()));
+    namespace fs = std::filesystem;
+    const fs::path f = fs::temp_directory_path() / ("rdna-" + std::to_string(::getpid()) + ".spv");
+    {
+        std::ofstream o2(f, std::ios::binary);
+        o2.write(reinterpret_cast<const char*>(spv->data()),
+                 static_cast<std::streamsize>(spv->size() * 4));
+    }
+    const std::vector<std::string> argv{"spirv-val", "--target-env", "vulkan1.2", f.string()};
+    auto r = harness::process::run_capture(argv, std::chrono::seconds(60));
+    fs::remove(f);
+    if (!r) {
+        MESSAGE("spirv-val not available: skipped");
+        return;
+    }
+    CHECK_MESSAGE(r->exit_code == 0, r->out);
+}
+
+TEST_CASE("rdna translate: unsupported instructions fail translation with their name") {
+    auto p = program("v_sin_f32 v1, v0\ns_endpgm\n");
+    if (!p)
+        return;
+    auto spv = translate_compute(*p, ComputeOptions{});
+    REQUIRE_FALSE(spv.has_value());
+    CHECK(spv.error().find("v_sin_f32") != std::string::npos);
 }

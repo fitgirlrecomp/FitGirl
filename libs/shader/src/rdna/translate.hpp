@@ -1,0 +1,40 @@
+// RDNA2 (wave32) -> SPIR-V translator, compute stage: the second stage of the RDNA2 frontend.
+//
+// Model (faithful by construction, optimisation later):
+//  - one invocation per lane, one subgroup per wave: requires subgroup size 32 with full
+//    subgroups (NVIDIA: always; elsewhere VK_EXT_subgroup_size_control) and a workgroup size that
+//    is a multiple of 32;
+//  - every register used is a Function variable (SGPRs, VCC, M0, EXEC, SCC, VGPRs); scalar
+//    registers hold the same value in every invocation of a subgroup;
+//  - RDNA2 branches are scalar (uniform), so control flow is a dispatcher loop over the program
+//    counter (loop { switch (pc) { case block: ... } }) that every invocation of a subgroup runs
+//    in lockstep; subgroup operations (ballot for lane masks) therefore always see the whole wave;
+//  - EXEC is per-lane predication: VGPR writes select the old value for inactive lanes, memory
+//    accesses sit in a structured if on the lane's EXEC bit;
+//  - memory: 64-bit addresses used as PhysicalStorageBuffer pointers (identity: device
+//    addresses; guest-VA translation through the d3d12_xs VA table is a later option).
+// Initial state: s[0 .. user_sgprs) from push constants (32-bit words), the workgroup id in the
+// SGPRs named by tgid_sgpr (if >= 0), v0 = local invocation index, EXEC = all lanes, others 0.
+// Instructions outside the supported subset fail translation with their name.
+#pragma once
+
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "decode.hpp"
+
+namespace shader::rdna {
+
+struct ComputeOptions {
+    uint32_t user_sgprs = 0;             // push constant words copied to s0..
+    int tgid_sgpr[3] = {-1, -1, -1};     // SGPR receiving WorkgroupId.x/y/z
+    uint32_t local_size[3] = {32, 1, 1}; // product: a multiple of 32
+};
+
+std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
+                                                                    const ComputeOptions& options);
+
+} // namespace shader::rdna
