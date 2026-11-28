@@ -1,0 +1,853 @@
+// RDNA2 CPU reference interpreter (interp.hpp). Semantics from AMD's RDNA2 ISA guide
+// (instruction descriptions, chapters 4-12); wave32.
+#include "interp.hpp"
+
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <string_view>
+#include <unordered_map>
+
+namespace shader::rdna {
+namespace {
+
+float f(uint32_t u) {
+    return std::bit_cast<float>(u);
+}
+uint32_t u(float x) {
+    return std::bit_cast<uint32_t>(x);
+}
+
+// Inline constants and special operands (not SGPR / VGPR / literal).
+bool constant(uint16_t code, uint32_t* out) {
+    if (code == op::kZero) {
+        *out = 0;
+        return true;
+    }
+    if (code >= 129 && code <= 192) {
+        *out = code - 128;
+        return true;
+    }
+    if (code >= 193 && code <= 208) {
+        *out = static_cast<uint32_t>(192 - static_cast<int>(code));
+        return true;
+    }
+    static constexpr uint32_t kFloats[9] = {0x3f000000, 0xbf000000, 0x3f800000,
+                                            0xbf800000, 0x40000000, 0xc0000000,
+                                            0x40800000, 0xc0800000, 0x3e22f983};
+    if (code >= 240 && code <= 248) {
+        *out = kFloats[code - 240];
+        return true;
+    }
+    return false;
+}
+
+struct Ctx {
+    Wave& w;
+    const Memory& mem;
+    const Inst* in;
+    std::string error;
+
+    bool fail(const std::string& m) {
+        if (error.empty())
+            error = m;
+        return false;
+    }
+    // Scalar read of an operand (SGPR, special, constant, literal). VGPR: error.
+    uint32_t sread(uint16_t code) {
+        uint32_t c = 0;
+        if (code < 128)
+            return w.s[code];
+        if (constant(code, &c))
+            return c;
+        if (code == op::kLiteral)
+            return in->literal;
+        if (code == op::kScc)
+            return w.scc ? 1 : 0;
+        if (code == op::kVccz)
+            return w.s[op::kVccLo] == 0 ? 1 : 0;
+        if (code == op::kExecz)
+            return w.s[op::kExecLo] == 0 ? 1 : 0;
+        fail("unsupported scalar operand " + std::to_string(code));
+        return 0;
+    }
+    uint32_t read(uint16_t code, unsigned lane) {
+        if (code >= op::kVgpr)
+            return w.v[code - op::kVgpr][lane];
+        return sread(code);
+    }
+    uint64_t sread64(uint16_t code) {
+        if (code < 127)
+            return w.s[code] | (uint64_t{w.s[code + 1]} << 32);
+        uint32_t c = 0;
+        if (constant(code, &c)) // integer inline constants sign-extend; float ones: not supported
+            return code >= 240
+                       ? (fail("64-bit float inline constant"), 0)
+                       : static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(c)));
+        if (code == op::kLiteral)
+            return in->literal;
+        fail("unsupported 64-bit scalar operand");
+        return 0;
+    }
+    void swrite(uint16_t code, uint32_t v) {
+        if (code < 128 && code != op::kNull)
+            w.s[code] = v;
+        else if (code != op::kNull)
+            fail("scalar write to operand " + std::to_string(code));
+    }
+    bool active(unsigned lane) const { return (w.exec() >> lane) & 1; }
+};
+
+enum class K {
+    // scalar
+    s_mov_b32,
+    s_mov_b64,
+    s_movk_i32,
+    s_add_u32,
+    s_sub_u32,
+    s_add_i32,
+    s_sub_i32,
+    s_addc_u32,
+    s_and_b32,
+    s_or_b32,
+    s_xor_b32,
+    s_andn2_b32,
+    s_orn2_b32,
+    s_lshl_b32,
+    s_lshr_b32,
+    s_ashr_i32,
+    s_mul_i32,
+    s_min_u32,
+    s_max_u32,
+    s_min_i32,
+    s_max_i32,
+    s_cselect_b32,
+    s_bfm_b32,
+    s_not_b32,
+    s_and_saveexec_b32,
+    s_or_saveexec_b32,
+    s_andn2_saveexec_b32,
+    s_cmp_eq_u32,
+    s_cmp_lg_u32,
+    s_cmp_lt_u32,
+    s_cmp_le_u32,
+    s_cmp_gt_u32,
+    s_cmp_ge_u32,
+    s_cmp_eq_i32,
+    s_cmp_lg_i32,
+    s_cmp_lt_i32,
+    s_cmp_le_i32,
+    s_cmp_gt_i32,
+    s_cmp_ge_i32,
+    s_endpgm,
+    s_branch,
+    s_cbranch_scc0,
+    s_cbranch_scc1,
+    s_cbranch_vccz,
+    s_cbranch_vccnz,
+    s_cbranch_execz,
+    s_cbranch_execnz,
+    nop,
+    s_load,
+    s_buffer_load,
+    // vector
+    v_mov_b32,
+    v_not_b32,
+    v_cvt_f32_u32,
+    v_cvt_f32_i32,
+    v_cvt_u32_f32,
+    v_cvt_i32_f32,
+    v_readfirstlane_b32,
+    v_add_nc_u32,
+    v_sub_nc_u32,
+    v_subrev_nc_u32,
+    v_and_b32,
+    v_or_b32,
+    v_xor_b32,
+    v_lshlrev_b32,
+    v_lshrrev_b32,
+    v_ashrrev_i32,
+    v_add_f32,
+    v_sub_f32,
+    v_subrev_f32,
+    v_mul_f32,
+    v_min_f32,
+    v_max_f32,
+    v_min_u32,
+    v_max_u32,
+    v_min_i32,
+    v_max_i32,
+    v_mul_u32_u24,
+    v_cndmask_b32,
+    v_fmac_f32,
+    v_fma_f32,
+    v_lshl_add_u32,
+    v_add3_u32,
+    v_mul_lo_u32,
+    v_mad_u32_u24,
+    v_bfe_u32,
+    v_and_or_b32,
+    v_lshl_or_b32,
+    v_add_co_u32,
+    v_add_co_ci_u32,
+    v_cmp,
+    global_load,
+    global_store,
+};
+
+struct Entry {
+    K k;
+    unsigned n = 0; // dwords (loads/stores), compare kind
+};
+
+// Compare kinds: low 3 bits relation (0 lt, 1 eq, 2 le, 3 gt, 4 ne, 5 ge), bits 3-4 type
+// (0 u32, 1 i32, 2 f32), bit 5 cmpx.
+const std::unordered_map<std::string_view, Entry>& table() {
+    static const auto t = [] {
+        std::unordered_map<std::string_view, Entry> m;
+#define S(x) m[#x] = {K::x}
+        S(s_mov_b32);
+        S(s_mov_b64);
+        S(s_movk_i32);
+        S(s_add_u32);
+        S(s_sub_u32);
+        S(s_add_i32);
+        S(s_sub_i32);
+        S(s_addc_u32);
+        S(s_and_b32);
+        S(s_or_b32);
+        S(s_xor_b32);
+        S(s_andn2_b32);
+        S(s_orn2_b32);
+        S(s_lshl_b32);
+        S(s_lshr_b32);
+        S(s_ashr_i32);
+        S(s_mul_i32);
+        S(s_min_u32);
+        S(s_max_u32);
+        S(s_min_i32);
+        S(s_max_i32);
+        S(s_cselect_b32);
+        S(s_bfm_b32);
+        S(s_not_b32);
+        S(s_and_saveexec_b32);
+        S(s_or_saveexec_b32);
+        S(s_andn2_saveexec_b32);
+        S(s_cmp_eq_u32);
+        S(s_cmp_lg_u32);
+        S(s_cmp_lt_u32);
+        S(s_cmp_le_u32);
+        S(s_cmp_gt_u32);
+        S(s_cmp_ge_u32);
+        S(s_cmp_eq_i32);
+        S(s_cmp_lg_i32);
+        S(s_cmp_lt_i32);
+        S(s_cmp_le_i32);
+        S(s_cmp_gt_i32);
+        S(s_cmp_ge_i32);
+        S(s_endpgm);
+        S(s_branch);
+        S(s_cbranch_scc0);
+        S(s_cbranch_scc1);
+        S(s_cbranch_vccz);
+        S(s_cbranch_vccnz);
+        S(s_cbranch_execz);
+        S(s_cbranch_execnz);
+        S(v_mov_b32);
+        S(v_not_b32);
+        S(v_cvt_f32_u32);
+        S(v_cvt_f32_i32);
+        S(v_cvt_u32_f32);
+        S(v_cvt_i32_f32);
+        S(v_readfirstlane_b32);
+        S(v_add_nc_u32);
+        S(v_sub_nc_u32);
+        S(v_subrev_nc_u32);
+        S(v_and_b32);
+        S(v_or_b32);
+        S(v_xor_b32);
+        S(v_lshlrev_b32);
+        S(v_lshrrev_b32);
+        S(v_ashrrev_i32);
+        S(v_add_f32);
+        S(v_sub_f32);
+        S(v_subrev_f32);
+        S(v_mul_f32);
+        S(v_min_f32);
+        S(v_max_f32);
+        S(v_min_u32);
+        S(v_max_u32);
+        S(v_min_i32);
+        S(v_max_i32);
+        S(v_mul_u32_u24);
+        S(v_cndmask_b32);
+        S(v_fmac_f32);
+        S(v_fma_f32);
+        S(v_lshl_add_u32);
+        S(v_add3_u32);
+        S(v_mul_lo_u32);
+        S(v_mad_u32_u24);
+        S(v_bfe_u32);
+        S(v_and_or_b32);
+        S(v_lshl_or_b32);
+        S(v_add_co_u32);
+        S(v_add_co_ci_u32);
+#undef S
+        for (const char* n : {"s_nop", "s_waitcnt", "s_inst_prefetch", "s_clause", "v_nop",
+                              "s_waitcnt_vscnt", "s_waitcnt_vmcnt", "s_waitcnt_lgkmcnt",
+                              "s_waitcnt_expcnt", "s_dcache_inv", "s_code_end"})
+            m[n] = {K::nop};
+        static constexpr const char* kLoads[] = {"s_load_dword", "s_load_dwordx2", "s_load_dwordx4",
+                                                 "s_load_dwordx8", "s_load_dwordx16"};
+        static constexpr const char* kBufLoads[] = {
+            "s_buffer_load_dword", "s_buffer_load_dwordx2", "s_buffer_load_dwordx4",
+            "s_buffer_load_dwordx8", "s_buffer_load_dwordx16"};
+        for (unsigned i = 0; i < 5; ++i) {
+            m[kLoads[i]] = {K::s_load, 1u << i};
+            m[kBufLoads[i]] = {K::s_buffer_load, 1u << i};
+        }
+        static constexpr const char* kGl[] = {"global_load_dword", "global_load_dwordx2",
+                                              "global_load_dwordx3", "global_load_dwordx4"};
+        static constexpr const char* kGs[] = {"global_store_dword", "global_store_dwordx2",
+                                              "global_store_dwordx3", "global_store_dwordx4"};
+        for (unsigned i = 0; i < 4; ++i) {
+            m[kGl[i]] = {K::global_load, i + 1};
+            m[kGs[i]] = {K::global_store, i + 1};
+        }
+        // v_cmp(x)_<rel>_<type>
+        static constexpr const char* kRel[] = {"lt", "eq", "le", "gt", "ne", "ge"};
+        static constexpr const char* kType[] = {"u32", "i32", "f32"};
+        static std::vector<std::string> names; // owns the keys
+        names.reserve(64);
+        for (unsigned x = 0; x < 2; ++x)
+            for (unsigned r = 0; r < 6; ++r)
+                for (unsigned ty = 0; ty < 3; ++ty) {
+                    const char* rel =
+                        (ty == 2 && r == 4) ? "lg" : kRel[r]; // f32 "not equal": lg (ordered)
+                    names.push_back(std::string(x ? "v_cmpx_" : "v_cmp_") + rel + "_" + kType[ty]);
+                    m[names.back()] = {K::v_cmp, r | (ty << 3) | (x << 5)};
+                }
+        return m;
+    }();
+    return t;
+}
+
+bool compare(unsigned kind, uint32_t a, uint32_t b) {
+    const unsigned rel = kind & 7, ty = (kind >> 3) & 3;
+    auto rel_of = [&](auto x, auto y) {
+        switch (rel) {
+        case 0:
+            return x < y;
+        case 1:
+            return x == y;
+        case 2:
+            return x <= y;
+        case 3:
+            return x > y;
+        case 4:
+            return ty == 2 ? (x < y || x > y) : x != y; // f32 lg: ordered not-equal
+        default:
+            return x >= y;
+        }
+    };
+    if (ty == 0)
+        return rel_of(a, b);
+    if (ty == 1)
+        return rel_of(static_cast<int32_t>(a), static_cast<int32_t>(b));
+    return rel_of(f(a), f(b));
+}
+
+// VOP3 float source modifiers: abs then neg (bit per source).
+uint32_t fmod_src(const Inst& in, unsigned i, uint32_t x) {
+    if (in.format != Format::vop3)
+        return x;
+    if ((in.abs >> i) & 1)
+        x &= 0x7fffffffu;
+    if ((in.neg >> i) & 1)
+        x ^= 0x80000000u;
+    return x;
+}
+uint32_t fmod_dst(const Inst& in, uint32_t x) {
+    if (in.format != Format::vop3)
+        return x;
+    float r = f(x);
+    if (in.omod == 1)
+        r *= 2.0f;
+    else if (in.omod == 2)
+        r *= 4.0f;
+    else if (in.omod == 3)
+        r *= 0.5f;
+    if (in.clamp)
+        r = std::fmin(std::fmax(r, 0.0f), 1.0f);
+    return u(r);
+}
+
+} // namespace
+
+std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
+                                      const Memory& memory, uint64_t limit) {
+    std::unordered_map<uint32_t, size_t> at_offset;
+    for (size_t i = 0; i < program.size(); ++i)
+        at_offset[program[i].offset] = i;
+    RunStats stats;
+    size_t pc = 0;
+    const auto& tab = table();
+    while (true) {
+        if (pc >= program.size())
+            return std::unexpected(RunError{0, "ran past the end of the program"});
+        if (stats.executed++ >= limit)
+            return std::unexpected(RunError{program[pc].offset, "instruction limit reached"});
+        const Inst& in = program[pc];
+        Ctx c{wave, memory, &in, {}};
+        auto err = [&](const std::string& m) {
+            return std::unexpected(RunError{in.offset, m});
+        };
+        if (in.name == nullptr)
+            return err("unknown opcode");
+        const auto it = tab.find(in.name);
+        if (it == tab.end())
+            return err(std::string("not supported by the interpreter: ") + in.name);
+        if (in.dpp || in.sdwa)
+            return err(std::string("DPP / SDWA not supported: ") + in.name);
+        const Entry e = it->second;
+        size_t next = pc + 1;
+        auto branch = [&](bool taken) -> bool {
+            if (!taken)
+                return true;
+            const int64_t target = static_cast<int64_t>(in.offset) + 4 + int64_t{in.simm16} * 4;
+            const auto t = at_offset.find(static_cast<uint32_t>(target));
+            if (t == at_offset.end())
+                return c.fail("branch target is not an instruction");
+            next = t->second;
+            return true;
+        };
+        const uint16_t d = in.dst;
+        uint32_t a = 0, b = 0;
+        if (in.format == Format::sop2 || in.format == Format::sopc || in.format == Format::sop1) {
+            a = c.sread(in.src[0]);
+            if (in.format != Format::sop1)
+                b = c.sread(in.src[1]);
+        }
+        switch (e.k) {
+        case K::nop:
+            break;
+        case K::s_endpgm:
+            return stats;
+        case K::s_mov_b32:
+            c.swrite(d, a);
+            break;
+        case K::s_mov_b64: {
+            const uint64_t x = c.sread64(in.src[0]);
+            c.swrite(d, static_cast<uint32_t>(x));
+            c.swrite(d + 1, static_cast<uint32_t>(x >> 32));
+            break;
+        }
+        case K::s_movk_i32:
+            c.swrite(d, static_cast<uint32_t>(in.simm16));
+            break;
+        case K::s_add_u32: {
+            const uint64_t r = uint64_t{a} + b;
+            c.swrite(d, static_cast<uint32_t>(r));
+            wave.scc = r >> 32;
+            break;
+        }
+        case K::s_addc_u32: {
+            const uint64_t r = uint64_t{a} + b + (wave.scc ? 1 : 0);
+            c.swrite(d, static_cast<uint32_t>(r));
+            wave.scc = r >> 32;
+            break;
+        }
+        case K::s_sub_u32:
+            c.swrite(d, a - b);
+            wave.scc = b > a;
+            break;
+        case K::s_add_i32: {
+            const int64_t r = int64_t{static_cast<int32_t>(a)} + static_cast<int32_t>(b);
+            c.swrite(d, static_cast<uint32_t>(r));
+            wave.scc = r != static_cast<int32_t>(r);
+            break;
+        }
+        case K::s_sub_i32: {
+            const int64_t r = int64_t{static_cast<int32_t>(a)} - static_cast<int32_t>(b);
+            c.swrite(d, static_cast<uint32_t>(r));
+            wave.scc = r != static_cast<int32_t>(r);
+            break;
+        }
+        case K::s_and_b32:
+            c.swrite(d, a & b);
+            wave.scc = (a & b) != 0;
+            break;
+        case K::s_or_b32:
+            c.swrite(d, a | b);
+            wave.scc = (a | b) != 0;
+            break;
+        case K::s_xor_b32:
+            c.swrite(d, a ^ b);
+            wave.scc = (a ^ b) != 0;
+            break;
+        case K::s_andn2_b32:
+            c.swrite(d, a & ~b);
+            wave.scc = (a & ~b) != 0;
+            break;
+        case K::s_orn2_b32:
+            c.swrite(d, a | ~b);
+            wave.scc = (a | ~b) != 0;
+            break;
+        case K::s_lshl_b32: {
+            const uint32_t r = a << (b & 31);
+            c.swrite(d, r);
+            wave.scc = r != 0;
+            break;
+        }
+        case K::s_lshr_b32: {
+            const uint32_t r = a >> (b & 31);
+            c.swrite(d, r);
+            wave.scc = r != 0;
+            break;
+        }
+        case K::s_ashr_i32: {
+            const uint32_t r = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31));
+            c.swrite(d, r);
+            wave.scc = r != 0;
+            break;
+        }
+        case K::s_mul_i32:
+            c.swrite(d, a * b);
+            break;
+        case K::s_min_u32:
+            c.swrite(d, a < b ? a : b);
+            wave.scc = a < b;
+            break;
+        case K::s_max_u32:
+            c.swrite(d, a > b ? a : b);
+            wave.scc = a > b;
+            break;
+        case K::s_min_i32: {
+            const bool l = static_cast<int32_t>(a) < static_cast<int32_t>(b);
+            c.swrite(d, l ? a : b);
+            wave.scc = l;
+            break;
+        }
+        case K::s_max_i32: {
+            const bool g = static_cast<int32_t>(a) > static_cast<int32_t>(b);
+            c.swrite(d, g ? a : b);
+            wave.scc = g;
+            break;
+        }
+        case K::s_cselect_b32:
+            c.swrite(d, wave.scc ? a : b);
+            break;
+        case K::s_bfm_b32:
+            c.swrite(d, ((1u << (a & 31)) - 1) << (b & 31));
+            break;
+        case K::s_not_b32:
+            c.swrite(d, ~a);
+            wave.scc = ~a != 0;
+            break;
+        case K::s_and_saveexec_b32:
+        case K::s_or_saveexec_b32:
+        case K::s_andn2_saveexec_b32: {
+            const uint32_t old = wave.s[op::kExecLo];
+            const uint32_t ex = e.k == K::s_and_saveexec_b32  ? (a & old)
+                                : e.k == K::s_or_saveexec_b32 ? (a | old)
+                                                              : (a & ~old);
+            c.swrite(d, old);
+            wave.s[op::kExecLo] = ex;
+            wave.scc = ex != 0;
+            break;
+        }
+        case K::s_cmp_eq_u32:
+        case K::s_cmp_eq_i32:
+            wave.scc = a == b;
+            break;
+        case K::s_cmp_lg_u32:
+        case K::s_cmp_lg_i32:
+            wave.scc = a != b;
+            break;
+        case K::s_cmp_lt_u32:
+            wave.scc = a < b;
+            break;
+        case K::s_cmp_le_u32:
+            wave.scc = a <= b;
+            break;
+        case K::s_cmp_gt_u32:
+            wave.scc = a > b;
+            break;
+        case K::s_cmp_ge_u32:
+            wave.scc = a >= b;
+            break;
+        case K::s_cmp_lt_i32:
+            wave.scc = static_cast<int32_t>(a) < static_cast<int32_t>(b);
+            break;
+        case K::s_cmp_le_i32:
+            wave.scc = static_cast<int32_t>(a) <= static_cast<int32_t>(b);
+            break;
+        case K::s_cmp_gt_i32:
+            wave.scc = static_cast<int32_t>(a) > static_cast<int32_t>(b);
+            break;
+        case K::s_cmp_ge_i32:
+            wave.scc = static_cast<int32_t>(a) >= static_cast<int32_t>(b);
+            break;
+        case K::s_branch:
+            branch(true);
+            break;
+        case K::s_cbranch_scc0:
+            branch(!wave.scc);
+            break;
+        case K::s_cbranch_scc1:
+            branch(wave.scc);
+            break;
+        case K::s_cbranch_vccz:
+            branch(wave.s[op::kVccLo] == 0);
+            break;
+        case K::s_cbranch_vccnz:
+            branch(wave.s[op::kVccLo] != 0);
+            break;
+        case K::s_cbranch_execz:
+            branch(wave.s[op::kExecLo] == 0);
+            break;
+        case K::s_cbranch_execnz:
+            branch(wave.s[op::kExecLo] != 0);
+            break;
+        case K::s_load:
+        case K::s_buffer_load: {
+            uint64_t addr = 0;
+            uint64_t limit_bytes = ~0ull;
+            if (e.k == K::s_load) {
+                addr = wave.s[in.sbase] | (uint64_t{wave.s[in.sbase + 1]} << 32);
+            } else { // V#: base address 47:0, num_records in dword 2 (bytes when stride is 0)
+                addr = wave.s[in.sbase] | (uint64_t{wave.s[in.sbase + 1] & 0xffff} << 32);
+                limit_bytes = wave.s[in.sbase + 2];
+            }
+            uint64_t off = static_cast<uint64_t>(static_cast<int64_t>(in.mem_offset));
+            if (in.soffset != op::kNull)
+                off += c.sread(in.soffset);
+            for (unsigned i = 0; i < e.n; ++i) {
+                uint32_t v = 0;
+                const uint64_t o = off + 4ull * i;
+                if (o + 4 <= limit_bytes && !memory.read(addr + o, &v, 4))
+                    return err("scalar load out of memory");
+                c.swrite(static_cast<uint16_t>(in.sdata + i), o + 4 <= limit_bytes ? v : 0);
+            }
+            break;
+        }
+        case K::global_load:
+        case K::global_store: {
+            for (unsigned lane = 0; lane < Wave::kLanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                uint64_t addr = 0;
+                if (in.saddr != op::kNull && in.saddr != 0x7f) // saddr + 32-bit VGPR offset
+                    addr = (wave.s[in.saddr] | (uint64_t{wave.s[in.saddr + 1]} << 32)) +
+                           wave.v[in.vaddr][lane];
+                else
+                    addr = wave.v[in.vaddr][lane] | (uint64_t{wave.v[in.vaddr + 1][lane]} << 32);
+                addr += static_cast<uint64_t>(static_cast<int64_t>(in.mem_offset));
+                for (unsigned i = 0; i < e.n; ++i) {
+                    if (e.k == K::global_load) {
+                        uint32_t v = 0;
+                        if (!memory.read(addr + 4ull * i, &v, 4))
+                            return err("global load out of memory");
+                        wave.v[in.dst - op::kVgpr + i][lane] = v;
+                    } else if (!memory.write(addr + 4ull * i, &wave.v[in.vdata + i][lane], 4)) {
+                        return err("global store out of memory");
+                    }
+                }
+            }
+            break;
+        }
+        case K::v_readfirstlane_b32: {
+            const unsigned lane =
+                wave.exec() ? static_cast<unsigned>(std::countr_zero(wave.exec())) : 0u;
+            c.swrite(d >= op::kVgpr ? static_cast<uint16_t>(d - op::kVgpr) : d,
+                     c.read(in.src[0], lane));
+            break;
+        }
+        case K::v_cmp: {
+            uint32_t mask = 0;
+            for (unsigned lane = 0; lane < Wave::kLanes; ++lane)
+                if (c.active(lane) && compare(e.n, fmod_src(in, 0, c.read(in.src[0], lane)),
+                                              fmod_src(in, 1, c.read(in.src[1], lane))))
+                    mask |= 1u << lane;
+            if (e.n & 32) // v_cmpx: EXEC (gfx10: and no other destination)
+                wave.s[op::kExecLo] = mask;
+            else
+                c.swrite(in.format == Format::vop3 ? d : op::kVccLo, mask);
+            break;
+        }
+        case K::v_add_co_u32:
+        case K::v_add_co_ci_u32: {
+            uint32_t carry_out = 0;
+            const uint16_t sd = in.format == Format::vop3 ? in.sdst : op::kVccLo;
+            const uint32_t carry_in =
+                e.k == K::v_add_co_ci_u32
+                    ? c.sread(in.format == Format::vop3 ? in.src[2] : op::kVccLo)
+                    : 0;
+            for (unsigned lane = 0; lane < Wave::kLanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const uint64_t r = uint64_t{c.read(in.src[0], lane)} + c.read(in.src[1], lane) +
+                                   ((carry_in >> lane) & 1);
+                wave.v[d - op::kVgpr][lane] = static_cast<uint32_t>(r);
+                carry_out |= static_cast<uint32_t>(r >> 32) << lane;
+            }
+            c.swrite(sd, carry_out);
+            break;
+        }
+        default: { // per-lane VALU writing a VGPR
+            if (d < op::kVgpr)
+                return err(std::string("VALU destination is not a VGPR: ") + in.name);
+            const uint32_t vcc = c.sread(
+                in.format == Format::vop3 && e.k == K::v_cndmask_b32 ? in.src[2] : op::kVccLo);
+            for (unsigned lane = 0; lane < Wave::kLanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const uint32_t x = c.read(in.src[0], lane);
+                const uint32_t y = in.format == Format::vop1 ? 0 : c.read(in.src[1], lane);
+                const uint32_t z = in.format == Format::vop3 ? c.read(in.src[2], lane) : 0;
+                const float fx = f(fmod_src(in, 0, x)), fy = f(fmod_src(in, 1, y)),
+                            fz = f(fmod_src(in, 2, z));
+                uint32_t& out = wave.v[d - op::kVgpr][lane];
+                uint32_t r = 0;
+                bool is_float = false;
+                switch (e.k) {
+                case K::v_mov_b32:
+                    r = x;
+                    break;
+                case K::v_not_b32:
+                    r = ~x;
+                    break;
+                case K::v_cvt_f32_u32:
+                    r = u(static_cast<float>(x));
+                    is_float = true;
+                    break;
+                case K::v_cvt_f32_i32:
+                    r = u(static_cast<float>(static_cast<int32_t>(x)));
+                    is_float = true;
+                    break;
+                case K::v_cvt_u32_f32:
+                    r = fx != fx || fx <= 0   ? 0
+                        : fx >= 4294967296.0f ? 0xffffffffu
+                                              : static_cast<uint32_t>(fx);
+                    break;
+                case K::v_cvt_i32_f32:
+                    r = fx != fx               ? 0
+                        : fx >= 2147483648.0f  ? 0x7fffffff
+                        : fx <= -2147483648.0f ? 0x80000000u
+                                               : static_cast<uint32_t>(static_cast<int32_t>(fx));
+                    break;
+                case K::v_add_nc_u32:
+                    r = x + y;
+                    break;
+                case K::v_sub_nc_u32:
+                    r = x - y;
+                    break;
+                case K::v_subrev_nc_u32:
+                    r = y - x;
+                    break;
+                case K::v_and_b32:
+                    r = x & y;
+                    break;
+                case K::v_or_b32:
+                    r = x | y;
+                    break;
+                case K::v_xor_b32:
+                    r = x ^ y;
+                    break;
+                case K::v_lshlrev_b32:
+                    r = y << (x & 31);
+                    break;
+                case K::v_lshrrev_b32:
+                    r = y >> (x & 31);
+                    break;
+                case K::v_ashrrev_i32:
+                    r = static_cast<uint32_t>(static_cast<int32_t>(y) >> (x & 31));
+                    break;
+                case K::v_add_f32:
+                    r = u(fx + fy);
+                    is_float = true;
+                    break;
+                case K::v_sub_f32:
+                    r = u(fx - fy);
+                    is_float = true;
+                    break;
+                case K::v_subrev_f32:
+                    r = u(fy - fx);
+                    is_float = true;
+                    break;
+                case K::v_mul_f32:
+                    r = u(fx * fy);
+                    is_float = true;
+                    break;
+                case K::v_min_f32:
+                    r = u(std::fmin(fx, fy));
+                    is_float = true;
+                    break;
+                case K::v_max_f32:
+                    r = u(std::fmax(fx, fy));
+                    is_float = true;
+                    break;
+                case K::v_min_u32:
+                    r = x < y ? x : y;
+                    break;
+                case K::v_max_u32:
+                    r = x > y ? x : y;
+                    break;
+                case K::v_min_i32:
+                    r = static_cast<int32_t>(x) < static_cast<int32_t>(y) ? x : y;
+                    break;
+                case K::v_max_i32:
+                    r = static_cast<int32_t>(x) > static_cast<int32_t>(y) ? x : y;
+                    break;
+                case K::v_mul_u32_u24:
+                    r = (x & 0xffffff) * (y & 0xffffff);
+                    break;
+                case K::v_cndmask_b32:
+                    r = ((vcc >> lane) & 1) ? y : x;
+                    break;
+                case K::v_fmac_f32:
+                    r = u(std::fma(fx, fy, f(out)));
+                    is_float = true;
+                    break;
+                case K::v_fma_f32:
+                    r = u(std::fma(fx, fy, fz));
+                    is_float = true;
+                    break;
+                case K::v_lshl_add_u32:
+                    r = (x << (y & 31)) + z;
+                    break;
+                case K::v_add3_u32:
+                    r = x + y + z;
+                    break;
+                case K::v_mul_lo_u32:
+                    r = x * y;
+                    break;
+                case K::v_mad_u32_u24:
+                    r = (x & 0xffffff) * (y & 0xffffff) + z;
+                    break;
+                case K::v_bfe_u32: {
+                    const uint32_t w = z & 31, o = y & 31;
+                    r = w == 0 ? 0 : (x >> o) & ((w == 32) ? ~0u : ((1u << w) - 1));
+                    break;
+                }
+                case K::v_and_or_b32:
+                    r = (x & y) | z;
+                    break;
+                case K::v_lshl_or_b32:
+                    r = (x << (y & 31)) | z;
+                    break;
+                default:
+                    return err(std::string("not supported by the interpreter: ") + in.name);
+                }
+                out = is_float ? fmod_dst(in, r) : r;
+            }
+            break;
+        }
+        }
+        if (!c.error.empty())
+            return err(c.error + " (" + in.name + ")");
+        pc = next;
+    }
+}
+
+} // namespace shader::rdna
