@@ -478,6 +478,11 @@ uint32_t stream_pipeline_release(StreamPipeline* p) {
             if (p->stages[i].spirv.words != nullptr)
                 HeapFree(GetProcessHeap(), 0, p->stages[i].spirv.words);
         }
+        if (p->root_signature) {
+            auto* root = static_cast<Object*>(p->root_signature);
+            using Release = uint32_t (*)(Object*);
+            reinterpret_cast<Release>(root->vtable[2])(root);
+        }
         HeapFree(GetProcessHeap(), 0, p);
     }
     return left;
@@ -535,6 +540,11 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
         for (uint32_t i = 0; i < kIsaBlobs; ++i)
             if (p->blob[i] != nullptr)
                 HeapFree(GetProcessHeap(), 0, p->blob[i]);
+        if (p->root_signature) {
+            auto* root = static_cast<Object*>(p->root_signature);
+            using Release = uint32_t (*)(Object*);
+            reinterpret_cast<Release>(root->vtable[2])(root);
+        }
         HeapFree(GetProcessHeap(), 0, p);
     }
     return left;
@@ -571,9 +581,20 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
         static_cast<IsaPipeline*>(HeapAlloc(GetProcessHeap(), 0x8 /* zero */, sizeof(IsaPipeline)));
     if (p == nullptr)
         return kOutOfMemory;
+    p->refs = 1; // Failure cleanup also owns a reference, before any blobs are copied.
     p->graphics = graphics;
     p->stages = stages;
-    p->root_signature = reinterpret_cast<void*>(q[0]);
+    void* root = reinterpret_cast<void*>(q[0]);
+    if (root && !root_signature_layout(root)) {
+        isa_pipeline_release(p);
+        return kInvalidArg;
+    }
+    p->root_signature = root;
+    if (root) {
+        using AddRef = uint32_t (*)(Object*);
+        auto* owner = static_cast<Object*>(root);
+        reinterpret_cast<AddRef>(owner->vtable[1])(owner);
+    }
     const uint32_t blobs = 2 + 2 * stages;
     uint64_t hashes[kIsaBlobs] = {};
     for (uint32_t i = 0; i < blobs; ++i) {
@@ -691,13 +712,17 @@ HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void*
         HeapAlloc(GetProcessHeap(), 0x8 /* zero */, sizeof(StreamPipeline) + d.bytes));
     if (p == nullptr)
         return kOutOfMemory;
+    p->refs = 1;
     p->stream = reinterpret_cast<uint8_t*>(p + 1);
     p->stream_bytes = d.bytes;
     __builtin_memcpy(p->stream, d.stream, d.bytes);
     Line l;
     if (log)
-        l.str("d3d12_xs.dll: pipeline stream #").dec(n).kv("bytes", d.bytes)
-            .kv("caller", reinterpret_cast<uint64_t>(caller)).str(" subobjects=");
+        l.str("d3d12_xs.dll: pipeline stream #")
+            .dec(n)
+            .kv("bytes", d.bytes)
+            .kv("caller", reinterpret_cast<uint64_t>(caller))
+            .str(" subobjects=");
     for (uint64_t at = 0; at < d.bytes;) {
         uint32_t type = 0;
         __builtin_memcpy(&type, d.stream + at, 4);
@@ -705,9 +730,13 @@ HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void*
         if (info == nullptr || info->name == nullptr) {
             if (log)
                 l.emit();
-            Line().str("d3d12_xs.dll: pipeline stream: unknown subobject type")
-                .kv("type", type).kv("offset", at).kv("bytes", d.bytes).emit();
-            HeapFree(GetProcessHeap(), 0, p);
+            Line()
+                .str("d3d12_xs.dll: pipeline stream: unknown subobject type")
+                .kv("type", type)
+                .kv("offset", at)
+                .kv("bytes", d.bytes)
+                .emit();
+            stream_pipeline_release(p);
             rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 86 (subobject type)", caller, type, at,
                      d.bytes, 0);
         }
@@ -715,28 +744,47 @@ HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void*
         if (data + info->size > d.bytes) {
             if (log)
                 l.emit();
-            Line().str("d3d12_xs.dll: pipeline stream: subobject past the end")
-                .kv("type", type).kv("offset", at).emit();
-            HeapFree(GetProcessHeap(), 0, p);
+            Line()
+                .str("d3d12_xs.dll: pipeline stream: subobject past the end")
+                .kv("type", type)
+                .kv("offset", at)
+                .emit();
+            stream_pipeline_release(p);
             return kInvalidArg;
         }
         if (log)
             l.str(at == 0 ? "" : ",").str(info->name);
-        if (type == 0)
-            __builtin_memcpy(&p->root_signature, d.stream + data, 8);
+        if (type == 0) {
+            void* root = nullptr;
+            __builtin_memcpy(&root, d.stream + data, 8);
+            if (root && !root_signature_layout(root)) {
+                stream_pipeline_release(p);
+                return kInvalidArg;
+            }
+            p->root_signature = root;
+            if (root) {
+                using AddRef = uint32_t (*)(Object*);
+                auto* owner = static_cast<Object*>(root);
+                reinterpret_cast<AddRef>(owner->vtable[1])(owner);
+            }
+        }
         if (info->stage != nullptr) {
             const uint8_t* code = nullptr;
             uint64_t bytes = 0;
             __builtin_memcpy(&code, d.stream + data, 8);
             __builtin_memcpy(&bytes, d.stream + data + 8, 8);
-            if (code != nullptr && bytes != 0 && bytes <= (256u << 20) && p->stage_count < kMaxStages) {
+            if (code != nullptr && bytes != 0 && bytes <= (256u << 20) &&
+                p->stage_count < kMaxStages) {
                 auto& st = p->stages[p->stage_count++];
                 st.type = type;
                 st.bytes = bytes;
                 st.hash = fnv1a64(code, bytes);
                 st.bytecode = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
-                if (st.bytecode != nullptr)
-                    __builtin_memcpy(st.bytecode, code, bytes);
+                if (!st.bytecode) {
+                    stream_pipeline_release(p);
+                    return kOutOfMemory;
+                }
+                __builtin_memcpy(st.bytecode, code, bytes);
                 dump_shader(info->stage, code, bytes, st.hash);
                 st.spirv = translate_shader(code, bytes, st.hash);
             }
