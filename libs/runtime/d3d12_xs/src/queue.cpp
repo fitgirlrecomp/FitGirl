@@ -117,29 +117,52 @@ HRESULT queue_timestamp_frequency(Object* self, uint64_t* out) {
     return kOk;
 }
 
-// Queue slot 35 (planeCount, planes, frame token, flags) -> HRESULT, the result ignored by the
-// title (exe+0x142482689). The shape is PresentX with the frame token that device slot 80
-// (type 0) handed out: r9 is the value of the global the token was written to. HYPOTHESIS:
-// `planes` points at planeCount entries of 8 bytes (one resource pointer each; the first is
-// logged and identified when it is one of ours). There is no swapchain or window yet, so this
-// RECORDS the request (stats `presents`, log) and returns S_OK without producing any output;
-// "a frame was presented" is not claimed anywhere.
-HRESULT queue_present(Object* self, uint32_t plane_count, const uint64_t* planes, uint64_t token,
-                      uint32_t flags) {
+// Queue slot 35 (count, lists, frame token, flags) = ExecuteCommandLists with a frame token.
+// Evidence (boot 2026-11-28, exe+0x142482689): `lists` is the address of one 8-byte entry of a
+// title table, and the entry the first call reached is one of our console command lists (a
+// pointer into our heap carrying our magic); r9 is the value device slot 80 (type 0) wrote to
+// the title's token global; the stack argument was 0. The token and flags are logged, not used
+// (no frame pacing consumes them yet). Submission is the same as slot 10; a list that is open
+// or foreign still stops through the slot diagnostic.
+void execute_command_lists_x(Object* self, uint32_t count, CommandList* const* lists,
+                             uint64_t token, uint32_t flags) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: queue slot 35 ExecuteCommandLists(token)")
+            .kv("count", count)
+            .kv("token", token)
+            .kv("flags", flags)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
+    execute_command_lists(self, count, lists);
+}
+
+// Queue slot 32 (count, entries, extra) -> HRESULT, error-checked by the title (exe+0x1424824c1),
+// after the frame's lists were executed. HYPOTHESIS: PresentX. Each of the `count` entries is
+// 0x48 bytes: {u64 frame token, u32 1, pointer to a plane description, u32, pointer, pointer}.
+// The plane description the first call reached holds the 3840 x 2160 (0xf00 x 0x870) render
+// target resource (the one the barrier on list slot 146 transitions to RENDER_TARGET), scale
+// (1.0, 1.0) and the same extent. There is no swapchain or window yet: this RECORDS the request
+// (stats `presents`, log) and returns S_OK without producing output; no presented frame is
+// claimed anywhere.
+HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, const void* extra) {
     static constinit uint64_t calls = 0;
     stats::add(stats::kPresents);
     const uint64_t n = rt::bump(&calls);
     if (rt::should_log(n, 16)) {
         Line l;
-        l.str("d3d12_xs.dll: queue slot 35 PresentX? (recorded, no output)")
-            .kv("planes", plane_count)
-            .kv("token", token)
-            .kv("flags", flags);
-        if (planes != nullptr && plane_count != 0) {
-            l.kv("plane0", planes[0]);
+        l.str("d3d12_xs.dll: queue slot 32 PresentX? (recorded, no output)")
+            .kv("count", count)
+            .kv("extra", reinterpret_cast<uint64_t>(extra));
+        if (entries != nullptr && count != 0) {
+            l.kv("token", entries[0]).kv("plane_desc", entries[2]);
+            const auto* plane = reinterpret_cast<const uint64_t*>(entries[2]);
             uint64_t address = 0;
             ResourceDesc desc{};
-            if (resource_info(reinterpret_cast<const void*>(planes[0]), &address, &desc))
+            if (plane != nullptr && resource_info(reinterpret_cast<const void*>(plane[0]), &address,
+                                                  &desc))
                 l.kv("res_address", address)
                     .kv("res_width", desc.width)
                     .kv("res_height", desc.height)
@@ -151,6 +174,20 @@ HRESULT queue_present(Object* self, uint32_t plane_count, const uint64_t* planes
     return kOk;
 }
 
+// Queue slots 12, 16, 17: the console queue is the public interface shifted by two from the
+// methods after CopyTileMappings (GetTimestampFrequency is public 16 and console 18, verified).
+// Slot 16 is Signal(fence, value): the title passes one of our fence objects and values 1, 2,
+// checks the HRESULT (exe+0x142482608). Slots 12 (ExecuteCommandLists) and 17 (Wait) follow from
+// the same shift and are ASSUMED (the title has not called them yet). Slots 10, 14, 15 stay
+// registered because the synthetic fixtures (tests/fixtures/runtime/d3d12_xs) use the public
+// numbering; the title's own calls use the shifted ones.
+HRESULT queue_signal_x(Object* self, void* fence, uint64_t value) {
+    return semaphore_op(self, 16, fence, value, true);
+}
+HRESULT queue_wait_x(Object* self, void* fence, uint64_t value) {
+    return semaphore_op(self, 17, fence, value, false);
+}
+
 } // namespace
 
 void queue_setup(void** vt) {
@@ -158,7 +195,11 @@ void queue_setup(void** vt) {
     vt[10] = reinterpret_cast<void*>(&execute_command_lists);
     vt[14] = reinterpret_cast<void*>(&queue_signal);
     vt[15] = reinterpret_cast<void*>(&queue_wait);
-    vt[35] = reinterpret_cast<void*>(&queue_present);
+    vt[35] = reinterpret_cast<void*>(&execute_command_lists_x);
+    vt[32] = reinterpret_cast<void*>(&queue_present_x);
+    vt[12] = reinterpret_cast<void*>(&execute_command_lists);
+    vt[16] = reinterpret_cast<void*>(&queue_signal_x);
+    vt[17] = reinterpret_cast<void*>(&queue_wait_x);
 }
 
 } // namespace d3d

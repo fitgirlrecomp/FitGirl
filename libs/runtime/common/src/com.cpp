@@ -8,6 +8,83 @@ namespace {
 #error "RT_DLL_NAME must name the DLL (set by harness_runtime_dll)"
 #endif
 
+extern "C" __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+
+// Discovery mode (RT_DISCOVER_UNIMPLEMENTED=1; default OFF): an unimplemented slot is logged
+// ("harness-discover:" with the arguments, on its first call and then on powers of two) and
+// returns 0 instead of ending the process. It exists only to inventory how many different
+// unimplemented methods a stretch of the title calls before it blocks, so the next steps can
+// be ordered; a run in this mode proves nothing about compatibility, and its output must not
+// be reported as a successful boot.
+bool discovery_enabled() {
+    static constinit int state = 0; // 0 unknown, 1 off, 2 on
+    int s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (s == 0) {
+        char v[4] = {};
+        const rt::DWORD n = GetEnvironmentVariableA("RT_DISCOVER_UNIMPLEMENTED", v, sizeof v);
+        s = (n == 1 && v[0] == '1') ? 2 : 1;
+        __atomic_store_n(&state, s, __ATOMIC_RELEASE);
+    }
+    return s == 2;
+}
+constinit uint64_t g_discover_calls[kSlots] = {};
+
+struct PeekInfo {
+    void* base;
+    void* allocation_base;
+    rt::DWORD allocation_protect;
+    uint16_t partition;
+    size_t region_size;
+    rt::DWORD state, protect, type;
+};
+extern "C" __declspec(dllimport) size_t VirtualQuery(const void*, PeekInfo*, size_t);
+
+// Logs the first four qwords at `p` (labelled `what`) when `p` is committed readable memory.
+bool peekable(uint64_t p, unsigned bytes) {
+    PeekInfo m{};
+    return !(p < 0x10000 || p >= 0x7ffffffe0000 || (p & 7) != 0 ||
+             VirtualQuery(reinterpret_cast<const void*>(p), &m, sizeof m) == 0 ||
+             m.state != 0x1000 || (m.protect & 0x101) != 0 || m.protect == 0 ||
+             p + bytes > reinterpret_cast<uint64_t>(m.base) + m.region_size);
+}
+
+void peek(const char* what, uint64_t p, unsigned depth = 0) {
+    if (!peekable(p, 64))
+        return;
+    {
+        const auto* q = reinterpret_cast<const uint64_t*>(p);
+        rt::Line l;
+        l.str("harness-discover:   ").str(depth == 1 ? "  " : "").str(what).str(" -> ");
+        for (unsigned i = 0; i < 8; ++i)
+            l.hex(q[i]).str(" ");
+        l.emit();
+        if (depth == 0)
+            for (unsigned i = 0; i < 8; ++i)
+                if (peekable(q[i], 64))
+                    peek("  deref", q[i], 1);
+        return;
+    }
+    PeekInfo m{};
+    if (p < 0x10000 || p >= 0x7ffffffe0000 || (p & 7) != 0 ||
+        VirtualQuery(reinterpret_cast<const void*>(p), &m, sizeof m) == 0 || m.state != 0x1000 ||
+        (m.protect & 0x101) != 0 || m.protect == 0 ||
+        p + 32 > reinterpret_cast<uint64_t>(m.base) + m.region_size)
+        return;
+    const auto* q = reinterpret_cast<const uint64_t*>(p);
+    rt::Line()
+        .str("harness-discover:   ")
+        .str(what)
+        .str(" -> ")
+        .hex(q[0])
+        .str(" ")
+        .hex(q[1])
+        .str(" ")
+        .hex(q[2])
+        .str(" ")
+        .hex(q[3])
+        .emit();
+}
+
 [[noreturn]] void missing_slot(const Object* self, unsigned slot, void* caller, uint64_t a,
                                uint64_t b, uint64_t c) {
     // `this` is the title's first argument: it is not always one of our objects (a method may
@@ -59,6 +136,38 @@ namespace {
 
 template <unsigned Slot>
 uint64_t missing(const Object* self, uint64_t a, uint64_t b, uint64_t c) {
+    if (discovery_enabled()) {
+        const uint64_t n = rt::bump(&g_discover_calls[Slot]);
+        if (rt::should_log(n, 2)) {
+            const bool ours = self != nullptr && self->magic == kObjectMagic;
+            const char* vt = nullptr;
+            if (!ours && self != nullptr && reinterpret_cast<uint64_t>(self) >= 0x10000 &&
+                reinterpret_cast<uint64_t>(self) < 0x7ffffffe0000)
+                vt = vtable_name(*reinterpret_cast<void* const*>(self));
+            rt::Line()
+                .str("harness-discover: " RT_DLL_NAME "!")
+                .str(ours ? self->name : vt != nullptr ? vt : "(unknown object)")
+                .str("[slot ")
+                .dec(Slot)
+                .str("] unimplemented, returning 0; call #")
+                .dec(n)
+                .str(" return address ")
+                .hex(reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+                .str(" rdx=")
+                .hex(a)
+                .str(" r8=")
+                .hex(b)
+                .str(" r9=")
+                .hex(c)
+                .emit();
+            if (n == 1) {
+                peek("rdx", a);
+                peek("r8", b);
+                peek("r9", c);
+            }
+        }
+        return 0;
+    }
     missing_slot(self, Slot, __builtin_return_address(0), a, b, c);
 }
 
