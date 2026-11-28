@@ -1,0 +1,7 @@
+"""Writes C byte arrays rdna_vs / rdna_ps from <dir>/rdna_vs.bin and rdna_ps.bin (assembled shaders)."""
+import sys
+
+out = open(sys.argv[1], "w")
+for name in ("vs", "ps"):
+    data = open(f"{sys.argv[2]}/rdna_{name}.bin", "rb").read()
+    out.write("static const unsigned char rdna_%s[] = {%s};\n" % (name, ",".join(str(b) for b in data)))

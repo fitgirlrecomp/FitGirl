@@ -400,3 +400,40 @@ TEST_CASE("rdna interp: tbuffer_load_format (8-bit formats, defaults, dst_sel, r
         for (unsigned reg : {4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 15u, 16u, 17u})
             CHECK(w.v[reg][l] == 0u);
 }
+
+// s_buffer_load range: num_records counts bytes when the V# stride is 0 and elements of `stride`
+// bytes otherwise (the title's constant buffer V# has stride 16 and 6 records for 96 bytes, and its
+// pixel shaders read at offset 0x20). The same words with stride 0 make offset 0x20 out of range.
+TEST_CASE("rdna interp: s_buffer_load range with and without a stride") {
+    auto p = program(R"(
+  s_buffer_load_dwordx4 s[8:11], s[4:7], 0x20
+  s_buffer_load_dword s12, s[4:7], 0x5c
+  s_buffer_load_dword s13, s[4:7], 0x60
+  s_endpgm
+)");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Buffer buf{std::vector<uint8_t>(128, 0)};
+    for (unsigned i = 0; i < 32; ++i)
+        buf.set(i, 0x1000 + i);
+    for (unsigned stride : {16u, 0u}) {
+        Wave w = fresh();
+        w.s[4] = static_cast<uint32_t>(kBase);
+        w.s[5] = static_cast<uint32_t>(kBase >> 32) | (stride << 16);
+        w.s[6] = 6; // 96 bytes with stride 16, 6 bytes without
+        w.s[7] = 0;
+        auto r = run(*p, w, buf.memory());
+        REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+        if (stride != 0) {
+            CHECK(w.s[8] == 0x1008u);  // offset 0x20 = dword 8
+            CHECK(w.s[11] == 0x100bu);
+            CHECK(w.s[12] == 0x1017u); // last dword (offset 0x5c) inside
+            CHECK(w.s[13] == 0u);      // offset 0x60 is past 96 bytes
+        } else {
+            CHECK(w.s[8] == 0u);
+            CHECK(w.s[12] == 0u);
+        }
+    }
+}

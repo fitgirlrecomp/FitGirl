@@ -1,0 +1,17 @@
+rdna device created observed=1 expected=1 ok
+queue and fence observed=1 expected=1 ok
+render target texture observed=1 expected=1 ok
+RTV heap observed=1 expected=1 ok
+fixture memory observed=1 expected=1 ok
+ISA graphics pipeline (slot 57) observed=1 expected=1 ok
+final pipeline (slot 55) observed=1 expected=1 ok
+draw executes through the queue observed=1 expected=1 ok
+pixels readable observed=1 expected=1 ok
+rect list interpolation x constant buffer matches the oracle; load preserved outside observed=1 expected=1 ok
+no root table: list still executes observed=1 expected=1 ok
+no root table: draw refused, target keeps the clear color observed=1 expected=1 ok
+uncommitted table: list still executes observed=1 expected=1 ok
+uncommitted table: draw refused observed=1 expected=1 ok
+uncommitted vertex buffer: list still executes observed=1 expected=1 ok
+uncommitted vertex buffer: draw refused observed=1 expected=1 ok
+result PASS

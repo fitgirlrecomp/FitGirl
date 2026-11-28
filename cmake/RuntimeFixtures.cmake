@@ -829,6 +829,53 @@ if(HARNESS_DXC AND HARNESS_HAVE_XSHADER_DLL AND HARNESS_GLSLANG AND HARNESS_SPIR
         RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
 
+# RDNA2 draw through the normal submission path (synthetic shaders in the title's ABI, exact CPU
+# oracle, negative controls for missing / uncommitted descriptor memory).
+find_program(HARNESS_LLVM_MC NAMES llvm-mc-19 llvm-mc)
+find_program(HARNESS_LLVM_OBJCOPY NAMES llvm-objcopy-19 llvm-objcopy)
+find_program(HARNESS_PYTHON3 NAMES python3)
+if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_PYTHON3 AND HARNESS_HAVE_XSHADER_DLL)
+    set(_rd_out "${_rt_out}/d3d12_xs-rdna")
+    set(_rd_src "${_rt_src}/d3d12_xs")
+    set(_rd_cmds)
+    foreach(st vs ps)
+        add_custom_command(OUTPUT "${_rd_out}/rdna_${st}.bin"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_rd_out}"
+            COMMAND "${HARNESS_LLVM_MC}" -triple=amdgcn -mcpu=gfx1030 -mattr=+wavefrontsize64 -filetype=obj
+                    "${_rd_src}/rdna_draw_${st}.s" -o "${_rd_out}/rdna_${st}.o"
+            COMMAND "${HARNESS_LLVM_OBJCOPY}" -O binary --only-section=.text "${_rd_out}/rdna_${st}.o" "${_rd_out}/rdna_${st}.bin"
+            DEPENDS "${_rd_src}/rdna_draw_${st}.s" VERBATIM)
+    endforeach()
+    add_custom_command(OUTPUT "${_rd_out}/rdna_bytes.h"
+        COMMAND "${HARNESS_PYTHON3}" -I "${CMAKE_SOURCE_DIR}/tests/runtime/rdna_bytes_h.py" "${_rd_out}/rdna_bytes.h" "${_rd_out}"
+        DEPENDS "${_rd_out}/rdna_vs.bin" "${_rd_out}/rdna_ps.bin" VERBATIM)
+    set(_rd_outputs)
+    foreach(variant test control)
+        set(_rd_flags)
+        set(_rd_verdict 0)
+        set(_rd_expected "${_rd_src}/expected-rdna-draw.txt")
+        if(variant STREQUAL "control")
+            set(_rd_flags -DRDNA_CONTROL_WRONG_CB)
+            set(_rd_verdict fail-verdict)
+            set(_rd_expected -)
+        endif()
+        add_custom_command(OUTPUT "${_rd_out}/rdna_draw_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_rd_out}/d3d12_xs.dll"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_rd_out}/xshader.dll"
+            COMMAND ${_rt_cc} ${_rd_flags} -I "${_rd_out}" -o "${_rd_out}/rdna_draw_${variant}.exe"
+                    "${_rd_src}/rdna_draw_test.c" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rd_src}/rdna_draw_test.c" "${_rd_out}/rdna_bytes.h" "${_rt_src}/tls/common.h"
+                    "${_rt_out}/kernel32.lib" "${_d3_dll}" "${HARNESS_XSHADER_DLL}" xshader_pe VERBATIM)
+        list(APPEND _rd_outputs "${_rd_out}/rdna_draw_${variant}.exe")
+        add_test(NAME wine_d3d12_xs_rdna_draw_${variant} COMMAND "${_run_wine}" "${_wine_prefix}"
+            "${_rd_verdict}" "${_rd_expected}" "${_rd_out}/rdna_draw_${variant}.exe")
+        set_tests_properties(wine_d3d12_xs_rdna_draw_${variant} PROPERTIES SKIP_RETURN_CODE 77
+            RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endforeach()
+    add_custom_target(d3d12_xs_rdna_fixture ALL DEPENDS ${_rd_outputs})
+    add_dependencies(d3d12_xs_rdna_fixture d3d12_xs_dll)
+endif()
+
 find_program(HARNESS_MINGW_CC NAMES x86_64-w64-mingw32-gcc-posix x86_64-w64-mingw32-gcc)
 if(HARNESS_MINGW_CC)
     add_test(NAME sdk_graphics_abi COMMAND "${HARNESS_MINGW_CC}" -std=c11 -c
