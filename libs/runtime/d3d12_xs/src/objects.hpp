@@ -22,6 +22,9 @@ struct CommandAllocator {
     uint32_t type; // D3D12_COMMAND_LIST_TYPE
     VkCommandPool pool;
     uint32_t refs;
+    uint32_t recording_count;
+    uint64_t last_submission;
+    uint64_t generation; // Reset invalidates previously closed recordings
     // Command buffers handed out since the last Reset: [0, used) are in use, [used, count) are
     // reset and reusable. Reset makes them all reusable (D3D12: only after the GPU is done).
     VkCommandBuffer* buffers;
@@ -52,6 +55,7 @@ struct CommandList {
     uint32_t type;
     uint32_t refs;
     bool recording;
+    struct Recording* ownership;
     // Compute state (commandlist.cpp): root signature layout, pipeline, and the push constant
     // block (root descriptors as device addresses, then root constants). A root descriptor whose
     // guest VA could not be translated is invalid until set again, and a dispatch needing it is
@@ -91,7 +95,7 @@ static_assert(sizeof(ResourceDesc) == 56);
 bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset);
 // Guest GPU VA -> device address for [va, va + bytes) when one import holds it all (resource.cpp,
 // rt/va_table.hpp); imports the live buffer resource holding `va` on first use.
-bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device);
+bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, struct Recording* ownership = nullptr);
 // Device address of the VA table's first level (for shaders), 0 when unavailable.
 uint64_t va_table_device_address();
 // The title address and desc of one of our resources; false for anything else.
@@ -212,8 +216,9 @@ const RootLayout* root_signature_layout(const void* root_signature);
 
 // The imported VkBuffer and offset holding [va, va + bytes) (importing the live buffer resource
 // that contains it on demand); false when no import covers the range (resource.cpp). The buffer
-// lives as long as its resource (Release destroys it at once: no deferred destruction yet).
-bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset);
+// stays alive through a retained recording when ownership is supplied.
+bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset,
+                  struct Recording* ownership = nullptr);
 
 // The compute VkPipeline (null when it cannot run) and root layout of one of our compute
 // pipeline objects; false for anything else (pipeline.cpp).
