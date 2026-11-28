@@ -191,3 +191,43 @@ TEST_CASE("rdna translate: unsupported instructions fail translation with their 
     REQUIRE_FALSE(spv.has_value());
     CHECK(spv.error().find("v_sin_f32") != std::string::npos);
 }
+
+TEST_CASE(
+    "rdna translate: wave64 graphics programs that observe lanes 32..63 are refused by name") {
+    auto bcnt =
+        program("s_bcnt1_i32_b64 s4, exec\nexp mrt0 v0, v0, v0, v0 done vm\ns_endpgm\n", true);
+    auto lane40 =
+        program("v_readlane_b32 s4, v1, 40\nexp mrt0 v0, v0, v0, v0 done vm\ns_endpgm\n", true);
+    auto lane3 = program(
+        "v_readlane_b32 s4, v1, 3\nv_mov_b32 v0, s4\nexp mrt0 v0, v0, v0, v0 done vm\ns_endpgm\n",
+        true);
+    if (!bcnt || !lane40 || !lane3) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    ComputeOptions o;
+    o.stage = Stage::fragment;
+    o.wave_size = 64;
+    auto a = translate_stage(*bcnt, o);
+    REQUIRE_FALSE(a.has_value());
+    CHECK(a.error().find("s_bcnt1_i32_b64") != std::string::npos);
+    auto b = translate_stage(*lane40, o);
+    REQUIRE_FALSE(b.has_value());
+    CHECK(b.error().find("v_readlane_b32") != std::string::npos);
+    auto c = translate_stage(*lane3, o);
+    CHECK_MESSAGE(c.has_value(), (c ? "" : c.error()));
+}
+
+TEST_CASE("rdna translate: interpolation outside the supported pair pattern is refused") {
+    auto bad = program("v_interp_p1_f32 v2, v4, attr0.x\nv_interp_p2_f32 v2, v1, attr0.x\nexp mrt0 "
+                       "v2, v2, v2, v2 done vm\ns_endpgm\n",
+                       true);
+    if (!bad)
+        return;
+    ComputeOptions o;
+    o.stage = Stage::fragment;
+    o.wave_size = 64;
+    auto r = translate_stage(*bad, o);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().find("barycentric") != std::string::npos);
+}
