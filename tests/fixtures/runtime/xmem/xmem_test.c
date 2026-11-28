@@ -13,6 +13,7 @@ typedef unsigned long long u64;
 
 __declspec(dllimport) u64 VirtualQuery(const void*, void*, u64);
 __declspec(dllimport) DWORD GetLastError(void);
+__declspec(dllimport) void OutputDebugStringA(const char*);
 
 __declspec(dllimport) void* XMemVirtualAlloc(void*, u64, DWORD, u64, DWORD);
 __declspec(dllimport) BOOL XMemIsToolsMemAvailable(void);
@@ -55,6 +56,9 @@ void start(void) {
     finish(1, 0);
 #endif
     int pass = 1;
+    /* Loading xmem.dll installs the debug-string log (rt/debug_output.hpp): the test requires
+       `debug-output: xmem-test debug string 42` on stderr (cmake/RuntimeFixtures.cmake). */
+    OutputDebugStringA("xmem-test debug string 42\n");
     /* The game's first call (boot-20261127T024524Z-args1), with protect PAGE_READWRITE. */
     const u64 big = 24 * GIB;
     char* base = XMemVirtualAlloc(0, big, 0x20402000u, 0x21, 0x04);

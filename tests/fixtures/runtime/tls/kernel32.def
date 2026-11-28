@@ -15,6 +15,7 @@ EXPORTS
     VirtualQuery
     CreateFileMappingW
     GetLastError
+    OutputDebugStringA
     GetModuleHandleW
     GetModuleFileNameW
     VirtualAlloc

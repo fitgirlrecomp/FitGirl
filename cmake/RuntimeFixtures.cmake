@@ -232,7 +232,7 @@ add_test(NAME wine_placeholder_control_plain_fails
          COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_out}/placeholder_control.exe")
 add_test(NAME wine_xmem_dll
          COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-pass.txt"
-                 "${_xm_out}/xmem_test.exe")
+                 "${_xm_out}/xmem_test.exe" "debug-output: xmem-test debug string 42")
 add_test(NAME wine_xmem_dll_control_fault_fails
          COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_ctl}/xmem_test.exe")
 add_test(NAME wine_xmem_dll_stub_exits
