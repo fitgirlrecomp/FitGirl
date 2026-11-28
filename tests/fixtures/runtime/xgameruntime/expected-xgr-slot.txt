@@ -16,5 +16,8 @@ p3 packaged process observed=1 expected=1 ok
 p4 monitor for our identifier observed=1 expected=1 ok
 p4 monitor for another identifier is not found observed=1 expected=1 ok
 p5 installation complete, bytes counted observed=1 expected=1 ok
+p5 another monitor cannot unregister this token observed=1 expected=1 ok
+p5 owner unregisters exactly once observed=1 expected=1 ok
+p5 close reclaims notification registrations observed=1 expected=1 ok
 p6 persistent storage path from XGR_PERSISTENT_LOCAL_STORAGE observed=1 expected=1 ok
 calling an unimplemented slot

@@ -1,11 +1,18 @@
 d1 XCRDAPI.dll loaded, DStorageGetFactory resolved observed=1 expected=1 ok
 d2 factory for the title's interface id observed=1 expected=1 ok
 d2 null out pointer is E_POINTER observed=1 expected=1 ok
+d3 zero staging for memory queues observed=1 expected=1 ok
 d3 SetStagingBufferSize(32 MiB) observed=1 expected=1 ok
-d3 SetStagingBufferSize(0) is E_INVALIDARG observed=1 expected=1 ok
 d4 OpenFile(own executable) observed=1 expected=1 ok
+d4 live file prevents staging reconfiguration observed=1 expected=1 ok
 d4 AddRef -> 2 observed=1 expected=1 ok
 d4 Release -> 1 observed=1 expected=1 ok
-d4 Release -> 0 (closes) observed=1 expected=1 ok
+d4 unknown file interface clears output observed=1 expected=1 ok
+d4 query file interface observed=1 expected=1 ok
+d4 queried reference survives original release observed=1 expected=1 ok
+d4 caller can close returned handle observed=1 expected=1 ok
+d4 closed file refuses new handle observed=1 expected=1 ok
+d4 released file object observed=1 expected=1 ok
+d4 independent handle survives close and release observed=1 expected=1 ok
 d5 OpenFile(missing) is HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) observed=1 expected=1 ok
 result PASS

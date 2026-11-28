@@ -32,6 +32,12 @@ EXPORTS
     WaitForSingleObject
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    DuplicateHandle
+    GetCurrentProcess
+    SleepConditionVariableSRW
+    WakeAllConditionVariable
+    LoadLibraryExW
+    RtlMoveMemory
     CreateToolhelp32Snapshot
     Thread32First
     Thread32Next

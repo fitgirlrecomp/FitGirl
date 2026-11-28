@@ -71,6 +71,8 @@
 #include <rt/guid.hpp>
 
 extern "C" {
+__declspec(dllimport) void AcquireSRWLockExclusive(void**);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void**);
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
@@ -460,11 +462,27 @@ struct InstallationProgress {
 };
 static_assert(sizeof(InstallationProgress) == 32);
 
-constexpr uint32_t kMonitorMagic = 0x4d4f4e49; // "INOM"
 struct Monitor {
-    uint32_t magic;
+    Monitor* next;
     uint32_t interval_ms;
 };
+
+constinit Monitor* g_monitors = nullptr;
+constinit void* g_monitor_lock = nullptr;
+constinit Registration g_progress_changes[kMaxRegistrations] = {};
+
+struct MonitorGuard {
+    MonitorGuard() { AcquireSRWLockExclusive(&g_monitor_lock); }
+    ~MonitorGuard() { ReleaseSRWLockExclusive(&g_monitor_lock); }
+};
+
+// Only dereference live handles under the lock shared by register, unregister and close.
+Monitor** find_monitor(Monitor* monitor) {
+    Monitor** link = &g_monitors;
+    while (*link && *link != monitor)
+        link = &(*link)->next;
+    return link;
+}
 
 // WIN32_FIND_DATAW, the fields used here.
 struct FindData {
@@ -555,7 +573,9 @@ HRESULT create_monitor(const Object* self, const char* id, uint32_t selector_cou
     auto* m = static_cast<Monitor*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Monitor)));
     if (m == nullptr)
         return kOutOfMemory;
-    *m = Monitor{kMonitorMagic, interval_ms};
+    MonitorGuard guard;
+    *m = Monitor{g_monitors, interval_ms};
+    g_monitors = m;
     *out = m;
     return kOk;
 }
@@ -564,10 +584,16 @@ void close_monitor(const Object* self, Monitor* m) {
     static constinit uint64_t calls = 0;
     log_call(self, 6, "XPackageCloseInstallationMonitorHandle", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(m));
-    if (m != nullptr && m->magic == kMonitorMagic) {
-        m->magic = 0;
-        HeapFree(GetProcessHeap(), 0, m);
+    MonitorGuard guard;
+    Monitor** link = find_monitor(m);
+    if (!*link)
+        return;
+    *link = m->next;
+    for (Registration& entry : g_progress_changes) {
+        if (entry.queue == m)
+            entry = {};
     }
+    HeapFree(GetProcessHeap(), 0, m);
 }
 
 void installation_progress(const Object* self, const Monitor* m, InstallationProgress* out) {
@@ -581,8 +607,6 @@ void installation_progress(const Object* self, const Monitor* m, InstallationPro
     *out = InstallationProgress{b, b, b, true, true};
 }
 
-constinit Registration g_progress_changes[kMaxRegistrations] = {};
-
 HRESULT register_progress(const Object* self, Monitor* m, void* context, void* callback,
                           uint64_t* token) {
     static constinit uint64_t calls = 0;
@@ -591,17 +615,14 @@ HRESULT register_progress(const Object* self, Monitor* m, void* context, void* c
              reinterpret_cast<uint64_t>(context), reinterpret_cast<uint64_t>(callback));
     if (token == nullptr || callback == nullptr)
         return kPointer;
-    if (m == nullptr || m->magic != kMonitorMagic)
+    *token = 0;
+    MonitorGuard guard;
+    if (!*find_monitor(m))
         return kInvalidArg;
-    for (Registration& r : g_progress_changes) {
-        uint64_t expected = 0;
-        const uint64_t mine = rt::bump(&g_next_token);
-        if (__atomic_compare_exchange_n(&r.token, &expected, mine, false, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_RELAXED)) {
-            r.queue = m;
-            r.context = context;
-            r.callback = callback;
-            *token = mine;
+    for (Registration& entry : g_progress_changes) {
+        if (!entry.token) {
+            entry = {rt::bump(&g_next_token), m, context, callback};
+            *token = entry.token;
             return kOk;
         }
     }
@@ -612,11 +633,12 @@ bool unregister_progress(const Object* self, Monitor* m, uint64_t token, bool wa
     static constinit uint64_t calls = 0;
     log_call(self, 10, "XPackageUnregisterInstallationProgressChanged", &calls,
              __builtin_return_address(0), reinterpret_cast<uint64_t>(m), token, wait);
-    for (Registration& r : g_progress_changes) {
-        uint64_t expected = token;
-        if (token != 0 && __atomic_compare_exchange_n(&r.token, &expected, 0, false,
-                                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    MonitorGuard guard;
+    for (Registration& entry : g_progress_changes) {
+        if (token && entry.token == token && entry.queue == m) {
+            entry = {};
             return true;
+        }
     }
     return false;
 }

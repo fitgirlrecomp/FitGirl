@@ -11,6 +11,10 @@ typedef struct object { void** vtable; } object;
 typedef int (*get_factory_fn)(const void*, void**);
 typedef int (*staging_fn)(object*, unsigned);
 typedef int (*open_fn)(object*, const unsigned short*, const void*, void**);
+typedef int (*qi_fn)(object*, const void*, void**);
+typedef void* (*handle_fn)(object*);
+typedef void (*close_fn)(object*);
+__declspec(dllimport) BOOL GetFileSizeEx(HANDLE, long long*);
 typedef unsigned (*refcount_fn)(object*);
 __declspec(dllimport) DWORD GetModuleFileNameW(void*, unsigned short*, DWORD);
 
@@ -43,8 +47,8 @@ void start(void) {
     pass &= ok("d2 factory for the title's interface id", get(factory_iid, (void**)&f) == 0 && f != 0);
     pass &= ok("d2 null out pointer is E_POINTER", get(factory_iid, 0) == (int)0x80004003);
     if (!f) finish(1, 0);
+    pass &= ok("d3 zero staging for memory queues", ((staging_fn)f->vtable[8])(f, 0) == 0);
     pass &= ok("d3 SetStagingBufferSize(32 MiB)", ((staging_fn)f->vtable[8])(f, 0x2000000) == 0);
-    pass &= ok("d3 SetStagingBufferSize(0) is E_INVALIDARG", ((staging_fn)f->vtable[8])(f, 0) == (int)0x80070057);
     /* Open this program's own file: it exists, and the test needs no fixture data. */
     unsigned short self_path[520];
     DWORD len = GetModuleFileNameW(0, self_path, 520);
@@ -52,9 +56,28 @@ void start(void) {
     object* file = 0;
     pass &= ok("d4 OpenFile(own executable)", len != 0 && open(f, self_path, file_iid, (void**)&file) == 0 && file != 0);
     if (file) {
+        pass &= ok("d4 live file prevents staging reconfiguration", ((staging_fn)f->vtable[8])(f, 0) < 0);
         pass &= ok("d4 AddRef -> 2", ((refcount_fn)file->vtable[1])(file) == 2);
         pass &= ok("d4 Release -> 1", ((refcount_fn)file->vtable[2])(file) == 1);
-        pass &= ok("d4 Release -> 0 (closes)", ((refcount_fn)file->vtable[2])(file) == 0);
+        object* alias = (object*)1;
+        qi_fn query = (qi_fn)file->vtable[0];
+        pass &= ok("d4 unknown file interface clears output", query(file, other_iid, (void**)&alias) == (int)0x80004002 && !alias);
+        pass &= ok("d4 query file interface", query(file, file_iid, (void**)&alias) == 0 && alias == file);
+        unsigned refs = ((refcount_fn)file->vtable[2])(file);
+        pass &= ok("d4 queried reference survives original release", refs == 1);
+        if (refs == 1 && alias) {
+            handle_fn get_handle = (handle_fn)alias->vtable[4];
+            close_fn close = (close_fn)alias->vtable[3];
+            HANDLE h = get_handle(alias);
+            long long size = 0;
+            pass &= ok("d4 caller can close returned handle", GetFileSizeEx(h, &size) && size > 0 && CloseHandle(h));
+            h = get_handle(alias);
+            close(alias);
+            close(alias);
+            pass &= ok("d4 closed file refuses new handle", get_handle(alias) == (HANDLE)-1);
+            pass &= ok("d4 released file object", ((refcount_fn)alias->vtable[2])(alias) == 0);
+            pass &= ok("d4 independent handle survives close and release", GetFileSizeEx(h, &size) && size > 0 && CloseHandle(h));
+        }
     }
     static const unsigned short missing[] = {'n', 'o', '-', 's', 'u', 'c', 'h', '.', 'r', 'p', 'f', 0};
     object* none = (object*)1;
