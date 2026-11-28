@@ -69,6 +69,32 @@ typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned,
                          const void*, void**);
 typedef void (*write_fn)(object*, unsigned long long, unsigned, unsigned long long,
                          unsigned long long);
+
+#ifdef ALLOCATION_OWNER
+#include "xruntime_memory.h"
+typedef struct { void** vtable; unsigned refs; void* memory; unsigned freed; } memory_owner;
+static unsigned owner_add(memory_owner* p) { return __atomic_add_fetch(&p->refs,1,__ATOMIC_RELAXED); }
+static unsigned owner_release(memory_owner* p) {
+    unsigned refs=__atomic_sub_fetch(&p->refs,1,__ATOMIC_ACQ_REL);
+    if (!refs) { VirtualFree(p->memory,0,0x8000); __atomic_store_n(&p->freed,1,__ATOMIC_RELEASE); }
+    return refs;
+}
+static int owner_query(memory_owner* p,const void* iid,void** out) {
+    const unsigned char* bytes=iid;
+    static const unsigned char unknown[16]={0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+    if (!out) return (int)0x80004003; *out=0;
+    if (!bytes)
+        return (int)0x80004002;
+    for (unsigned i = 0; i < 16; i++)
+        if (bytes[i] != unknown[i])
+            return (int)0x80004002;
+    owner_add(p);
+    *out = p;
+    return 0;
+}
+static void* owner_vtable[3] = {(void*)owner_query, (void*)owner_add, (void*)owner_release};
+static memory_owner owner;
+#endif
 void start(void) {
     void* dll = LoadLibraryW(L"d3d12_xs.dll");
     create_fn create = dll ? (create_fn)GetProcAddress(dll, "D3D12XboxCreateDevice") : 0;
@@ -83,10 +109,28 @@ void start(void) {
         ((fence_create_fn)dev->vtable[36])(dev, 0, 0, fence_iid, (void**)&gate) ||
         ((fence_create_fn)dev->vtable[36])(dev, 0, 0, fence_iid, (void**)&done) ||
         ((alloc_create_fn)dev->vtable[9])(dev, 0, allocator_iid, (void**)&al) ||
-        ((list_create_fn)dev->vtable[73])(dev, ld, al, 0, list_iid, (void**)&list) ||
-        ((committed_fn)dev->vtable[127])(dev, props, 0, &large, 0, 0, 0, 0, 0, resource_iid,
-                                         (void**)&parent))
+        ((list_create_fn)dev->vtable[73])(dev, ld, al, 0, list_iid, (void**)&list))
         finish(0, 0);
+#ifdef ALLOCATION_OWNER
+    void* borrowed = VirtualAlloc(0, 3 * 65536, 0x3000, 4);
+    placed_fn create_placed = (placed_fn)dev->vtable[133];
+    if (!borrowed || create_placed(dev, (unsigned long long)borrowed, &large, 0, 0, resource_iid,
+                                   (void**)&parent))
+        finish(0,0);
+    owner=(memory_owner){owner_vtable,1,borrowed,0};
+    typedef int (*attach_fn)(void*,void*);
+    typedef int (*info_fn)(void*,XrmAllocationInfo*);
+    attach_fn attach=(attach_fn)GetProcAddress(dll,"XRuntimeAttachAllocationOwner");
+    info_fn info=(info_fn)GetProcAddress(dll,"XRuntimeGetBufferAllocation");
+    if (!attach || !info || attach(parent,&owner)) finish(0,0);
+    int unique_owner=owner.refs==2 && !attach(parent,&owner) && owner.refs==2;
+    XrmAllocationInfo details={sizeof details,0,0,0,0};
+    int ownership_info=!info(parent,&details) && (details.flags&3)==2 && details.base==(unsigned long long)borrowed && details.bytes==3*65536;
+    owner_release(&owner); /* The allocation is now the sole owner of borrowed mapping lifetime. */
+#else
+    if (((committed_fn)dev->vtable[127])(dev,props,0,&large,0,0,0,0,0,resource_iid,(void**)&parent))
+        finish(0,0);
+#endif
     unsigned* memory = 0;
     ((map_fn)parent->vtable[8])(parent, 0, 0, (void**)&memory);
     for (unsigned i = 0; i < 3 * 65536 / 4; i++)
@@ -97,6 +141,10 @@ void start(void) {
         placed(dev, base + 65536 + 512, &small, 0, 0, resource_iid, (void**)&alias2))
         finish(0, 0);
     int pass = ok("committed allocation supports overlapping placed aliases", alias && alias2);
+#ifdef ALLOCATION_OWNER
+    pass &= ok("borrowed owner identity is retained once",unique_owner && ownership_info);
+    pass &= ok("allocation owner rejects self retention",attach(parent,parent)<0);
+#endif
     ((refcount_fn)parent->vtable[2])(parent);
     pass &= ok("alias keeps owned allocation alive after parent release",
                memory_state(memory) == 0x1000);
@@ -157,6 +205,9 @@ void start(void) {
     while (memory_state(memory) != 0x10000 && wait++ < TIMEOUT_MS)
         Sleep(1);
     pass &= ok("last alias and GPU completion reclaim allocation", memory_state(memory) == 0x10000);
+#ifdef ALLOCATION_OWNER
+    pass &= ok("borrowed owner releases mapping after GPU retirement",__atomic_load_n(&owner.refs,__ATOMIC_ACQUIRE)==0 && __atomic_load_n(&owner.freed,__ATOMIC_ACQUIRE)==1);
+#endif
     // A partially committed reservation must not import its uncommitted guard page.
     void* reservation = VirtualAlloc(0, 2 * 65536, 0x2000, 4);
     if (!reservation || !VirtualAlloc(reservation, 65536, 0x1000, 4))
