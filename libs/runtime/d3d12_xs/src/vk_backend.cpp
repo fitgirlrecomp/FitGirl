@@ -157,6 +157,7 @@ bool create() {
     {
         VkPhysicalDeviceProperties p{};
         get_props(b.physical, &p);
+        b.limits = p.limits;
         b.max_push_constants = p.limits.maxPushConstantsSize;
         b.max_image_dimension_2d = p.limits.maxImageDimension2D;
         b.storage_buffer_alignment = p.limits.minStorageBufferOffsetAlignment;
@@ -195,6 +196,10 @@ bool create() {
         robustness.pNext = f12.pNext;
         f12.pNext = &robustness;
     }
+    VkPhysicalDeviceVulkan13Features f13{};
+    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    f13.pNext = f12.pNext;
+    f12.pNext = &f13;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f12;
@@ -216,6 +221,8 @@ bool create() {
     VkPhysicalDeviceVulkan13Features enable13{};
     enable13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     enable13.synchronization2 = VK_TRUE;
+    enable13.dynamicRendering = f13.dynamicRendering;
+    b.graphics = f13.dynamicRendering == VK_TRUE;
     VkPhysicalDeviceRobustness2FeaturesEXT enable_robustness{};
     enable_robustness.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
     b.robust_buffers = robustness.robustBufferAccess2 && f2.features.robustBufferAccess;
@@ -351,6 +358,25 @@ bool create() {
     LOAD(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
     LOAD(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
     LOAD(buffer_device_address_of, PFN_vkGetBufferDeviceAddress, "vkGetBufferDeviceAddress");
+    LOAD(create_graphics_pipelines, PFN_vkCreateGraphicsPipelines, "vkCreateGraphicsPipelines");
+    LOAD(create_image, PFN_vkCreateImage, "vkCreateImage");
+    LOAD(destroy_image, PFN_vkDestroyImage, "vkDestroyImage");
+    LOAD(image_requirements, PFN_vkGetImageMemoryRequirements, "vkGetImageMemoryRequirements");
+    LOAD(bind_image, PFN_vkBindImageMemory, "vkBindImageMemory");
+    LOAD(create_image_view, PFN_vkCreateImageView, "vkCreateImageView");
+    LOAD(destroy_image_view, PFN_vkDestroyImageView, "vkDestroyImageView");
+    LOAD(create_sampler, PFN_vkCreateSampler, "vkCreateSampler");
+    LOAD(destroy_sampler, PFN_vkDestroySampler, "vkDestroySampler");
+    LOAD(cmd_begin_rendering, PFN_vkCmdBeginRendering, "vkCmdBeginRendering");
+    LOAD(cmd_end_rendering, PFN_vkCmdEndRendering, "vkCmdEndRendering");
+    LOAD(cmd_set_viewport, PFN_vkCmdSetViewport, "vkCmdSetViewport");
+    LOAD(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
+    LOAD(cmd_bind_vertex_buffers2, PFN_vkCmdBindVertexBuffers2, "vkCmdBindVertexBuffers2");
+    LOAD(cmd_bind_index_buffer, PFN_vkCmdBindIndexBuffer, "vkCmdBindIndexBuffer");
+    LOAD(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");
+    LOAD(cmd_draw_indexed, PFN_vkCmdDrawIndexed, "vkCmdDrawIndexed");
+    LOAD(cmd_copy_buffer_to_image, PFN_vkCmdCopyBufferToImage, "vkCmdCopyBufferToImage");
+    LOAD(cmd_copy_image_to_buffer, PFN_vkCmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
     LOAD(create_descriptor_set_layout, PFN_vkCreateDescriptorSetLayout, "vkCreateDescriptorSetLayout");
     LOAD(destroy_descriptor_set_layout, PFN_vkDestroyDescriptorSetLayout, "vkDestroyDescriptorSetLayout");
     LOAD(create_descriptor_pool, PFN_vkCreateDescriptorPool, "vkCreateDescriptorPool");

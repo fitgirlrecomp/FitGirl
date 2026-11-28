@@ -69,8 +69,15 @@ struct CommandList {
     // [1] sampler; null when none.
     const void* descriptor_heaps[2];
     uint64_t descriptor_tables[64];
+    struct GraphicsState* graphics;
 };
 void list_setup();
+void graphics_reset(CommandList* list);
+void graphics_destroy(CommandList* list);
+void graphics_close(CommandList* list);
+bool graphics_active(const CommandList* list);
+void graphics_draw(CommandList*, uint32_t, uint32_t, uint32_t, uint32_t);
+void graphics_draw_indexed(CommandList*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
                             const void* riid, void** out);
 

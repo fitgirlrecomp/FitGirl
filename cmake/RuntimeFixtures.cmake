@@ -705,3 +705,50 @@ if(HARNESS_DXC AND HARNESS_HAVE_XSHADER_DLL)
                              PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
     endif()
 endif()
+
+# Generic graphics bridge: own validated SPIR-V and a deterministic full-image oracle.
+find_program(HARNESS_GLSLANG glslangValidator)
+find_program(HARNESS_SPIRV_VAL spirv-val)
+if(HARNESS_GLSLANG AND HARNESS_SPIRV_VAL)
+    set(_gfx_out "${_rt_out}/d3d12_xs-graphics")
+    set(_gfx_include "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include")
+    foreach(stage vert frag)
+        add_custom_command(OUTPUT "${_gfx_out}/geometry_${stage}.h"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_gfx_out}"
+            COMMAND "${HARNESS_GLSLANG}" -V --target-env vulkan1.3 -o "${_gfx_out}/geometry.${stage}.spv" "${_rt_src}/d3d12_xs/geometry.${stage}"
+            COMMAND "${HARNESS_SPIRV_VAL}" --target-env vulkan1.3 "${_gfx_out}/geometry.${stage}.spv"
+            COMMAND "${HARNESS_GLSLANG}" -V --target-env vulkan1.3 --vn "geometry_${stage}" -o "${_gfx_out}/geometry_${stage}.h" "${_rt_src}/d3d12_xs/geometry.${stage}"
+            DEPENDS "${_rt_src}/d3d12_xs/geometry.${stage}" VERBATIM)
+    endforeach()
+    foreach(variant test draw indexed texture sampler)
+        set(_gfx_flags)
+        set(_gfx_verdict 0)
+        set(_gfx_expected "${_rt_src}/d3d12_xs/expected-graphics.txt")
+        if(NOT variant STREQUAL "test")
+            string(TOUPPER "${variant}" _gfx_fault)
+            set(_gfx_flags "-DGRAPHICS_CONTROL_${_gfx_fault}")
+            set(_gfx_verdict fail-verdict)
+            set(_gfx_expected -)
+        endif()
+        add_custom_command(OUTPUT "${_gfx_out}/graphics_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_gfx_out}/d3d12_xs.dll"
+            COMMAND ${_rt_cc} ${_gfx_flags} -I "${_gfx_out}" -I "${_gfx_include}"
+                    -o "${_gfx_out}/graphics_${variant}.exe" "${_rt_src}/d3d12_xs/graphics_test.c"
+                    "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rt_src}/d3d12_xs/graphics_test.c" "${_gfx_include}/xruntime_graphics.h"
+                    "${_rt_src}/tls/common.h" "${_gfx_out}/geometry_vert.h" "${_gfx_out}/geometry_frag.h"
+                    "${_rt_out}/kernel32.lib" "${_d3_dll}" VERBATIM)
+        list(APPEND _gfx_outputs "${_gfx_out}/graphics_${variant}.exe")
+        add_test(NAME wine_d3d12_xs_graphics_${variant}
+            COMMAND "${_run_wine}" "${_wine_prefix}" "${_gfx_verdict}" "${_gfx_expected}" "${_gfx_out}/graphics_${variant}.exe")
+        set_tests_properties(wine_d3d12_xs_graphics_${variant} PROPERTIES
+            SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120
+            ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endforeach()
+    add_custom_target(d3d12_xs_graphics_fixture ALL DEPENDS ${_gfx_outputs})
+    add_dependencies(d3d12_xs_graphics_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_graphics_validation
+        COMMAND "${_vkval}" "${_wine_prefix}" clean "${_gfx_out}/graphics_test.exe")
+    set_tests_properties(wine_d3d12_xs_graphics_validation PROPERTIES SKIP_RETURN_CODE 77
+        RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
