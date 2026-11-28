@@ -34,6 +34,16 @@ net=$("$repo/scripts/ro-exec.sh" --ro "$tmp/ro" -- sh -c 'ls /sys/class/net | tr
 check "only loopback inside" "$net" "lo "
 "$repo/scripts/ro-exec.sh" --ro "$tmp/ro" -- bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null
 check "outside connection fails" "$([ $? -ne 0 ] && echo failed)" failed
+# Every descendant inherits the namespace: a grandchild, and a detached child (setsid) that
+# outlives the command, are in the same isolated network namespace, not the host's.
+host_ns=$(readlink /proc/self/ns/net)
+inner=$("$repo/scripts/ro-exec.sh" --ro "$tmp/ro" -- sh -c 'readlink /proc/self/ns/net; sh -c "readlink /proc/self/ns/net; bash -c \"exec 3<>/dev/tcp/1.1.1.1/443\" 2>/dev/null && echo grandchild-connected || echo grandchild-blocked"' 2>/dev/null)
+check "command's netns differs from the host's" "$([ "$(echo "$inner" | sed -n 1p)" != "$host_ns" ] && echo isolated)" isolated
+check "grandchild in the same netns" "$([ "$(echo "$inner" | sed -n 2p)" = "$(echo "$inner" | sed -n 1p)" ] && echo same)" same
+check "grandchild cannot connect" "$(echo "$inner" | sed -n 3p)" grandchild-blocked
+"$repo/scripts/ro-exec.sh" --ro "$tmp/ro" -- sh -c "setsid sh -c 'sleep 1; readlink /proc/self/ns/net > \"$tmp/rw/late-ns\"; bash -c \"exec 3<>/dev/tcp/1.1.1.1/443\" 2>/dev/null && echo connected >> \"$tmp/rw/late-ns\" || echo blocked >> \"$tmp/rw/late-ns\"' &" 2>/dev/null
+for _ in 1 2 3 4 5 6; do [ -s "$tmp/rw/late-ns" ] && [ "$(wc -l < "$tmp/rw/late-ns")" -ge 2 ] && break; sleep 1; done
+check "detached child outliving the command is isolated" "$([ "$(sed -n 1p "$tmp/rw/late-ns" 2>/dev/null)" != "$host_ns" ] && sed -n 2p "$tmp/rw/late-ns")" blocked
 net=$("$repo/scripts/ro-exec.sh" --allow-network --ro "$tmp/ro" -- sh -c 'ls /sys/class/net | wc -l' 2>/dev/null)
 check "--allow-network keeps the host network" "$([ "$net" -ge 1 ] && echo kept)" kept
 "$repo/scripts/wine-xbox-drives.sh" "$tmp/prefix" "g=$tmp/ro" "t=$tmp/rw" >/dev/null

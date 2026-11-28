@@ -129,6 +129,57 @@ struct Guard {
 // replaced range again from the offsets recorded in g_views.
 
 constexpr uint64_t kPage = xmem::kPhysicalPageSize;
+
+// Sections stay open while a view of ours shows them: XMemFreePhysicalPages may free every page
+// of an allocation while views remain (they keep the memory visible), and replacing part of such
+// a view maps its outer parts again from the section. Closing the handle at free time would
+// leave g_views holding a dead handle value, which Wine may hand out again for another section
+// (regression test x17). A section is closed when it is both released and unused by views.
+struct SectionUse {
+    uintptr_t section;
+    uint32_t views;
+    bool released;
+};
+constinit SectionUse g_sections[kMaxPhysicalAllocations] = {};
+
+SectionUse* section_use(uintptr_t section) {
+    for (auto& s : g_sections)
+        if (s.section == section)
+            return &s;
+    return nullptr;
+}
+void section_add(uintptr_t section) {
+    for (auto& s : g_sections)
+        if (s.section == 0) {
+            s = SectionUse{section, 0, false};
+            return;
+        }
+}
+void section_close_if_unused(SectionUse* s) {
+    if (s != nullptr && s->released && s->views == 0) {
+        CloseHandle(reinterpret_cast<HANDLE>(s->section));
+        *s = SectionUse{};
+    }
+}
+void section_view_added(uintptr_t section) {
+    if (SectionUse* s = section_use(section))
+        ++s->views;
+}
+void section_view_removed(uintptr_t section) {
+    SectionUse* s = section_use(section);
+    if (s != nullptr && s->views != 0)
+        --s->views;
+    section_close_if_unused(s);
+}
+void section_release(uintptr_t section) {
+    SectionUse* s = section_use(section);
+    if (s == nullptr) {
+        CloseHandle(reinterpret_cast<HANDLE>(section));
+        return;
+    }
+    s->released = true;
+    section_close_if_unused(s);
+}
 constexpr uint64_t kViewSlots = uint64_t{1} << 20; // 32 MiB of table, committed lazily by the host
 constinit xmem::ViewTable g_views{};
 
@@ -153,11 +204,19 @@ bool map_view(char* at, uintptr_t section, uint64_t index, uint64_t pages) {
                                 xmem::kMemReplacePlaceholder, kPageReadWrite, nullptr, 0);
     if (view != at)
         return false;
+    // An entry for this base can only be stale (its view went away with its region, e.g. by
+    // VirtualFree of the reservation, and the address was reused): drop it.
+    xmem::View old{};
+    if (g_views.find(reinterpret_cast<uint64_t>(at), old)) {
+        g_views.erase(old.base);
+        section_view_removed(old.section);
+    }
     if (!g_views.insert(xmem::View{reinterpret_cast<uint64_t>(at), section, index, pages})) {
         UnmapViewOfFile2(kSelf, at, kMemPreservePlaceholder);
         SetLastError(kErrorNotEnoughMemory);
         return false;
     }
+    section_view_added(section);
     return true;
 }
 
@@ -181,9 +240,15 @@ bool clear_range(char* a, char* b) {
             if (!UnmapViewOfFile2(kSelf, vbase, kMemPreservePlaceholder))
                 return false;
             g_views.erase(v.base);
-            if (vbase < a && !map_view(vbase, v.section, v.index, (a - vbase) / kPage))
-                return false;
-            if (vend > b && !map_view(b, v.section, v.index + (b - vbase) / kPage, (vend - b) / kPage))
+            // The outer parts are mapped again before the old view's use of the section is
+            // dropped, so a released section stays open for them.
+            const bool left =
+                vbase >= a || map_view(vbase, v.section, v.index, (a - vbase) / kPage);
+            const bool right =
+                left && (vend <= b ||
+                         map_view(b, v.section, v.index + (b - vbase) / kPage, (vend - b) / kPage));
+            section_view_removed(v.section);
+            if (!right)
                 return false;
             cur = vend < b ? vend : b;
         } else if (info.state == kMemReserveState) {
@@ -342,6 +407,8 @@ BOOL XMemAllocatePhysicalPages(uint64_t flags, size_t* count, uint64_t* pages) {
     if (section != nullptr && bits != nullptr) {
         Guard g;
         first = g_pages.add(n, reinterpret_cast<uintptr_t>(section), bits);
+        if (first != 0)
+            section_add(reinterpret_cast<uintptr_t>(section));
     }
     const DWORD error = GetLastError();
     Line()
@@ -377,7 +444,7 @@ BOOL XMemFreePhysicalPages(size_t n, const uint64_t* pages) {
         const auto r = g_pages.release(pages[i]);
         all_known &= r.known ? 1 : 0;
         if (r.close_section != 0) {
-            CloseHandle(reinterpret_cast<HANDLE>(r.close_section));
+            section_release(r.close_section);
             VirtualFree(r.free_bits, 0, kMemRelease);
         }
     }

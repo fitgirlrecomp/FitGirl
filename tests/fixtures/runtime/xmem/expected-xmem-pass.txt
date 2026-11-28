@@ -34,5 +34,12 @@ x16 slot 2 shows page 4 (fresh, zero) observed=1 expected=1 ok
 x16 page 2 again at slot 2 still has its data observed=1 expected=1 ok
 x16 unmapping the whole run observed=1 expected=1 ok
 x16 pages freed observed=1 expected=1 ok
+x17 run of 2 pages mapped observed=1 expected=1 ok
+x17 pages freed while mapped observed=1 expected=1 ok
+x17 still readable after free observed=1 expected=1 ok
+x17 new allocation observed=1 expected=1 ok
+x17 new page replaces slot 0 observed=1 expected=1 ok
+x17 slot 1 still shows the freed allocation's page observed=1 expected=1 ok
+x17 unmapped and freed observed=1 expected=1 ok
 x15 XMemAllocDefault 100 bytes: zeroed observed=1 expected=1 ok
 result PASS

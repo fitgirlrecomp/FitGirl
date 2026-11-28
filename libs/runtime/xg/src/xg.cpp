@@ -171,6 +171,14 @@ HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
             .emit();
     if (bytes == 0)
         return kInvalidArg; // unknown format or not a texture
+    if (desc->sample_count > 1) {
+        // The linear layout has no sample dimension; MSAA data is not uploaded through XG.
+        Line()
+            .str("xg_xs.dll: XGCreateTextureComputer: multisampled texture refused")
+            .kv("samples", desc->sample_count)
+            .emit();
+        return kInvalidArg;
+    }
     auto* c = static_cast<Computer*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Computer)));
     if (c == nullptr)
         return kOutOfMemory;

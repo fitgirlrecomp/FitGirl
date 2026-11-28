@@ -81,9 +81,13 @@ constexpr uint64_t resource_bound_bytes(const ResourceShape& d, bool* unknown_fo
     const uint32_t bytes = f.depth_stencil ? 8 : f.bytes;
     const bool is_3d = d.dimension == 4;
     const Block blk = is_3d ? block_3d(bytes) : block_2d(bytes);
-    const uint32_t mips = d.mip_levels == 0 ? 1 + log2_exact(pow2_up(static_cast<uint32_t>(
-                                                      d.width > d.height ? d.width : d.height)))
-                                            : d.mip_levels;
+    // Full chain (mips 0): as many levels as the largest dimension needs, depth included for 3D,
+    // the same count rt/texture_layout.hpp uses (rounded up to a power of two: never fewer).
+    uint64_t largest = d.width > d.height ? d.width : d.height;
+    if (is_3d && d.depth_or_array_size > largest)
+        largest = d.depth_or_array_size;
+    const uint32_t mips =
+        d.mip_levels == 0 ? 1 + log2_exact(pow2_up(static_cast<uint32_t>(largest))) : d.mip_levels;
     const uint32_t layers = is_3d ? 1 : (d.depth_or_array_size == 0 ? 1 : d.depth_or_array_size);
     const uint32_t depth0 = is_3d ? (d.depth_or_array_size == 0 ? 1 : d.depth_or_array_size) : 1;
     const uint32_t samples = d.sample_count == 0 ? 1 : d.sample_count;

@@ -139,6 +139,25 @@ void start(void) {
             pass &= ok("x16 pages freed", XMemFreePhysicalPages(5, run));
         }
     }
+    /* x17 regression: freeing the physical pages of a mapped run, then replacing part of the run,
+       must map the rest again from the freed allocation (its section stays open while views show
+       it), even when a new allocation could reuse the old section handle value. */
+    {
+        u64 a[2], bpage[1];
+        u64 na = 2, nb = 1;
+        char* r = XMemVirtualAlloc(0, 2 * PAGE, 0x20402000u, 0x21, 0x04);
+        int ok17 = r && XMemAllocatePhysicalPages(0, &na, a) && na == 2 && XMemMapPhysicalPages(r, 2, a) == r;
+        pass &= ok("x17 run of 2 pages mapped", ok17);
+        if (ok17) {
+            U32(r + 8) = 0xA0; U32(r + PAGE + 8) = 0xA1;
+            pass &= ok("x17 pages freed while mapped", XMemFreePhysicalPages(2, a));
+            pass &= ok("x17 still readable after free", U32(r + PAGE + 8) == 0xA1);
+            pass &= ok("x17 new allocation", XMemAllocatePhysicalPages(0, &nb, bpage) && nb == 1);
+            pass &= ok("x17 new page replaces slot 0", XMemMapPhysicalPages(r, 1, bpage) == r);
+            pass &= ok("x17 slot 1 still shows the freed allocation's page", U32(r + PAGE + 8) == 0xA1 && U32(r + 8) == 0);
+            pass &= ok("x17 unmapped and freed", XMemMapPhysicalPages(r, 2, 0) == r && XMemFreePhysicalPages(1, bpage));
+        }
+    }
     unsigned* small = XMemAllocDefault(100, 0);
     pass &= ok("x15 XMemAllocDefault 100 bytes: zeroed", small && small[0] == 0 && small[24] == 0);
     if (small) XMemFreeDefault(small, 0);
