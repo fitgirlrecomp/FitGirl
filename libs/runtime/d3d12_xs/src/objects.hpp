@@ -205,6 +205,9 @@ HRESULT create_command_signature(const void* desc, const void* root_signature, c
 HRESULT create_final_pipeline(const void* base, uint64_t count, const void* state, const void* riid,
                               void** out, void* caller);
 
+// SetPipelineState hook (pipeline.cpp): translates a bound final graphics pipeline's stages.
+void graphics_pipeline_bound(const void* pso, void* caller);
+
 // Console slot 86 (pipeline.cpp): pipeline from a D3D12_PIPELINE_STATE_STREAM_DESC.
 HRESULT create_pipeline_from_stream(const void* desc, const void* riid, void** out, void* caller);
 

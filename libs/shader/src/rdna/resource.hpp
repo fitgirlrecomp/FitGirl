@@ -62,14 +62,16 @@ std::expected<SamplerState, std::string> describe_sampler(std::span<const uint32
 
 // Where a descriptor comes from, in terms of the stage's user SGPRs.
 struct DescriptorSource {
-    enum class Kind : uint8_t { user_sgprs, table32, table64 };
+    enum class Kind : uint8_t { user_sgprs, table32, table64, literal };
     Kind kind = Kind::user_sgprs;
     uint32_t sgpr = 0;   // user_sgprs: first SGPR of the descriptor; table32: SGPR with the
-                         // table's address (upper 32 bits 0); table64: first SGPR of the pair
+                         // table's address (upper 32 bits 0); table64: first SGPR of the pair;
+                         // literal: unused
     uint32_t offset = 0; // table: constant byte offset
     int index_sgpr = -1; // table: + (s[index_sgpr] << index_shift), when >= 0
     uint32_t index_shift = 0;
     uint32_t dwords = 0; // 8 (T#) or 4 (S#)
+    uint32_t literal[8] = {}; // literal: the descriptor's dwords, built by the code from constants
     bool operator==(const DescriptorSource&) const = default;
 };
 // The address of the descriptor for the given user SGPR values; nullopt for user_sgprs.

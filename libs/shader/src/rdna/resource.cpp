@@ -201,6 +201,19 @@ find_texture_bindings(std::span<const Inst> program, uint32_t user_sgprs) {
         }
         if (v0.k == Val::user)
             return DescriptorSource{DescriptorSource::Kind::user_sgprs, v0.a, 0, -1, 0, n};
+        if (v0.k == Val::constant) {
+            // Every dword was built by the code from constants (s_mov with literals): the
+            // descriptor is a compile-time constant of the shader.
+            DescriptorSource d;
+            d.kind = DescriptorSource::Kind::literal;
+            d.dwords = n;
+            for (unsigned k = 0; k < n; ++k) {
+                if (s[first + k].k != Val::constant)
+                    return std::nullopt;
+                d.literal[k] = s[first + k].a;
+            }
+            return d;
+        }
         return std::nullopt;
     };
     for (const Inst& in : program) {
@@ -217,8 +230,15 @@ find_texture_bindings(std::span<const Inst> program, uint32_t user_sgprs) {
                     ": descriptor provenance through control flow not supported");
             auto image = source_of(in.srsrc * 4u, 8), sampler = source_of(in.ssamp * 4u, 4);
             if (!image || !sampler)
-                return std::unexpected(std::string(n) + " at byte " + std::to_string(in.offset) +
-                                       ": T# / S# not traceable to user SGPRs");
+                return std::unexpected(
+                    std::string(n) + " at byte " + std::to_string(in.offset) + ": " +
+                    (!image ? "T# s[" + std::to_string(in.srsrc * 4u) + ":" +
+                                  std::to_string(in.srsrc * 4u + 7) + "] "
+                            : std::string()) +
+                    (!sampler ? "S# s[" + std::to_string(in.ssamp * 4u) + ":" +
+                                    std::to_string(in.ssamp * 4u + 3) + "] "
+                              : std::string()) +
+                    "not traceable to user SGPRs");
             const TextureBinding b{*image, *sampler};
             bool seen = false;
             for (const auto& e : out)
@@ -270,6 +290,8 @@ find_texture_bindings(std::span<const Inst> program, uint32_t user_sgprs) {
                     v[1] = s[in.src[0] + 1];
                 else if (v[0].k == Val::constant && in.src[0] != op::kLiteral) // sign-extended
                     v[1] = {Val::constant, (v[0].a >> 31) ? ~0u : 0u, 0};
+                else if (v[0].k == Val::constant && (v[0].a >> 31) == 0) // literal: upper dword 0
+                    v[1] = {Val::constant, 0, 0};
                 else
                     v[0] = {};
             }
@@ -283,6 +305,16 @@ find_texture_bindings(std::span<const Inst> program, uint32_t user_sgprs) {
             kill(in.dst, 1);
             if (in.dst < s.size())
                 s[in.dst] = {Val::constant, static_cast<uint32_t>(in.simm16), 0};
+            continue;
+        }
+        if (in.format == Format::sop2 && n == "s_bfm_b32") { // ((1 << (a & 31)) - 1) << (b & 31)
+            const Val a = val_of(in, in.src[0]), b = val_of(in, in.src[1]);
+            Val r;
+            if (a.k == Val::constant && b.k == Val::constant)
+                r = {Val::constant, ((1u << (a.a & 31)) - 1u) << (b.a & 31), 0};
+            kill(in.dst, 1);
+            if (in.dst < s.size())
+                s[in.dst] = r;
             continue;
         }
         if (in.format == Format::sop2 && n == "s_lshl_b32") {

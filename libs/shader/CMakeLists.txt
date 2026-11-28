@@ -33,8 +33,9 @@ if(NOT HARNESS_HAVE_DXIL_SPIRV)
     return()
 endif()
 
-add_library(shader_translate STATIC src/dxil_frontend.cpp src/translate.cpp src/c_api.cpp)
-target_link_libraries(shader_translate PUBLIC shader_container)
+add_library(shader_translate STATIC src/dxil_frontend.cpp src/translate.cpp src/c_api.cpp
+                                    src/rdna_c_api.cpp)
+target_link_libraries(shader_translate PUBLIC shader_container shader_rdna)
 target_include_directories(shader_translate SYSTEM PRIVATE "${_dxs}")
 target_link_libraries(shader_translate PRIVATE harness_options
                       -Wl,--start-group ${_dxs_libs} -Wl,--end-group)

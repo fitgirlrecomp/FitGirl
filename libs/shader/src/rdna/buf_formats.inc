@@ -1,0 +1,55 @@
+// Generated from llvm-mc-19 (-mcpu=gfx1030): MTBUF BUF_FMT ids (instruction bits 25:19) of the
+// single-element formats the vertex fetch supports: {id, channels, bits per channel, nfmt}.
+// nfmt: 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, 6 FLOAT. Regenerate with the
+// command in docs/porte-pc/13-rdna-metadados.md.
+{1, 1, 8, 0}, // BUF_FMT_8_UNORM
+{2, 1, 8, 1}, // BUF_FMT_8_SNORM
+{3, 1, 8, 2}, // BUF_FMT_8_USCALED
+{4, 1, 8, 3}, // BUF_FMT_8_SSCALED
+{5, 1, 8, 4}, // BUF_FMT_8_UINT
+{6, 1, 8, 5}, // BUF_FMT_8_SINT
+{14, 2, 8, 0}, // BUF_FMT_8_8_UNORM
+{15, 2, 8, 1}, // BUF_FMT_8_8_SNORM
+{16, 2, 8, 2}, // BUF_FMT_8_8_USCALED
+{17, 2, 8, 3}, // BUF_FMT_8_8_SSCALED
+{18, 2, 8, 4}, // BUF_FMT_8_8_UINT
+{19, 2, 8, 5}, // BUF_FMT_8_8_SINT
+{56, 4, 8, 0}, // BUF_FMT_8_8_8_8_UNORM
+{57, 4, 8, 1}, // BUF_FMT_8_8_8_8_SNORM
+{58, 4, 8, 2}, // BUF_FMT_8_8_8_8_USCALED
+{59, 4, 8, 3}, // BUF_FMT_8_8_8_8_SSCALED
+{60, 4, 8, 4}, // BUF_FMT_8_8_8_8_UINT
+{61, 4, 8, 5}, // BUF_FMT_8_8_8_8_SINT
+{7, 1, 16, 0}, // BUF_FMT_16_UNORM
+{8, 1, 16, 1}, // BUF_FMT_16_SNORM
+{9, 1, 16, 2}, // BUF_FMT_16_USCALED
+{10, 1, 16, 3}, // BUF_FMT_16_SSCALED
+{11, 1, 16, 4}, // BUF_FMT_16_UINT
+{12, 1, 16, 5}, // BUF_FMT_16_SINT
+{13, 1, 16, 6}, // BUF_FMT_16_FLOAT
+{23, 2, 16, 0}, // BUF_FMT_16_16_UNORM
+{24, 2, 16, 1}, // BUF_FMT_16_16_SNORM
+{25, 2, 16, 2}, // BUF_FMT_16_16_USCALED
+{26, 2, 16, 3}, // BUF_FMT_16_16_SSCALED
+{27, 2, 16, 4}, // BUF_FMT_16_16_UINT
+{28, 2, 16, 5}, // BUF_FMT_16_16_SINT
+{29, 2, 16, 6}, // BUF_FMT_16_16_FLOAT
+{65, 4, 16, 0}, // BUF_FMT_16_16_16_16_UNORM
+{66, 4, 16, 1}, // BUF_FMT_16_16_16_16_SNORM
+{67, 4, 16, 2}, // BUF_FMT_16_16_16_16_USCALED
+{68, 4, 16, 3}, // BUF_FMT_16_16_16_16_SSCALED
+{69, 4, 16, 4}, // BUF_FMT_16_16_16_16_UINT
+{70, 4, 16, 5}, // BUF_FMT_16_16_16_16_SINT
+{71, 4, 16, 6}, // BUF_FMT_16_16_16_16_FLOAT
+{20, 1, 32, 4}, // BUF_FMT_32_UINT
+{21, 1, 32, 5}, // BUF_FMT_32_SINT
+{22, 1, 32, 6}, // BUF_FMT_32_FLOAT
+{62, 2, 32, 4}, // BUF_FMT_32_32_UINT
+{63, 2, 32, 5}, // BUF_FMT_32_32_SINT
+{64, 2, 32, 6}, // BUF_FMT_32_32_FLOAT
+{72, 3, 32, 4}, // BUF_FMT_32_32_32_UINT
+{73, 3, 32, 5}, // BUF_FMT_32_32_32_SINT
+{74, 3, 32, 6}, // BUF_FMT_32_32_32_FLOAT
+{75, 4, 32, 4}, // BUF_FMT_32_32_32_32_UINT
+{76, 4, 32, 5}, // BUF_FMT_32_32_32_32_SINT
+{77, 4, 32, 6}, // BUF_FMT_32_32_32_32_FLOAT

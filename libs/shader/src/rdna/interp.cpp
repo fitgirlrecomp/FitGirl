@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 
@@ -203,6 +204,10 @@ enum class K {
     v_min_f32,
     v_max_f32,
     v_cvt_pkrtz_f16_f32,
+    tbuffer_load,
+    v_fma_mix_f32,
+    v_fma_mixlo_f16,
+    v_fma_mixhi_f16,
     v_min_u32,
     v_max_u32,
     v_min_i32,
@@ -341,6 +346,13 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_min_f32);
         S(v_max_f32);
         S(v_cvt_pkrtz_f16_f32);
+        m["tbuffer_load_format_x"] = {K::tbuffer_load, 1};
+        m["tbuffer_load_format_xy"] = {K::tbuffer_load, 2};
+        m["tbuffer_load_format_xyz"] = {K::tbuffer_load, 3};
+        m["tbuffer_load_format_xyzw"] = {K::tbuffer_load, 4};
+        S(v_fma_mix_f32);
+        S(v_fma_mixlo_f16);
+        S(v_fma_mixhi_f16);
         S(v_min_u32);
         S(v_max_u32);
         S(v_min_i32);
@@ -402,8 +414,26 @@ const std::unordered_map<std::string_view, Entry>& table() {
 // f32 -> f16 rounding toward zero, by search: the largest-magnitude f16 whose exact value does
 // not exceed |x| (f16 values decode exactly in a float); overflow gives the largest finite f16
 // (IEEE round toward zero), NaN a quiet NaN, infinities stay infinite.
+struct BufFormat {
+    uint8_t id, channels, bits, nfmt; // nfmt: 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT,
+                                      // 5 SINT, 6 FLOAT
+};
+constexpr BufFormat kBufFormats[] = {
+#include "buf_formats.inc"
+};
+const BufFormat* buf_format(unsigned id) {
+    for (const auto& f : kBufFormats)
+        if (f.id == id)
+            return &f;
+    return nullptr;
+}
+
 float f16_value(uint32_t h) {
     const uint32_t e = (h >> 10) & 31, m = h & 1023;
+    if (e == 31) // infinity or NaN
+        return m != 0 ? std::numeric_limits<float>::quiet_NaN()
+                      : ((h & 0x8000) ? -std::numeric_limits<float>::infinity()
+                                      : std::numeric_limits<float>::infinity());
     const float v =
         e == 0 ? std::ldexp(static_cast<float>(m), -24)
                : std::ldexp(1.0f + static_cast<float>(m) / 1024.0f, static_cast<int>(e) - 15);
@@ -425,6 +455,28 @@ uint32_t f16_toward_zero(float x) {
             hi = mid - 1;
     }
     return sign | lo;
+}
+
+// f32 -> f16 rounded to nearest, ties to even, found by comparing the distances to the two
+// neighbouring f16 values (an independent method from the SPIR-V translator's integer
+// arithmetic). Overflow: beyond the midpoint (65520) between the largest finite f16 and 2^16 the
+// result is infinity.
+uint32_t f16_nearest_even(float x) {
+    const uint32_t sign = std::signbit(x) ? 0x8000u : 0u;
+    if (std::isnan(x))
+        return sign | 0x7e00u;
+    if (std::isinf(x))
+        return sign | 0x7c00u;
+    const double a = std::fabs(static_cast<double>(x));
+    const uint32_t lo = f16_toward_zero(std::fabs(x)); // largest magnitude <= a
+    const double v_lo = f16_value(lo);
+    const uint32_t hi = lo + 1;
+    const double v_hi = hi == 0x7c00 ? 65536.0 : f16_value(hi);
+    const double d_lo = a - v_lo, d_hi = v_hi - a;
+    uint32_t pick = lo;
+    if (d_hi < d_lo || (d_hi == d_lo && (lo & 1)))
+        pick = hi;
+    return sign | pick;
 }
 
 struct ImageDesc {
@@ -981,6 +1033,104 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             }
             break;
         }
+        case K::tbuffer_load: {
+            // MTBUF typed load (ISA guide: typed buffer loads): address and range check as the
+            // untyped loads; the element is `channels` components of `bits` bits in the
+            // instruction's BUF_FMT, converted by nfmt; components the format lacks are 0 and the
+            // fourth 1 (1.0 for UNORM/SNORM/SCALED/FLOAT, integer 1 for UINT/SINT); then the V#
+            // dst_sel (dword 3 bits 11:0: 0 -> 0, 1 -> 1, 4..7 -> X..W) picks each result.
+            const BufFormat* fmt = buf_format(in.dim);
+            if (fmt == nullptr)
+                return err("tbuffer_load with an unsupported BUF_FMT id " + std::to_string(in.dim));
+            const uint32_t* v = &wave.s[in.srsrc * 4];
+            const uint64_t base = v[0] | (uint64_t{v[1] & 0xffff} << 32);
+            const uint32_t stride = (v[1] >> 16) & 0x3fff, records = v[2], oob = (v[3] >> 28) & 3;
+            if ((v[1] >> 31) & 1)
+                return err("swizzled buffer (V# swizzle enable) not supported");
+            const uint32_t soff = in.soffset == op::kNull ? 0 : c.sread(in.soffset);
+            const unsigned width = fmt->bits / 8, element = width * fmt->channels;
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const uint32_t index = in.idxen ? wave.v[in.vaddr][lane] : 0;
+                const uint32_t voff = in.offen ? wave.v[in.vaddr + (in.idxen ? 1 : 0)][lane] : 0;
+                const uint64_t offset = uint64_t{voff} + static_cast<uint32_t>(in.mem_offset);
+                bool out = false;
+                switch (oob) {
+                case 0:
+                    out = index >= records || offset >= stride;
+                    break;
+                case 1:
+                    out = index >= records;
+                    break;
+                case 2:
+                    out = records == 0;
+                    break;
+                default:
+                    out = stride != 0 ? index >= records : offset + element > records;
+                    break;
+                }
+                const uint64_t at = base + soff + uint64_t{index} * stride + offset;
+                const bool integer = fmt->nfmt == 4 || fmt->nfmt == 5;
+                uint32_t comp[6] = {0, 0, 0, integer ? 1u : u(1.0f), 0, integer ? 1u : u(1.0f)};
+                // comp[0..3] = X..W after defaults; comp[4] = 0, comp[5] = 1 (dst_sel 0 / 1)
+                comp[3] = integer ? 1u : u(1.0f);
+                comp[4] = 0;
+                comp[5] = integer ? 1u : u(1.0f);
+                if (out) {
+                    comp[0] = comp[1] = comp[2] = comp[3] = 0;
+                } else {
+                    for (unsigned k = 0; k < fmt->channels; ++k) {
+                        uint8_t raw[4] = {};
+                        if (!memory.read(at + uint64_t{k} * width, raw, width))
+                            return err("typed buffer load out of memory");
+                        uint32_t x = 0;
+                        for (unsigned b = 0; b < width; ++b)
+                            x |= uint32_t{raw[b]} << (8 * b);
+                        const unsigned bits = fmt->bits;
+                        const int32_t sx = bits == 32
+                                               ? static_cast<int32_t>(x)
+                                               : static_cast<int32_t>(x << (32 - bits)) >>
+                                                     (32 - bits);
+                        switch (fmt->nfmt) {
+                        case 0:
+                            comp[k] = u(static_cast<float>(x) *
+                                        static_cast<float>(1.0 / double((1ull << bits) - 1)));
+                            break;
+                        case 1:
+                            comp[k] = u(std::fmax(
+                                static_cast<float>(sx) *
+                                    static_cast<float>(1.0 / double((1ull << (bits - 1)) - 1)),
+                                -1.0f));
+                            break;
+                        case 2:
+                            comp[k] = u(static_cast<float>(x));
+                            break;
+                        case 3:
+                            comp[k] = u(static_cast<float>(sx));
+                            break;
+                        case 4:
+                            comp[k] = x;
+                            break;
+                        case 5:
+                            comp[k] = static_cast<uint32_t>(sx);
+                            break;
+                        default: // FLOAT
+                            comp[k] = bits == 16 ? u(f16_value(x)) : x;
+                            break;
+                        }
+                    }
+                    for (unsigned k = fmt->channels; k < 3; ++k)
+                        comp[k] = 0;
+                }
+                for (unsigned k = 0; k < e.n; ++k) {
+                    const unsigned sel = (v[3] >> (3 * k)) & 7;
+                    wave.v[in.vdata + k][lane] = sel == 0 ? comp[4] : sel == 1 ? comp[5]
+                                                  : sel >= 4 && sel <= 7 ? comp[sel - 4] : 0u;
+                }
+            }
+            break;
+        }
         case K::buffer_load:
         case K::buffer_store: {
             // V# (AMD RDNA2 ISA guide, table 37): linear (swizzle disabled) addressing
@@ -1250,6 +1400,46 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 carry_out |= (r >> 32) << lane;
             }
             wave.set_mask(sd, carry_out);
+            break;
+        }
+        case K::v_fma_mix_f32:
+        case K::v_fma_mixlo_f16:
+        case K::v_fma_mixhi_f16: {
+            // VOP3P mix (see the translator): sources f32 or a chosen f16 half (op_sel_hi /
+            // op_sel), abs (neg_hi) then neg, fma in float (single rounding: std::fma), clamp.
+            if (d < op::kVgpr)
+                return err(std::string("VALU destination is not a VGPR: ") + in.name);
+            for (unsigned k = 0; k < 3; ++k)
+                if (((in.opsel_hi >> k) & 1) && in.src[k] >= 240 && in.src[k] <= 248)
+                    return err("v_fma_mix with an inline float constant read as f16");
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                float v[3];
+                for (unsigned k = 0; k < 3; ++k) {
+                    const uint32_t raw = c.read(in.src[k], lane);
+                    float x;
+                    if ((in.opsel_hi >> k) & 1)
+                        x = f16_value(((in.opsel >> k) & 1) ? raw >> 16 : raw & 0xffff);
+                    else
+                        x = f(raw);
+                    if ((in.neg_hi >> k) & 1)
+                        x = std::fabs(x);
+                    if ((in.neg >> k) & 1)
+                        x = -x;
+                    v[k] = x;
+                }
+                float r = std::fma(v[0], v[1], v[2]);
+                if (in.clamp)
+                    r = std::fmin(std::fmax(r, 0.0f), 1.0f);
+                uint32_t& dst = wave.v[d - op::kVgpr][lane];
+                if (e.k == K::v_fma_mix_f32)
+                    dst = u(r);
+                else if (e.k == K::v_fma_mixlo_f16)
+                    dst = (dst & 0xffff0000u) | f16_nearest_even(r);
+                else
+                    dst = (dst & 0xffffu) | (f16_nearest_even(r) << 16);
+            }
             break;
         }
         default: { // per-lane VALU writing a VGPR

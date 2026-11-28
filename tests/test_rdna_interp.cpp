@@ -3,6 +3,7 @@
 // programs (tests/gpu/rdna_exec), so interpreter and translated SPIR-V are compared on them.
 #include <doctest/doctest.h>
 
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -254,4 +255,148 @@ TEST_CASE("rdna interp: v_cvt_pkrtz_f16_f32 rounds toward zero (independent expe
     CHECK(w.v[1][0] == 0x7bff8000u);
     CHECK(w.v[2][0] == 0x00017bffu);
     CHECK(w.v[3][0] == 0xfbff0000u);
+}
+
+// VOP3P v_fma_mix_f32 / mixlo_f16 / mixhi_f16: expectations computed here with std::fma and the
+// compiler's own float -> _Float16 conversion (round to nearest even), independent of both the
+// interpreter's search-based rounding and the translator's integer arithmetic. Inputs cover
+// normal, denormal, overflow-adjacent and tie cases.
+TEST_CASE("rdna interp: v_fma_mix (f32 and f16 sources, mixlo / mixhi keep the other half)") {
+    auto p = program(R"(
+  v_fma_mix_f32 v5, v1, v2, v3
+  v_fma_mixlo_f16 v6, v1, v2, v3
+  v_fma_mixhi_f16 v7, v1, v2, v3
+  v_fma_mix_f32 v8, v4, v2, v3 op_sel_hi:[1,0,0]
+  v_fma_mix_f32 v9, v4, v2, v3 op_sel:[1,0,0] op_sel_hi:[1,0,0]
+  v_fma_mixlo_f16 v10, -v1, |v2|, v3
+  s_endpgm
+)");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Wave w = fresh();
+    uint32_t seed = 12345;
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8;
+    };
+    float a[32], b[32], c[32];
+    for (unsigned l = 0; l < 32; ++l) {
+        // scale spans 2^-30 .. 2^17: results fall in f16 denormal, normal and overflow ranges
+        const float scale = std::ldexp(1.0f, static_cast<int>(rnd() % 48) - 30);
+        a[l] = (static_cast<float>(rnd() % 2001) - 1000.0f) / 997.0f * scale;
+        b[l] = (static_cast<float>(rnd() % 2001) - 1000.0f) / 991.0f;
+        c[l] = (static_cast<float>(rnd() % 2001) - 1000.0f) / 983.0f * scale * 0.5f;
+    }
+    // Lanes 0..3: exact ties and the overflow boundary.
+    a[0] = 1.0f + std::ldexp(1.0f, -11), b[0] = 1.0f, c[0] = 0.0f;       // tie, mantissa even
+    a[1] = 1.0f + 3 * std::ldexp(1.0f, -11), b[1] = 1.0f, c[1] = 0.0f;   // tie, mantissa odd
+    a[2] = 65520.0f, b[2] = 1.0f, c[2] = 0.0f;                           // rounds to infinity
+    a[3] = 65519.0f, b[3] = 1.0f, c[3] = 0.0f;                           // rounds to 65504
+    auto bits = [](float x) {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        return u;
+    };
+    auto h16 = [](float x) {
+        const _Float16 h = static_cast<_Float16>(x);
+        uint16_t u;
+        std::memcpy(&u, &h, 2);
+        return static_cast<uint32_t>(u);
+    };
+    auto from16 = [](uint32_t u) {
+        const uint16_t u16 = static_cast<uint16_t>(u);
+        _Float16 h;
+        std::memcpy(&h, &u16, 2);
+        return static_cast<float>(h);
+    };
+    for (unsigned l = 0; l < 32; ++l) {
+        w.v[1][l] = bits(a[l]);
+        w.v[2][l] = bits(b[l]);
+        w.v[3][l] = bits(c[l]);
+        w.v[4][l] = (h16(a[l] * 0.5f) << 16) | h16(a[l]); // f16 pair: low a, high a / 2
+        w.v[6][l] = 0xbeef0000u;
+        w.v[7][l] = 0x0000cafeu;
+        w.v[10][l] = 0x1234abcdu;
+    }
+    Buffer buf{std::vector<uint8_t>(64, 0)};
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    for (unsigned l = 0; l < 32; ++l) {
+        const float fma = std::fma(a[l], b[l], c[l]);
+        CHECK(w.v[5][l] == bits(fma));
+        CHECK(w.v[6][l] == (0xbeef0000u | h16(fma)));
+        CHECK(w.v[7][l] == (0x0000cafeu | (h16(fma) << 16)));
+        const float lo = from16(w.v[4][l]), hi = from16(w.v[4][l] >> 16);
+        CHECK(w.v[8][l] == bits(std::fma(lo, b[l], c[l])));
+        CHECK(w.v[9][l] == bits(std::fma(hi, b[l], c[l])));
+        // -v1 negates a; |v2| takes the absolute value of b (both f32 sources)
+        CHECK(w.v[10][l] == ((0x1234abcdu & 0xffff0000u) | h16(std::fma(-a[l], std::fabs(b[l]), c[l]))));
+    }
+}
+
+// MTBUF typed loads against closed-form values (hand-computed from the ISA guide's conversion
+// rules): UNORM x / 255, SNORM max(x / 127, -1), UINT / SINT integers, missing components 0 and
+// the fourth 1, dst_sel, out-of-range records read 0, and any byte alignment.
+TEST_CASE("rdna interp: tbuffer_load_format (8-bit formats, defaults, dst_sel, range)") {
+    auto p = program(R"(
+  tbuffer_load_format_xyzw v[4:7], v1, s[4:7], 0 format:[BUF_FMT_8_8_8_8_UNORM] idxen
+  tbuffer_load_format_xyzw v[8:11], v1, s[4:7], 0 format:[BUF_FMT_8_8_8_8_SNORM] idxen offset:1
+  tbuffer_load_format_xyzw v[12:15], v1, s[4:7], 0 format:[BUF_FMT_8_SINT] idxen offset:3
+  tbuffer_load_format_xyz v[16:18], v1, s[4:7], 0 format:[BUF_FMT_8_8_UINT] idxen offset:2
+  s_endpgm
+)");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    // Record r (stride 8, 2 records): bytes r*8 + {0x00, 0x80, 0xff, 0x7f, 0x01, 0xfe, 0x40, 0xc0}
+    Buffer buf{std::vector<uint8_t>(32, 0)};
+    const uint8_t rec[8] = {0x00, 0x80, 0xff, 0x7f, 0x01, 0xfe, 0x40, 0xc0};
+    for (unsigned r = 0; r < 2; ++r)
+        for (unsigned b = 0; b < 8; ++b)
+            buf.bytes[r * 8 + b] = rec[b];
+    Wave w = fresh();
+    w.s[4] = static_cast<uint32_t>(kBase);
+    w.s[5] = static_cast<uint32_t>(kBase >> 32) | (8u << 16); // stride 8
+    w.s[6] = 2;                                               // 2 records
+    w.s[7] = 0xfac;                                           // dst_sel X Y Z W
+    for (unsigned l = 0; l < 32; ++l)
+        w.v[1][l] = l; // lanes 0, 1 in range; 2.. out of range
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    // The reference converts as x * (1 / max) with the reciprocal rounded to f32 (the GPU path
+    // does the same; a division would leave its rounding unspecified), so a result may differ
+    // from the exact quotient by one ulp: the expectations are matched within 1 ulp.
+    auto near = [](uint32_t got, float want) {
+        uint32_t u;
+        std::memcpy(&u, &want, 4);
+        return got == u || got + 1 == u || got == u + 1;
+    };
+    for (unsigned l = 0; l < 2; ++l) {
+        // 8_8_8_8_UNORM: bytes 0..3
+        CHECK(near(w.v[4][l], 0.0f));
+        CHECK(near(w.v[5][l], 128.0f / 255.0f));
+        CHECK(near(w.v[6][l], 1.0f));
+        CHECK(near(w.v[7][l], 127.0f / 255.0f));
+        // 8_8_8_8_SNORM at offset 1: 0x80 = -128 -> -1 (clamped), 0xff = -1 -> -1/127, 0x7f -> 1,
+        // 0x01 -> 1/127
+        CHECK(near(w.v[8][l], -1.0f));
+        CHECK(near(w.v[9][l], -1.0f / 127.0f));
+        CHECK(near(w.v[10][l], 1.0f));
+        CHECK(near(w.v[11][l], 1.0f / 127.0f));
+        // 8_SINT at offset 3 (0x7f = 127): x = 127, y = z = 0, w = integer 1
+        CHECK(w.v[12][l] == 127u);
+        CHECK(w.v[13][l] == 0u);
+        CHECK(w.v[14][l] == 0u);
+        CHECK(w.v[15][l] == 1u);
+        // 8_8_UINT at offset 2: 0xff, 0x7f, then z = 0
+        CHECK(w.v[16][l] == 0xffu);
+        CHECK(w.v[17][l] == 0x7fu);
+        CHECK(w.v[18][l] == 0u);
+    }
+    for (unsigned l = 2; l < 32; ++l) // out of range records read 0 in every component
+        for (unsigned reg : {4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 15u, 16u, 17u})
+            CHECK(w.v[reg][l] == 0u);
 }
