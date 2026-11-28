@@ -159,6 +159,12 @@ enum class K {
     v_readlane_b32,
     image_load,
     image_store,
+    buffer_load,
+    buffer_store,
+    v_bfrev_b32,
+    s_bfe_u32,
+    v_interp,
+    exp,
     s_endpgm,
     s_branch,
     s_cbranch_scc0,
@@ -292,6 +298,20 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_readlane_b32);
         S(image_load);
         S(image_store);
+        S(v_bfrev_b32);
+        S(s_bfe_u32);
+        m["s_setprio"] = {K::nop};
+        S(exp);
+        for (const char* nm : {"v_interp_p1_f32", "v_interp_p2_f32", "v_interp_mov_f32"})
+            m[nm] = {K::v_interp};
+        static constexpr const char* kBl[] = {"buffer_load_dword", "buffer_load_dwordx2",
+                                              "buffer_load_dwordx3", "buffer_load_dwordx4"};
+        static constexpr const char* kBs[] = {"buffer_store_dword", "buffer_store_dwordx2",
+                                              "buffer_store_dwordx3", "buffer_store_dwordx4"};
+        for (unsigned i = 0; i < 4; ++i) {
+            m[kBl[i]] = {K::buffer_load, i + 1};
+            m[kBs[i]] = {K::buffer_store, i + 1};
+        }
         S(v_mov_b32);
         S(v_not_b32);
         S(v_cvt_f32_u32);
@@ -405,6 +425,13 @@ unsigned texel_bytes(uint32_t format) {
     default:
         return 0;
     }
+}
+
+uint32_t bitreverse32(uint32_t x) {
+    uint32_t r = 0;
+    for (unsigned i = 0; i < 32; ++i)
+        r |= ((x >> i) & 1u) << (31 - i);
+    return r;
 }
 
 bool compare(unsigned kind, uint32_t a, uint32_t b) {
@@ -768,6 +795,99 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             wave.scc = ex != 0;
             break;
         }
+        case K::s_bfe_u32: { // offset src1[4:0], width src1[22:16]
+            const uint32_t off = b & 31, width = (b >> 16) & 0x7f;
+            const uint32_t r =
+                width == 0 ? 0 : (a >> off) & (width >= 32 ? ~0u : ((1u << width) - 1));
+            c.swrite(d, r);
+            wave.scc = r != 0;
+            break;
+        }
+        case K::buffer_load:
+        case K::buffer_store: {
+            // V# (AMD RDNA2 ISA guide, table 37): linear (swizzle disabled) addressing
+            // base + soffset + index * stride + offset; range check by OOB_SELECT (table 35); out
+            // of range reads 0, writes are dropped.
+            const uint32_t* v = &wave.s[in.srsrc * 4];
+            const uint64_t base = v[0] | (uint64_t{v[1] & 0xffff} << 32);
+            const uint32_t stride = (v[1] >> 16) & 0x3fff, records = v[2], oob = (v[3] >> 28) & 3;
+            if ((v[1] >> 31) & 1)
+                return err("swizzled buffer (V# swizzle enable) not supported");
+            const uint32_t soff = in.soffset == op::kNull ? 0 : c.sread(in.soffset);
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const uint32_t index = in.idxen ? wave.v[in.vaddr][lane] : 0;
+                const uint32_t voff = in.offen ? wave.v[in.vaddr + (in.idxen ? 1 : 0)][lane] : 0;
+                const uint64_t offset = uint64_t{voff} + static_cast<uint32_t>(in.mem_offset);
+                const uint64_t payload = 4ull * e.n;
+                bool out = false;
+                switch (oob) {
+                case 0:
+                    out = index >= records || offset >= stride;
+                    break;
+                case 1:
+                    out = index >= records;
+                    break;
+                case 2:
+                    out = records == 0;
+                    break;
+                default:
+                    out = stride != 0 ? index >= records : offset + payload > records;
+                    break;
+                }
+                const uint64_t at = base + soff + uint64_t{index} * stride + offset;
+                for (unsigned k = 0; k < e.n; ++k) {
+                    if (e.k == K::buffer_load) {
+                        uint32_t x = 0;
+                        if (!out && !memory.read(at + 4ull * k, &x, 4))
+                            return err("buffer load out of memory");
+                        wave.v[in.vdata + k][lane] = x;
+                    } else if (!out &&
+                               !memory.write(at + 4ull * k, &wave.v[in.vdata + k][lane], 4)) {
+                        return err("buffer store out of memory");
+                    }
+                }
+            }
+            break;
+        }
+        case K::v_interp: {
+            // VINTRP: attr = simm16 >> 2, chan = simm16 & 3; p1/p2 use the barycentric in src0.
+            if (!memory.attribute)
+                return err("v_interp without an attribute source (not a pixel shader run)");
+            const unsigned attr = static_cast<unsigned>(in.simm16) >> 2,
+                           chan = static_cast<unsigned>(in.simm16) & 3;
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                float p[3];
+                if (!memory.attribute(lane, attr, chan, p))
+                    return err("attribute not provided");
+                uint32_t& dv = wave.v[in.dst - op::kVgpr][lane];
+                if (in.opcode == 0) // p1
+                    dv = u(std::fma(p[1] - p[0], f(wave.v[in.src[0] - op::kVgpr][lane]), p[0]));
+                else if (in.opcode == 1) // p2
+                    dv = u(std::fma(p[2] - p[0], f(wave.v[in.src[0] - op::kVgpr][lane]), f(dv)));
+                else { // mov: source field 0 P10, 1 P20, 2 P0
+                    const unsigned sel = (in.src[0] - op::kVgpr) & 3;
+                    dv = u(sel == 2 ? p[0] : sel == 0 ? p[1] - p[0] : p[2] - p[0]);
+                }
+            }
+            break;
+        }
+        case K::exp: {
+            if (!memory.exports)
+                return err("exp without an export sink");
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                uint32_t v[4];
+                const uint16_t src[4] = {in.src[0], in.src[1], in.src[2], in.sdata};
+                for (unsigned k = 0; k < 4; ++k)
+                    v[k] = wave.v[src[k] - op::kVgpr][lane];
+                memory.exports(lane, in.opcode, v, in.dmask, in.slc, in.glc, in.dlc,
+                               c.active(lane));
+            }
+            break;
+        }
         case K::image_load:
         case K::image_store: {
             // Linear (SW mode 0) 1D / 2D images. Loads: texel -> 4 channels (missing: 0, 0, 0, 1),
@@ -1059,6 +1179,9 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                     break;
                 case K::v_max_i32:
                     r = static_cast<int32_t>(x) > static_cast<int32_t>(y) ? x : y;
+                    break;
+                case K::v_bfrev_b32:
+                    r = bitreverse32(x);
                     break;
                 case K::v_mul_u32_u24:
                     r = (x & 0xffffff) * (y & 0xffffff);

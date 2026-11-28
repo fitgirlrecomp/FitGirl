@@ -92,6 +92,7 @@ set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RE
 # T4: null descriptors read zero (ADR-0001), under the validation layer with controls.
 add_subdirectory(gpu/null_descriptor)
 add_subdirectory(gpu/rdna_exec)
+add_subdirectory(gpu/rdna_gfx)
 
 # Shader translation over a corpus of dumped title shaders (outside the repository; set
 # HARNESS_SHADER_CORPUS_DIR to a directory of .bin files and HARNESS_SHADER_CORPUS_EXPECT to the

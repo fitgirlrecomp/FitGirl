@@ -28,7 +28,15 @@
 
 namespace shader::rdna {
 
+enum class Stage : uint8_t { compute, vertex, fragment };
+
 struct ComputeOptions {
+    // compute: as below. vertex / fragment (translate_stage): one invocation per lane; the
+    // title's VS/PS are wave64 in code and run with the upper half of the wave absent (EXEC and
+    // lane masks have a zero upper half), which check_partial_wave64 must accept first.
+    Stage stage = Stage::compute;
+    uint32_t push_offset = 0;            // first push constant word of this stage's user SGPRs
+    uint16_t bary_i = 0, bary_j = 1;     // fragment: VGPRs of the center barycentrics (I, J)
     uint32_t user_sgprs = 0;             // push constant words copied to s0..
     int tgid_sgpr[3] = {-1, -1, -1};     // SGPR receiving WorkgroupId.x/y/z
     uint32_t local_size[3] = {32, 1, 1}; // threads: a multiple of the wave size
@@ -41,5 +49,30 @@ struct ComputeOptions {
 
 std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
                                                                     const ComputeOptions& options);
+
+// What a translated stage needs from the backend (Sol's graphics bridge contract: stage I/O by
+// location, push constants shared by VS and FS).
+struct StageInterface {
+    Stage stage = Stage::compute;
+    uint32_t params = 0;           // vertex: output locations written (EXP PARAMn -> location n)
+    bool position = false;         // vertex: POS0 written
+    uint32_t smooth = 0, flat = 0; // fragment: input locations, perspective-smooth / flat
+    uint32_t colors = 0;           // fragment: color targets written (EXP MRTn -> location n)
+    bool depth = false;            // fragment: MRTZ depth export (FragDepth)
+    bool kills = false;            // fragment: may discard (EXP with VM and the lane's EXEC clear)
+    uint32_t push_words = 0;       // push constant words read (push_offset + user_sgprs)
+};
+struct StageResult {
+    std::vector<uint32_t> spirv;
+    StageInterface io;
+};
+std::expected<StageResult, std::string> translate_stage(std::span<const Inst> program,
+                                                        const ComputeOptions& options);
+
+// Running a wave64 graphics program with only 32 lanes present is valid only when no
+// instruction observes lanes 32..63 or the wave's composition. Refused (named in the error):
+// v_readlane/v_writelane with a lane that is not a constant below 32, s_bcnt*, s_ff*, s_flbit*,
+// v_mbcnt_*, ds_permute/bpermute/swizzle, ds_append/consume, GWS.
+std::expected<void, std::string> check_partial_wave64(std::span<const Inst> program);
 
 } // namespace shader::rdna
