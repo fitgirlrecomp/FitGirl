@@ -7,6 +7,12 @@ add_library(shader_container STATIC src/container.cpp)
 target_include_directories(shader_container PUBLIC include)
 target_link_libraries(shader_container PRIVATE harness_options)
 
+# RDNA2 frontend (own code, no dependency): decoder first; always built (unit-tested against
+# llvm-mc as the oracle, tests/test_rdna_decode.cpp).
+add_library(shader_rdna STATIC src/rdna/decode.cpp)
+target_include_directories(shader_rdna PUBLIC include)
+target_link_libraries(shader_rdna PRIVATE harness_options)
+
 set(_dxs "${HARNESS_DXIL_SPIRV_DIR}")
 set(_dxs_libs
     "${_dxs}/build/libdxil-spirv-c-static.a" "${_dxs}/build/libdxil-converter.a"
