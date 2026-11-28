@@ -3,6 +3,7 @@
 #include "interp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -841,9 +842,12 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             // 2D sampling of a linear one-level T# (image_load's formats) with the S# in 4 SGPRs,
             // decoded here from the raw fields (AMD RDNA2 ISA guide, tables 45 and 46) and
             // filtered with Vulkan's formulas (texel coordinates, wrapping, linear weights):
-            // point or bilinear (mag = min filter: one level, so the LOD never matters), clamp
-            // modes Wrap, Mirror, ClampLastTexel, MirrorOnceLastTexel. Any other field value is
-            // refused, by name.
+            // point or bilinear mag / min filters, clamp modes Wrap, Mirror, ClampLastTexel,
+            // MirrorOnceLastTexel. Any other field value is refused, by name.
+            // LOD (Vulkan's scale factor; it only selects mag (lambda <= 0) or min, one level):
+            // image_sample: from coarse derivatives of the quad's coordinate VGPRs (lanes 4q + 1
+            // and 4q + 2 minus 4q, whatever their EXEC bits: see the translator's emit_sample),
+            // plus the S# LOD bias, clamped to the S# min / max LOD; image_sample_lz: 0.
             const ImageDesc t = image_desc(wave, static_cast<uint16_t>(in.srsrc * 4));
             const uint32_t* smp = &wave.s[in.ssamp * 4];
             const uint32_t* tw = &wave.s[in.srsrc * 4];
@@ -856,8 +860,17 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 return err("image_sample: T# type / tiled layout / format not supported");
             if (((tw[3] >> 12) & 0xff) != 0)
                 return err("image_sample: T# with more than one mip level");
-            if (mag != min || mag > 1 || clamp[0] > 3 || clamp[1] > 3)
-                return err("image_sample: S# filters (mag != min or anisotropic) or border clamp");
+            if (mag > 1 || min > 1 || clamp[0] > 3 || clamp[1] > 3)
+                return err("image_sample: S# anisotropic filters or border clamp");
+            const float min_lod = static_cast<float>(smp[1] & 0xfff) / 256.0f;
+            const float max_lod = static_cast<float>((smp[1] >> 12) & 0xfff) / 256.0f;
+            int32_t bias_raw = static_cast<int32_t>(smp[2] & 0x3fff); // s6.8, bits 77:64
+            if (bias_raw & 0x2000)
+                bias_raw -= 0x4000;
+            const float bias = static_cast<float>(bias_raw) / 256.0f;
+            const bool implicit = e.n == 0;
+            if (implicit && (wave.lanes % 4) != 0)
+                return err("image_sample: implicit LOD needs whole quads");
             if ((smp[0] &
                  ((7u << 9) | (1u << 15) | (1u << 19) | (1u << 20) | (1u << 27) | (3u << 29))) ||
                 ((smp[2] >> 14) & 0x3f) || ((smp[2] >> 24) & 3))
@@ -912,13 +925,31 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 }
                 return true;
             };
+            // All lanes sample before any result is written: the destination may overlap the
+            // coordinate VGPRs that other lanes of the quad still need for derivatives.
+            std::vector<std::array<uint32_t, 4>> result(wave.lanes);
             for (unsigned lane = 0; lane < wave.lanes; ++lane) {
                 if (!c.active(lane))
                     continue;
                 const float uu = f(wave.v[in.vaddr][lane]) * static_cast<float>(t.width);
                 const float vv = f(wave.v[in.vaddr + 1][lane]) * static_cast<float>(t.height);
+                float lambda = 0;
+                if (implicit) {
+                    const unsigned q = lane & ~3u;
+                    auto coord = [&](unsigned l, unsigned k) {
+                        return f(wave.v[in.vaddr + k][l]) *
+                               static_cast<float>(k == 0 ? t.width : t.height);
+                    };
+                    const float dudx = coord(q + 1, 0) - coord(q, 0), dvdx = coord(q + 1, 1) - coord(q, 1);
+                    const float dudy = coord(q + 2, 0) - coord(q, 0), dvdy = coord(q + 2, 1) - coord(q, 1);
+                    const float rho = std::fmax(std::sqrt(dudx * dudx + dvdx * dvdx),
+                                                std::sqrt(dudy * dudy + dvdy * dvdy));
+                    lambda = std::log2(rho) + bias;
+                }
+                lambda = std::clamp(lambda, min_lod, max_lod);
+                const uint32_t filter = lambda <= 0 ? mag : min;
                 float ch[4];
-                if (mag == 0) {
+                if (filter == 0) {
                     if (!fetch(static_cast<int64_t>(std::floor(uu)),
                                static_cast<int64_t>(std::floor(vv)), ch))
                         return err("image sample out of memory");
@@ -935,13 +966,18 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                         ch[k] = (1 - wa) * (1 - wb) * q[0][k] + wa * (1 - wb) * q[1][k] +
                                 (1 - wa) * wb * q[2][k] + wa * wb * q[3][k];
                 }
-                unsigned out = 0;
                 for (unsigned k = 0; k < 4; ++k) {
                     const uint32_t sel = t.sel[k];
-                    const float v = sel == 0 ? 0.0f : sel == 1 ? 1.0f : ch[sel - 4];
-                    if ((in.dmask >> k) & 1)
-                        wave.v[in.vdata + out++][lane] = u(v);
+                    result[lane][k] = u(sel == 0 ? 0.0f : sel == 1 ? 1.0f : ch[sel - 4]);
                 }
+            }
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                unsigned out = 0;
+                for (unsigned k = 0; k < 4; ++k)
+                    if ((in.dmask >> k) & 1)
+                        wave.v[in.vdata + out++][lane] = result[lane][k];
             }
             break;
         }
