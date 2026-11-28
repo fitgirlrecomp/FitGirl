@@ -32,7 +32,9 @@ struct Buffer {
                               return false;
                           std::memcpy(bytes.data() + (a - kBase), in, n);
                           return true;
-                      }};
+                      },
+                      {},
+                      {}};
     }
     uint32_t dword(size_t i) const {
         uint32_t v;

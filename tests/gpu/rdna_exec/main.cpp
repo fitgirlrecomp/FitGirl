@@ -346,7 +346,9 @@ int main(int argc, char** argv) {
                 return false;
             std::memcpy(reinterpret_cast<uint8_t*>(cpu.data()) + (a - address), in, b);
             return true;
-        }};
+        },
+        {},
+        {}};
     for (uint32_t y = 0; y < gy; ++y)
         for (uint32_t x = 0; x < gx; ++x) {
             shader::rdna::Wave w;
