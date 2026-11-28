@@ -1,0 +1,111 @@
+// C ABI 3 of the shader translator: RDNA2 machine code to SPIR-V (include/shader/shader_c.h).
+#include <shader/shader_c.h>
+
+#include <cstring>
+#include <new>
+#include <string>
+#include <vector>
+
+#include "rdna/decode.hpp"
+#include "rdna/translate.hpp"
+
+namespace {
+
+struct Owned {
+    xsh_rdna_result result{};
+    std::vector<uint32_t> words;
+    std::string entry_point, message;
+    std::vector<xsh_rdna_texture> textures;
+};
+
+xsh_rdna_source convert(const shader::rdna::DescriptorSource& d) {
+    return {static_cast<uint32_t>(d.kind), d.sgpr, d.offset, d.index_sgpr, d.index_shift, d.dwords};
+}
+
+} // namespace
+
+extern "C" {
+
+XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
+                                            const xsh_rdna_options* in) {
+    Owned* o = new (std::nothrow) Owned;
+    if (o == nullptr)
+        return nullptr;
+    o->result.base.format = XSH_FORMAT_UNKNOWN;
+    try {
+        if (code == nullptr || bytes == 0 || (bytes & 3) != 0 || in == nullptr ||
+            in->size < sizeof(xsh_rdna_options) || in->stage < XSH_RDNA_COMPUTE ||
+            in->stage > XSH_RDNA_FRAGMENT) {
+            o->result.base.status = XSH_ERROR_ARGUMENT;
+            o->message = "bad arguments (null, unaligned code, or bad options)";
+        } else {
+            std::vector<uint32_t> w(bytes / 4);
+            std::memcpy(w.data(), code, bytes);
+            auto d = shader::rdna::decode(w);
+            if (!d) {
+                o->result.base.status = XSH_ERROR_TRANSLATION;
+                o->message = "decode failed: " + d.error().message;
+            } else {
+                for (size_t i = 0; i < d->size(); ++i) // the program ends at its first s_code_end
+                    if ((*d)[i].name != nullptr && std::string((*d)[i].name) == "s_code_end") {
+                        d->resize(i);
+                        break;
+                    }
+                shader::rdna::ComputeOptions opt;
+                opt.stage = in->stage == XSH_RDNA_VERTEX     ? shader::rdna::Stage::vertex
+                            : in->stage == XSH_RDNA_FRAGMENT ? shader::rdna::Stage::fragment
+                                                             : shader::rdna::Stage::compute;
+                opt.push_offset = in->push_offset;
+                opt.user_sgprs = in->user_sgprs;
+                opt.wave_size = in->wave_size;
+                opt.bary_i = static_cast<uint16_t>(in->bary_i);
+                opt.bary_j = static_cast<uint16_t>(in->bary_j);
+                for (int i = 0; i < 3; ++i) {
+                    opt.tgid_sgpr[i] = in->tgid_sgpr[i];
+                    opt.local_size[i] = in->local_size[i];
+                }
+                opt.local_id_vgprs = in->local_id_vgprs;
+                auto r = shader::rdna::translate_stage(*d, opt);
+                if (!r) {
+                    o->message = std::move(r.error());
+                    o->result.base.status = XSH_ERROR_TRANSLATION;
+                } else {
+                    o->words = std::move(r->spirv);
+                    o->entry_point = "main";
+                    const auto& io = r->io;
+                    o->result.stage = in->stage;
+                    o->result.params = io.params;
+                    o->result.position = io.position;
+                    o->result.smooth = io.smooth;
+                    o->result.flat = io.flat;
+                    o->result.colors = io.colors;
+                    o->result.depth = io.depth;
+                    o->result.kills = io.kills;
+                    o->result.push_words = io.push_words;
+                    for (const auto& t : io.textures)
+                        o->textures.push_back({convert(t.image), convert(t.sampler)});
+                    o->result.base.status = XSH_OK;
+                }
+            }
+        }
+    } catch (...) {
+        o->words.clear();
+        o->result.base.status = XSH_ERROR_INTERNAL;
+        o->message = "internal error (exception)";
+    }
+    if (o->result.base.status == XSH_OK) {
+        o->result.base.words = o->words.data();
+        o->result.base.word_count = o->words.size();
+        o->result.base.entry_point = o->entry_point.c_str();
+        o->result.texture_count = static_cast<uint32_t>(o->textures.size());
+        o->result.textures = o->textures.data();
+    }
+    o->result.base.message = o->message.c_str();
+    return &o->result;
+}
+
+XSH_API void xsh_rdna_result_free(xsh_rdna_result* result) {
+    delete reinterpret_cast<Owned*>(result);
+}
+
+} // extern "C"

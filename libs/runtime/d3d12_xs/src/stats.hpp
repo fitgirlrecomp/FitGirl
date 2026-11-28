@@ -31,6 +31,9 @@ enum Counter : unsigned {
     kShaderTranslateUs,    // total translation time, microseconds
     kUnresolvedListOps,    // console list calls recorded but not implemented (slot 74)
     kTextureLayoutTransitions, // enhanced-barrier texture entries seen (layouts not applied: no VkImage yet)
+    kRdnaPsOk, kRdnaPsFailed, kRdnaVsOk, kRdnaVsFailed, // distinct stage codes (probe only)
+    kGraphicsBound,        // SetPipelineState with a final graphics pipeline
+    kGraphicsTranslatable, // ... whose VS and PS both translated (still no VkPipeline)
     kFinalPipelines,       // console slot 55 final graphics pipelines (recorded, not executable)
     kClears,               // ClearRenderTargetView recorded (vkCmdClearColorImage)
     kPresents,             // queue slot 35 present requests (recorded; no display output yet)

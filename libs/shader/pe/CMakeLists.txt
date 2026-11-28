@@ -11,7 +11,10 @@ set(DXIL_SPIRV_SOURCE "" CACHE PATH "dxil-spirv source directory")
 
 add_library(xshader SHARED
     "${SHADER_SRC}/src/c_api.cpp" "${SHADER_SRC}/src/container.cpp"
-    "${SHADER_SRC}/src/dxil_frontend.cpp" "${SHADER_SRC}/src/translate.cpp")
+    "${SHADER_SRC}/src/dxil_frontend.cpp" "${SHADER_SRC}/src/translate.cpp"
+    "${SHADER_SRC}/src/rdna_c_api.cpp" "${SHADER_SRC}/src/rdna/decode.cpp"
+    "${SHADER_SRC}/src/rdna/interp.cpp" "${SHADER_SRC}/src/rdna/resource.cpp"
+    "${SHADER_SRC}/src/rdna/translate.cpp")
 set_target_properties(xshader PROPERTIES PREFIX "" OUTPUT_NAME xshader)
 target_compile_definitions(xshader PRIVATE XSH_BUILD)
 target_include_directories(xshader PRIVATE "${SHADER_SRC}/include")

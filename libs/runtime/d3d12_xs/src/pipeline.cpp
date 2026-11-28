@@ -79,7 +79,30 @@ struct XshOptions {
     const XshRootBinding* bindings;
     uint32_t binding_count;
 };
+// xsh_rdna_options / xsh_rdna_result (ABI 3).
+struct XshRdnaOptions {
+    uint32_t size, stage, push_offset, user_sgprs, wave_size, bary_i, bary_j;
+    int32_t tgid_sgpr[3];
+    uint32_t local_size[3];
+    uint32_t local_id_vgprs;
+};
+struct XshRdnaSource {
+    uint32_t kind, sgpr, offset;
+    int32_t index_sgpr;
+    uint32_t index_shift, dwords;
+};
+struct XshRdnaTexture {
+    XshRdnaSource image, sampler;
+};
+struct XshRdnaResult {
+    XshResult base;
+    uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words,
+        texture_count;
+    const XshRdnaTexture* textures;
+};
 struct Xshader {
+    XshRdnaResult* (*translate_rdna)(const void*, uint64_t, const XshRdnaOptions*);
+    void (*release_rdna)(XshRdnaResult*);
     uint32_t (*abi_version)();
     XshResult* (*translate)(const void*, uint64_t);
     void (*release)(XshResult*);
@@ -104,12 +127,21 @@ const Xshader* xshader() {
                 reinterpret_cast<XshResult* (*)(const void*, uint64_t, const XshOptions*)>(
                     GetProcAddress(dll, "xsh_translate_with"));
         }
+        if (dll != nullptr) {
+            api.translate_rdna = reinterpret_cast<XshRdnaResult* (*)(
+                const void*, uint64_t, const XshRdnaOptions*)>(
+                GetProcAddress(dll, "xsh_translate_rdna"));
+            api.release_rdna =
+                reinterpret_cast<void (*)(XshRdnaResult*)>(GetProcAddress(dll, "xsh_rdna_result_free"));
+        }
         const bool ok = api.abi_version && api.translate && api.release && api.translate_with &&
                         api.abi_version() >= 2;
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? "xshader.dll (ABI 2) loaded"
+            .str(ok ? (api.abi_version() >= 3 && api.translate_rdna != nullptr
+                          ? "xshader.dll (ABI 3, RDNA2 stages available) loaded"
+                          : "xshader.dll (ABI 2) loaded")
                     : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
             .emit();
     }
@@ -491,6 +523,14 @@ uint32_t stream_pipeline_release(StreamPipeline* p) {
 namespace {
 constinit void* g_vt_isa_pipeline[kSlots] = {};
 constexpr uint32_t kIsaMaxStages = 5;
+// The result of translating one stage of an ISA pipeline (kept: the SPIR-V and the interface).
+struct RdnaStage {
+    uint8_t state; // 0 not tried, 1 translated, 2 failed
+    uint32_t* words;
+    uint64_t word_count;
+    uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words;
+    uint32_t texture_count;
+};
 constexpr uint32_t kIsaBlobs = 2 + 2 * kIsaMaxStages; // a, b, then {code, meta} per stage
 struct IsaPipeline {
     Object header;
@@ -501,6 +541,8 @@ struct IsaPipeline {
     uint64_t code_hash[kIsaMaxStages];
     uint8_t* blob[kIsaBlobs]; // HeapAlloc'd copies
     uint64_t bytes[kIsaBlobs];
+    // RDNA2 stage translation, on demand (rdna_stage): 0 not tried, 1 translated, 2 failed.
+    RdnaStage stage[kIsaMaxStages];
 };
 uint32_t isa_pipeline_add_ref(IsaPipeline* p) {
     return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
@@ -511,11 +553,124 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
         for (uint32_t i = 0; i < kIsaBlobs; ++i)
             if (p->blob[i] != nullptr)
                 HeapFree(GetProcessHeap(), 0, p->blob[i]);
+        for (auto& s : p->stage)
+            if (s.words != nullptr)
+                HeapFree(GetProcessHeap(), 0, s.words);
         HeapFree(GetProcessHeap(), 0, p);
     }
     return left;
 }
 } // namespace
+
+// Translates stage `k` of a graphics pipeline (once; the result stays in the pipeline). Stage 0
+// is the pixel shader and stage 1 the vertex shader in every pipeline observed (2 stages). The
+// push block layout is the title's ABI as the VS/PS GPU test decodes it from its code: VS user
+// SGPRs s0..s9 at push word 0, PS s0..s12 at word 16; the user SGPR count of a given pipeline
+// is not read from its metadata yet (13 covers both), and wave64 is assumed (observed for every
+// PS; the VS size is undetermined). `message` receives the translator's text on failure.
+bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t message_bytes) {
+    RdnaStage& s = p->stage[k];
+    if (s.state != 0) {
+        if (message_bytes != 0)
+            message[0] = 0;
+        return s.state == 1;
+    }
+    const Xshader* x = xshader();
+    if (x == nullptr || x->translate_rdna == nullptr || k >= p->stages) {
+        s.state = 2;
+        return false;
+    }
+    XshRdnaOptions o{};
+    o.size = sizeof o;
+    o.stage = k == 0 ? 3 : 2; // fragment, vertex
+    o.wave_size = 64;
+    o.bary_i = 0; // pixel shaders: center barycentrics I, J in v0, v1
+    o.bary_j = 1;
+    o.user_sgprs = 13;
+    o.push_offset = k == 0 ? 16 : 0;
+    o.tgid_sgpr[0] = o.tgid_sgpr[1] = o.tgid_sgpr[2] = -1;
+    o.local_size[0] = 32;
+    o.local_size[1] = o.local_size[2] = 1;
+    o.local_id_vgprs = 1;
+    XshRdnaResult* r = x->translate_rdna(p->blob[2 + 2 * k], p->bytes[2 + 2 * k], &o);
+    if (r == nullptr) {
+        s.state = 2;
+        return false;
+    }
+    const bool ok = r->base.status == 0;
+    if (ok) {
+        s.words = static_cast<uint32_t*>(HeapAlloc(GetProcessHeap(), 0, r->base.word_count * 4));
+        if (s.words == nullptr) {
+            x->release_rdna(r);
+            s.state = 2;
+            return false;
+        }
+        __builtin_memcpy(s.words, r->base.words, r->base.word_count * 4);
+        s.word_count = r->base.word_count;
+        s.stage = r->stage;
+        s.params = r->params;
+        s.position = r->position;
+        s.smooth = r->smooth;
+        s.flat = r->flat;
+        s.colors = r->colors;
+        s.depth = r->depth;
+        s.kills = r->kills;
+        s.push_words = r->push_words;
+        s.texture_count = r->texture_count;
+    }
+    if (message_bytes != 0) {
+        uint32_t i = 0;
+        for (; r->base.message != nullptr && r->base.message[i] != 0 && i + 1 < message_bytes; ++i)
+            message[i] = r->base.message[i];
+        message[i] = 0;
+    }
+    x->release_rdna(r);
+    s.state = ok ? 1 : 2;
+    return ok;
+}
+
+// Diagnostic (D3D12XS_RDNA_PROBE=1, off by default): translate every distinct stage code of the
+// graphics pipelines as they are registered, to measure how many of the title's stages the
+// RDNA2 frontend accepts. Translation is otherwise on demand. Counts are per distinct code hash.
+void rdna_probe(IsaPipeline* p) {
+    static constinit int enabled = 0; // 0 unknown, 1 off, 2 on
+    if (enabled == 0) {
+        char v[4] = {};
+        enabled = GetEnvironmentVariableA("D3D12XS_RDNA_PROBE", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+    }
+    if (enabled != 2)
+        return;
+    static constinit uint64_t seen[1 << 15] = {};
+    static constinit uint32_t failed_logged = 0;
+    for (uint32_t k = 0; k < p->stages && k < 2; ++k) {
+        const uint64_t h = p->code_hash[k] | 1;
+        uint32_t i = static_cast<uint32_t>(h >> 7) & ((1u << 15) - 1);
+        bool known = false;
+        while (seen[i] != 0) {
+            if (seen[i] == h) {
+                known = true;
+                break;
+            }
+            i = (i + 1) & ((1u << 15) - 1);
+        }
+        if (known)
+            continue;
+        seen[i] = h;
+        char msg[200];
+        const bool ok = rdna_translate_stage(p, k, msg, sizeof msg);
+        stats::add(ok ? (k == 0 ? stats::kRdnaPsOk : stats::kRdnaVsOk)
+                      : (k == 0 ? stats::kRdnaPsFailed : stats::kRdnaVsFailed));
+        if (!ok && failed_logged++ < 20000)
+            Line()
+                .str("d3d12_xs.dll: rdna stage NOT translated: ")
+                .str(k == 0 ? "pixel" : "vertex")
+                .kv("code_hash", p->code_hash[k])
+                .kv("code_bytes", p->bytes[2 + 2 * k])
+                .str(" message=")
+                .str(msg)
+                .emit();
+    }
+}
 
 HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, void* caller,
                             bool graphics) {
@@ -629,6 +784,8 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
                graphics ? "ID3D12PipelineState(ISA graphics)" : "ID3D12PipelineState(ISA compute)",
                &kPipelineIid};
     p->refs = 1;
+    if (graphics)
+        rdna_probe(p);
     *out = p;
     return kOk;
 }
@@ -708,6 +865,48 @@ HRESULT create_final_pipeline(const void* base, uint64_t count, const void* stat
             .emit();
     *out = p;
     return kOk;
+}
+
+// Called when a list binds a pipeline (SetPipelineState): a final graphics pipeline gets its
+// stages translated now (the first use), and the outcome is logged and counted. Binding does
+// not create a VkPipeline: that is not implemented, so nothing here makes a pipeline executable.
+void graphics_pipeline_bound(const void* pso, void* caller) {
+    auto* f = const_cast<FinalPipeline*>(static_cast<const FinalPipeline*>(pso));
+    if (f == nullptr || f->header.magic != rt::com::kObjectMagic ||
+        f->header.vtable != g_vt_final_pipeline)
+        return;
+    stats::add(stats::kGraphicsBound);
+    IsaPipeline* b = f->base;
+    char msg[2][200] = {};
+    bool ok[2] = {};
+    bool fresh = false;
+    for (uint32_t k = 0; k < b->stages && k < 2; ++k) {
+        fresh |= b->stage[k].state == 0;
+        ok[k] = rdna_translate_stage(b, k, msg[k], sizeof msg[k]);
+    }
+    const bool both = b->stages >= 2 && ok[0] && ok[1];
+    if (both)
+        stats::add(stats::kGraphicsTranslatable);
+    if (fresh) {
+        Line l;
+        l.str("d3d12_xs.dll: graphics pipeline bound")
+            .kv("final", reinterpret_cast<uint64_t>(f))
+            .kv("stages", b->stages)
+            .kv("ps_code", b->code_hash[0])
+            .str(ok[0] ? " ps=translated" : " ps=NOT translated: ")
+            .str(ok[0] ? "" : msg[0])
+            .kv("vs_code", b->stages > 1 ? b->code_hash[1] : 0)
+            .str(ok[1] ? " vs=translated" : " vs=NOT translated: ")
+            .str(ok[1] ? "" : msg[1]);
+        if (ok[0])
+            l.kv("ps_colors", b->stage[0].colors)
+                .kv("ps_smooth", b->stage[0].smooth)
+                .kv("ps_flat", b->stage[0].flat)
+                .kv("ps_textures", b->stage[0].texture_count);
+        if (ok[1])
+            l.kv("vs_params", b->stage[1].params);
+        l.kv("caller", reinterpret_cast<uint64_t>(caller)).emit();
+    }
 }
 
 uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes) {

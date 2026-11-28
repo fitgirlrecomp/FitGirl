@@ -206,6 +206,7 @@ int main(int argc, char** argv) {
     for (const auto& t : ft->io.textures) {
         auto show = [](const shader::rdna::DescriptorSource& d) {
             return (d.kind == shader::rdna::DescriptorSource::Kind::user_sgprs ? "user SGPRs from s"
+                    : d.kind == shader::rdna::DescriptorSource::Kind::literal  ? "literal (s"
                     : d.kind == shader::rdna::DescriptorSource::Kind::table32  ? "table32 at s"
                                                                                : "table64 at s") +
                    std::to_string(d.sgpr) + " + " + std::to_string(d.offset) +
@@ -439,7 +440,9 @@ int main(int argc, char** argv) {
     if (!ft->io.textures.empty()) {
         const std::span<const uint32_t> ps_sgprs(push + kPsPush, fo.user_sgprs);
         auto read_desc = [&](const shader::rdna::DescriptorSource& src, uint32_t* out) {
-            if (auto a = shader::rdna::descriptor_address(src, ps_sgprs)) {
+            if (src.kind == shader::rdna::DescriptorSource::Kind::literal) {
+                std::memcpy(out, src.literal, 4 * src.dwords);
+            } else if (auto a = shader::rdna::descriptor_address(src, ps_sgprs)) {
                 if (*a < address || *a + 4 * src.dwords > address + kBytes)
                     die(1, "descriptor address outside the buffer");
                 std::memcpy(out, &init[(*a - address) / 4], 4 * src.dwords);

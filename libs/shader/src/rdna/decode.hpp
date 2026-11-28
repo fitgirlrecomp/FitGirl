@@ -68,6 +68,7 @@ struct Inst {
     uint16_t dst = 0, sdst = 0, src[3] = {0, 0, 0};
     int32_t simm16 = 0;                            // SOPK / SOPP
     uint8_t abs = 0, neg = 0, omod = 0, opsel = 0; // VOP3 modifiers (bit per source)
+    uint8_t opsel_hi = 0, neg_hi = 0;               // VOP3P: opsel_hi[2:0], neg_hi[2:0] (abs for mix)
     bool clamp = false;
 
     // SMEM: sdata, sbase (SGPR pair index * 2), offset (21-bit signed), soffset (operand or 125)

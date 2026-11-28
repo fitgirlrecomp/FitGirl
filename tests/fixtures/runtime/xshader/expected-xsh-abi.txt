@@ -1,8 +1,13 @@
 x1 xshader.dll loaded observed=1 expected=1 ok
 x1 exports present observed=1 expected=1 ok
-x2 ABI version 2 observed=1 expected=1 ok
+x2 ABI version 3 (2 plus the RDNA2 stage entry point) observed=1 expected=1 ok
 x2 xsh_translate_with exported observed=1 expected=1 ok
 x3 null blob: argument error with a message observed=1 expected=1 ok
 x4 junk: unsupported, format unknown observed=1 expected=1 ok
 x4 translate_with(null options) behaves like translate observed=1 expected=1 ok
+x5 xsh_translate_rdna exported observed=1 expected=1 ok
+x5 fragment stage translates: SPIR-V magic, MRT0 written, no textures observed=1 expected=1 ok
+x5 bad stage: argument error with a message observed=1 expected=1 ok
+x5 null code: argument error observed=1 expected=1 ok
+x5 undecodable code is refused, not translated observed=1 expected=1 ok
 result PASS

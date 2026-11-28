@@ -180,6 +180,9 @@ std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> w
                 in.src[1] = static_cast<uint16_t>(bits(w1, 17, 9));
                 in.src[2] = static_cast<uint16_t>(bits(w1, 26, 18));
                 in.neg = static_cast<uint8_t>(bits(w1, 31, 29));
+                in.neg_hi = static_cast<uint8_t>(bits(w, 10, 8));
+                in.opsel = static_cast<uint8_t>(bits(w, 13, 11));
+                in.opsel_hi = static_cast<uint8_t>(bits(w1, 28, 27) | (bits(w, 14, 14) << 2));
                 in.name = t.get(in.format, in.opcode);
                 literal = in.src[0] == op::kLiteral || in.src[1] == op::kLiteral ||
                           in.src[2] == op::kLiteral;

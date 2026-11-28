@@ -456,6 +456,7 @@ void list_set_pipeline_state(CommandList* l, const void* pso) {
              reinterpret_cast<uint64_t>(pso));
     VkPipeline p = VK_NULL_HANDLE;
     const RootLayout* root = nullptr;
+    graphics_pipeline_bound(pso, __builtin_return_address(0));
     l->compute_pso = pso;
     l->compute_pipeline = compute_pipeline_info(pso, &p, &root) ? p : VK_NULL_HANDLE;
 }

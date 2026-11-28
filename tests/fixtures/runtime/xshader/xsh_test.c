@@ -50,7 +50,7 @@ void start(void) {
     free_fn release = (free_fn)GetProcAddress(dll, "xsh_result_free");
     pass &= ok("x1 exports present", version && translate && release);
     if (!(version && translate && release)) finish(1, 0);
-    pass &= ok("x2 ABI version 2", version() == 2);
+    pass &= ok("x2 ABI version 3 (2 plus the RDNA2 stage entry point)", version() == 3);
     translate_with_fn translate_with = (translate_with_fn)GetProcAddress(dll, "xsh_translate_with");
     pass &= ok("x2 xsh_translate_with exported", translate_with != 0);
     xsh_result* r = translate(0, 0);
@@ -63,6 +63,49 @@ void start(void) {
     r = translate_with ? translate_with(junk, sizeof junk, 0) : 0;
     pass &= ok("x4 translate_with(null options) behaves like translate", r && r->status == 2 && r->format == 0);
     if (r) release(r);
+
+    /* ABI 3: RDNA2 machine code (v_bfrev_b32 v0, 60; exp mrt0 ... done compr vm; s_endpgm, the
+     * shape of a title pixel shader writing a constant color) translated as a fragment stage. */
+    typedef struct {
+        unsigned size, stage, push_offset, user_sgprs, wave_size, bary_i, bary_j;
+        int tgid_sgpr[3];
+        unsigned local_size[3], local_id_vgprs;
+    } rdna_options;
+    typedef struct {
+        xsh_result base;
+        unsigned stage, params, position, smooth, flat, colors, depth, kills, push_words,
+            texture_count;
+        const void* textures;
+    } rdna_result;
+    typedef rdna_result* (*rdna_fn)(const void*, unsigned long long, const rdna_options*);
+    typedef void (*rdna_free_fn)(rdna_result*);
+    rdna_fn rdna = (rdna_fn)GetProcAddress(dll, "xsh_translate_rdna");
+    rdna_free_fn rdna_free = (rdna_free_fn)GetProcAddress(dll, "xsh_rdna_result_free");
+    pass &= ok("x5 xsh_translate_rdna exported", rdna && rdna_free);
+    if (rdna && rdna_free) {
+        static const unsigned char code[] = {0xbc, 0x70, 0x00, 0x7e, 0x0f, 0x1c, 0x00, 0xf8,
+                                             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0xbf};
+        rdna_options o = {sizeof(rdna_options), 3, 16, 13, 64, 0, 1, {-1, -1, -1}, {32, 1, 1}, 1};
+        rdna_result* rr = rdna(code, sizeof code, &o);
+        pass &= ok("x5 fragment stage translates: SPIR-V magic, MRT0 written, no textures",
+                   rr && rr->base.status == 0 && rr->base.word_count > 5 &&
+                       rr->base.words[0] == 0x07230203u && rr->colors == 1 && rr->texture_count == 0);
+        if (rr) rdna_free(rr);
+        o.stage = 9;
+        rr = rdna(code, sizeof code, &o);
+        pass &= ok("x5 bad stage: argument error with a message",
+                   rr && rr->base.status == 1 && rr->base.message && rr->base.message[0]);
+        if (rr) rdna_free(rr);
+        rr = rdna(0, 0, &o);
+        pass &= ok("x5 null code: argument error", rr && rr->base.status == 1);
+        if (rr) rdna_free(rr);
+        o.stage = 3;
+        static const unsigned char junk_code[] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        rr = rdna(junk_code, sizeof junk_code, &o);
+        pass &= ok("x5 undecodable code is refused, not translated",
+                   rr && rr->base.status != 0 && rr->base.words == 0);
+        if (rr) rdna_free(rr);
+    }
 
     /* Differential mode: pairs IN OUT; one line per pair, failures counted. */
     unsigned short* cmd = GetCommandLineW();
