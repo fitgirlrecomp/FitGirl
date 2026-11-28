@@ -118,3 +118,5 @@ if(HARNESS_RDNA_CORPUS_DIR)
     set_tests_properties(rdna_corpus PROPERTIES ENVIRONMENT "HARNESS_RDNA_CORPUS_DIR=${HARNESS_RDNA_CORPUS_DIR}"
                          TIMEOUT 900)
 endif()
+
+add_subdirectory(gpu/lifecycle)

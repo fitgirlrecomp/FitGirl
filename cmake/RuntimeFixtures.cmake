@@ -837,3 +837,24 @@ if(HARNESS_MINGW_CC)
 endif()
 add_test(NAME vk_validation_verdict_control COMMAND "${CMAKE_SOURCE_DIR}/tests/runtime/test_vk_validation_verdict.sh" "${CMAKE_SOURCE_DIR}")
 set_tests_properties(vk_validation_verdict_control PROPERTIES SKIP_RETURN_CODE 77)
+
+# Controlled Wine/native loader teardown probe. Leak variants are manual experimental controls.
+set(_lifecycle_out "${_rt_out}/vulkan-lifecycle")
+foreach(mode clean leak)
+    set(_life_flags)
+    if(mode STREQUAL "leak")
+        set(_life_flags -DPROBE_LEAK)
+    endif()
+    add_custom_command(OUTPUT "${_lifecycle_out}/${mode}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_lifecycle_out}"
+        COMMAND ${_rt_cc} ${_life_flags} -I "${CMAKE_BINARY_DIR}/runtime/vk-include" -std=c++23
+            -o "${_lifecycle_out}/${mode}.exe" "${CMAKE_SOURCE_DIR}/tests/gpu/lifecycle/probe.cpp"
+            "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${CMAKE_SOURCE_DIR}/tests/gpu/lifecycle/probe.cpp" "${_rt_src}/tls/common.h"
+                "${_rt_out}/kernel32.lib" VERBATIM)
+    list(APPEND _lifecycle_exes "${_lifecycle_out}/${mode}.exe")
+endforeach()
+add_custom_target(vulkan_lifecycle_fixture ALL DEPENDS ${_lifecycle_exes})
+add_test(NAME wine_vulkan_lifecycle_clean COMMAND "${_vkval}" "${_wine_prefix}" clean "${_lifecycle_out}/clean.exe")
+set_tests_properties(wine_vulkan_lifecycle_clean PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix
+    TIMEOUT 60 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
