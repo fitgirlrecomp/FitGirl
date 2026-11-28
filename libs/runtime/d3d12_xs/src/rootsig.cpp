@@ -285,15 +285,32 @@ void build_layout(const uint8_t* p, const Summary& s, RootLayout* out) {
         out->why = "more than 64 root parameters";
         return;
     }
-    uint32_t descriptors = 0, words = 0;
+    uint32_t descriptors = 0, words = 0, tables = 0;
     for (uint32_t i = 0; i < s.params; ++i) {
         const uint8_t* h = p + params_at + 12 * i;
         const uint32_t type = get32(h), at = get32(h + 8);
         RootParam& rp = out->params[i];
         rp.type = type;
         if (type == kTable) {
-            out->supported = false;
-            out->why = "descriptor table parameter (not supported yet)";
+            const uint32_t count = get32(p + at), ranges_at = get32(p + at + 4);
+            const uint8_t* range = p + ranges_at;
+            if (count != 1 || get32(range + 4) != 1 || get32(range) > 1) {
+                out->supported = false;
+                out->why = "only one SRV/UAV buffer descriptor per table is supported";
+                continue;
+            }
+            if (s.version == 1 || (get32(range + 16) & 1)) {
+                out->supported = false;
+                out->why = "volatile descriptor tables need execution-time updates";
+                continue;
+            }
+            rp.table_kind = get32(range) == 0 ? 5 : 6;
+            rp.reg = get32(range + 8);
+            rp.space = get32(range + 12);
+            rp.table_offset = get32(range + (s.version == 1 ? 16 : 20));
+            if (rp.table_offset == 0xffffffff)
+                rp.table_offset = 0;
+            rp.index = tables++;
             continue;
         }
         rp.reg = get32(p + at);
@@ -308,6 +325,7 @@ void build_layout(const uint8_t* p, const Summary& s, RootLayout* out) {
     }
     out->param_count = s.params;
     out->descriptors = descriptors;
+    out->table_count = tables;
     out->constant_words = words;
     out->push_bytes = descriptors * 8 + words * 4;
     for (uint32_t i = 0; i < s.params; ++i) {
@@ -321,9 +339,30 @@ void build_layout(const uint8_t* p, const Summary& s, RootLayout* out) {
     }
     if (!out->supported || b.device == VK_NULL_HANDLE)
         return;
+    if (tables) {
+        if (!b.robust_buffers || !b.storage_buffer_bounds_alignment) {
+            out->supported = false;
+            out->why = "bounded descriptor access requires robustBufferAccess2";
+            return;
+        }
+        VkDescriptorSetLayoutBinding bindings[kMaxRootParams]{};
+        for (uint32_t i = 0; i < tables; ++i)
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
+        VkDescriptorSetLayoutCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        ci.bindingCount = tables;
+        ci.pBindings = bindings;
+        if (b.create_descriptor_set_layout(b.device, &ci, nullptr, &out->table_layout) != VK_SUCCESS) {
+            out->supported = false;
+            out->why = "vkCreateDescriptorSetLayout failed";
+            return;
+        }
+    }
     VkPushConstantRange range{VK_SHADER_STAGE_ALL, 0, out->push_bytes};
     VkPipelineLayoutCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    ci.setLayoutCount = tables ? 1 : 0;
+    ci.pSetLayouts = tables ? &out->table_layout : nullptr;
     ci.pushConstantRangeCount = out->push_bytes != 0 ? 1 : 0;
     ci.pPushConstantRanges = &range;
     if (b.create_pipeline_layout(b.device, &ci, nullptr, &out->layout) != VK_SUCCESS) {
@@ -355,6 +394,8 @@ uint32_t rootsig_release(RootSignature* r) {
             const auto& b = vkb::get();
             b.destroy_pipeline_layout(b.device, r->vk.layout, nullptr);
         }
+        if (r->vk.table_layout)
+            vkb::get().destroy_descriptor_set_layout(vkb::get().device, r->vk.table_layout, nullptr);
         HeapFree(GetProcessHeap(), 0, r);
     }
     return left;
@@ -375,6 +416,29 @@ void log_blob_head(const char* what, const void* blob, uint64_t size) {
 }
 
 } // namespace
+
+bool graphics_root_contract(const void* ptr) {
+    const auto* r=static_cast<const RootSignature*>(ptr);
+    if(!r || r->header.vtable!=g_vt_rootsig || r->summary.version!=2) return false;
+    const auto* p=r->rts0;
+    if(get32(p+4)!=3 || get32(p+12)!=0 || (get32(p+20)&~1u)) return false;
+    const uint32_t at=get32(p+8); uint32_t kinds=0;
+    for(uint32_t i=0;i<3;++i) {
+        const uint8_t* h=p+at+12*i; const uint32_t type=get32(h),visibility=get32(h+4),data=get32(h+8);
+        if(type==1) {
+            if(visibility || get32(p+data) || get32(p+data+4) || get32(p+data+8)!=5 || (kinds&1)) return false;
+            kinds|=1;
+        } else if(type==0) {
+            if(visibility!=0 && visibility!=5) return false;
+            if(get32(p+data)!=1) return false;
+            const auto* range=p+get32(p+data+4); const uint32_t kind=get32(range);
+            if((kind!=0 && kind!=3) || get32(range+4)!=1 || get32(range+8) || get32(range+12) ||
+               (get32(range+16)&1) || (get32(range+20)!=0 && get32(range+20)!=0xffffffff)) return false;
+            const uint32_t bit=kind==0?2:4; if(kinds&bit) return false; kinds|=bit;
+        } else return false;
+    }
+    return kinds==7;
+}
 
 const RootLayout* root_signature_layout(const void* root_signature) {
     const auto* r = static_cast<const RootSignature*>(root_signature);

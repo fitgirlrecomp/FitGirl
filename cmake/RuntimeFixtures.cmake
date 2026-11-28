@@ -571,3 +571,290 @@ set_tests_properties(wine_xg_com_ownership PROPERTIES SKIP_RETURN_CODE 77 RESOUR
 if(HARNESS_PE_WINE)
     set_tests_properties(wine_xg_com_ownership PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+
+# Pending GPU lifetime regression, using only synthetic buffers and CPU-gated execution.
+set(_life_out "${_rt_out}/d3d12_xs-lifetime")
+add_custom_command(
+    OUTPUT "${_life_out}/lifetime_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_life_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_life_out}/d3d12_xs.dll"
+    COMMAND ${_rt_cc} -o "${_life_out}/lifetime_test.exe"
+            "${_rt_src}/d3d12_xs/lifetime_test.c" "${_rt_out}/kernel32.lib"
+            -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/lifetime_test.c" "${_rt_src}/tls/common.h"
+            "${_d3_dll}" "${_rt_out}/kernel32.lib"
+    VERBATIM)
+add_custom_target(d3d12_xs_lifetime_fixture ALL DEPENDS "${_life_out}/lifetime_test.exe")
+add_dependencies(d3d12_xs_lifetime_fixture d3d12_xs_dll)
+add_test(NAME wine_d3d12_xs_lifetime
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0
+                 "${_rt_src}/d3d12_xs/expected-lifetime.txt" "${_life_out}/lifetime_test.exe")
+add_test(NAME wine_d3d12_xs_lifetime_validation
+         COMMAND "${_vkval}" "${_wine_prefix}" clean "${_life_out}/lifetime_test.exe")
+set_tests_properties(wine_d3d12_xs_lifetime wine_d3d12_xs_lifetime_validation PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_d3d12_xs_lifetime wine_d3d12_xs_lifetime_validation PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# Allocation-wide import, alias ownership and GPU address resolution, synthetic memory only.
+set(_allocation_out "${_rt_out}/d3d12_xs-allocation")
+add_custom_command(
+    OUTPUT "${_allocation_out}/allocation_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_allocation_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_allocation_out}/d3d12_xs.dll"
+    COMMAND ${_rt_cc} -o "${_allocation_out}/allocation_test.exe"
+            "${_rt_src}/d3d12_xs/allocation_test.c" "${_rt_out}/kernel32.lib"
+            -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/allocation_test.c" "${_rt_src}/tls/common.h"
+            "${_d3_dll}" "${_rt_out}/kernel32.lib" VERBATIM)
+add_custom_target(d3d12_xs_allocation_fixture ALL DEPENDS "${_allocation_out}/allocation_test.exe")
+add_dependencies(d3d12_xs_allocation_fixture d3d12_xs_dll)
+add_test(NAME wine_d3d12_xs_allocation
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/d3d12_xs/expected-allocation.txt"
+                 "${_allocation_out}/allocation_test.exe")
+add_test(NAME wine_d3d12_xs_allocation_validation
+         COMMAND "${_vkval}" "${_wine_prefix}" clean "${_allocation_out}/allocation_test.exe")
+set_tests_properties(wine_d3d12_xs_allocation wine_d3d12_xs_allocation_validation PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_d3d12_xs_allocation wine_d3d12_xs_allocation_validation PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+find_program(HARNESS_DXC dxc)
+if(HARNESS_DXC AND HARNESS_HAVE_XSHADER_DLL)
+    set(_table_out "${_rt_out}/d3d12_xs-table")
+    add_custom_command(
+        OUTPUT "${_table_out}/table_shader.h"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_table_out}"
+        COMMAND "${HARNESS_DXC}" -T cs_6_0 -E main -Fh "${_table_out}/table_shader.h" -Vn table_cs
+                "${_rt_src}/d3d12_xs/table.hlsl"
+        DEPENDS "${_rt_src}/d3d12_xs/table.hlsl" VERBATIM)
+    foreach(variant test control)
+        set(flags)
+        if(variant STREQUAL "control")
+            set(flags -DTABLE_CONTROL_WRONG_SLOT)
+        endif()
+        add_custom_command(
+            OUTPUT "${_table_out}/table_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_table_out}/d3d12_xs.dll"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_table_out}/xshader.dll"
+            COMMAND ${_rt_cc} ${flags} -I "${_table_out}" -o "${_table_out}/table_${variant}.exe"
+                    "${_rt_src}/d3d12_xs/table_test.c" "${_rt_out}/kernel32.lib"
+                    -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rt_src}/d3d12_xs/table_test.c" "${_rt_src}/tls/common.h"
+                    "${_table_out}/table_shader.h" "${_rt_out}/kernel32.lib" "${_d3_dll}"
+                    "${HARNESS_XSHADER_DLL}" xshader_pe VERBATIM)
+    endforeach()
+    add_custom_target(d3d12_xs_table_fixture ALL DEPENDS "${_table_out}/table_test.exe" "${_table_out}/table_control.exe")
+    add_dependencies(d3d12_xs_table_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_table
+             COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/d3d12_xs/expected-table.txt"
+                     "${_table_out}/table_test.exe")
+    add_test(NAME wine_d3d12_xs_table_control
+             COMMAND "${_run_wine}" "${_wine_prefix}" fail-verdict - "${_table_out}/table_control.exe")
+    add_test(NAME wine_d3d12_xs_table_validation
+             COMMAND "${_vkval}" "${_wine_prefix}" clean "${_table_out}/table_test.exe")
+    set_tests_properties(wine_d3d12_xs_table wine_d3d12_xs_table_control wine_d3d12_xs_table_validation
+                         PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120)
+    if(HARNESS_PE_WINE)
+        set_tests_properties(wine_d3d12_xs_table wine_d3d12_xs_table_control wine_d3d12_xs_table_validation
+                             PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endif()
+endif()
+
+if(HARNESS_DXC AND HARNESS_HAVE_XSHADER_DLL)
+    set(_present_out "${_rt_out}/d3d12_xs-present")
+    add_custom_command(
+        OUTPUT "${_present_out}/table_shader.h"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_present_out}"
+        COMMAND "${HARNESS_DXC}" -T cs_6_0 -E main -DSYNTHETIC_FRAME=1
+                -Fh "${_present_out}/table_shader.h" -Vn table_cs "${_rt_src}/d3d12_xs/table.hlsl"
+        DEPENDS "${_rt_src}/d3d12_xs/table.hlsl" VERBATIM)
+    foreach(variant test control)
+        set(flags -DTABLE_PRESENT)
+        if(variant STREQUAL "control")
+            list(APPEND flags -DTABLE_CONTROL_WRONG_SLOT)
+        endif()
+        add_custom_command(
+            OUTPUT "${_present_out}/present_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_present_out}/d3d12_xs.dll"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_present_out}/xshader.dll"
+            COMMAND ${_rt_cc} ${flags} -I "${_present_out}" -o "${_present_out}/present_${variant}.exe"
+                    "${_rt_src}/d3d12_xs/table_test.c" "${_rt_out}/kernel32.lib"
+                    -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rt_src}/d3d12_xs/table_test.c" "${_rt_src}/tls/common.h"
+                    "${_present_out}/table_shader.h" "${_rt_out}/kernel32.lib" "${_d3_dll}"
+                    "${HARNESS_XSHADER_DLL}" xshader_pe VERBATIM)
+    endforeach()
+    add_custom_target(d3d12_xs_present_fixture ALL DEPENDS "${_present_out}/present_test.exe" "${_present_out}/present_control.exe")
+    add_dependencies(d3d12_xs_present_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_present
+             COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/d3d12_xs/expected-present.txt"
+                     "${_present_out}/present_test.exe")
+    add_test(NAME wine_d3d12_xs_present_control
+             COMMAND "${_run_wine}" "${_wine_prefix}" fail-verdict - "${_present_out}/present_control.exe")
+    add_test(NAME wine_d3d12_xs_present_validation
+             COMMAND "${_vkval}" "${_wine_prefix}" clean "${_present_out}/present_test.exe")
+    set_tests_properties(wine_d3d12_xs_present wine_d3d12_xs_present_control wine_d3d12_xs_present_validation
+                         PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120)
+    if(HARNESS_PE_WINE)
+        set_tests_properties(wine_d3d12_xs_present wine_d3d12_xs_present_control wine_d3d12_xs_present_validation
+                             PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endif()
+endif()
+
+# Generic graphics bridge: own validated SPIR-V and a deterministic full-image oracle.
+find_program(HARNESS_GLSLANG glslangValidator)
+find_program(HARNESS_SPIRV_VAL spirv-val)
+if(HARNESS_GLSLANG AND HARNESS_SPIRV_VAL)
+    set(_gfx_out "${_rt_out}/d3d12_xs-graphics")
+    set(_gfx_include "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include")
+    foreach(stage vert frag)
+        add_custom_command(OUTPUT "${_gfx_out}/geometry_${stage}.h"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_gfx_out}"
+            COMMAND "${HARNESS_GLSLANG}" -V --target-env vulkan1.3 -o "${_gfx_out}/geometry.${stage}.spv" "${_rt_src}/d3d12_xs/geometry.${stage}"
+            COMMAND "${HARNESS_SPIRV_VAL}" --target-env vulkan1.3 "${_gfx_out}/geometry.${stage}.spv"
+            COMMAND "${HARNESS_GLSLANG}" -V --target-env vulkan1.3 --vn "geometry_${stage}" -o "${_gfx_out}/geometry_${stage}.h" "${_rt_src}/d3d12_xs/geometry.${stage}"
+            DEPENDS "${_rt_src}/d3d12_xs/geometry.${stage}" VERBATIM)
+    endforeach()
+    foreach(variant test draw indexed texture sampler)
+        set(_gfx_flags)
+        set(_gfx_verdict 0)
+        set(_gfx_expected "${_rt_src}/d3d12_xs/expected-graphics.txt")
+        if(NOT variant STREQUAL "test")
+            string(TOUPPER "${variant}" _gfx_fault)
+            set(_gfx_flags "-DGRAPHICS_CONTROL_${_gfx_fault}")
+            set(_gfx_verdict fail-verdict)
+            set(_gfx_expected -)
+        endif()
+        add_custom_command(OUTPUT "${_gfx_out}/graphics_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_gfx_out}/d3d12_xs.dll"
+            COMMAND ${_rt_cc} ${_gfx_flags} -I "${_gfx_out}" -I "${_gfx_include}"
+                    -o "${_gfx_out}/graphics_${variant}.exe" "${_rt_src}/d3d12_xs/graphics_test.c"
+                    "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rt_src}/d3d12_xs/graphics_test.c" "${_gfx_include}/xruntime_graphics.h"
+                    "${_rt_src}/tls/common.h" "${_gfx_out}/geometry_vert.h" "${_gfx_out}/geometry_frag.h"
+                    "${_rt_out}/kernel32.lib" "${_d3_dll}" VERBATIM)
+        list(APPEND _gfx_outputs "${_gfx_out}/graphics_${variant}.exe")
+        add_test(NAME wine_d3d12_xs_graphics_${variant}
+            COMMAND "${_run_wine}" "${_wine_prefix}" "${_gfx_verdict}" "${_gfx_expected}" "${_gfx_out}/graphics_${variant}.exe")
+        set_tests_properties(wine_d3d12_xs_graphics_${variant} PROPERTIES
+            SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120
+            ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endforeach()
+    add_custom_target(d3d12_xs_graphics_fixture ALL DEPENDS ${_gfx_outputs})
+    add_dependencies(d3d12_xs_graphics_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_graphics_validation
+        COMMAND "${_vkval}" "${_wine_prefix}" clean "${_gfx_out}/graphics_test.exe")
+    set_tests_properties(wine_d3d12_xs_graphics_validation PROPERTIES SKIP_RETURN_CODE 77
+        RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# An external IUnknown owner supplies borrowed mapping lifetime through GPU retirement.
+set(_owner_out "${_rt_out}/d3d12_xs-owner")
+add_custom_command(OUTPUT "${_owner_out}/owner_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_owner_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_owner_out}/d3d12_xs.dll"
+    COMMAND ${_rt_cc} -DALLOCATION_OWNER -I "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include"
+            -o "${_owner_out}/owner_test.exe" "${_rt_src}/d3d12_xs/allocation_test.c"
+            "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/allocation_test.c" "${_rt_src}/tls/common.h"
+            "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include/xruntime_memory.h"
+            "${_rt_out}/kernel32.lib" "${_d3_dll}" VERBATIM)
+add_custom_target(d3d12_xs_owner_fixture ALL DEPENDS "${_owner_out}/owner_test.exe")
+add_dependencies(d3d12_xs_owner_fixture d3d12_xs_dll)
+add_test(NAME wine_d3d12_xs_allocation_owner COMMAND "${_run_wine}" "${_wine_prefix}" 0
+    "${_rt_src}/d3d12_xs/expected-owner.txt" "${_owner_out}/owner_test.exe")
+add_test(NAME wine_d3d12_xs_allocation_owner_validation COMMAND "${_vkval}" "${_wine_prefix}"
+    clean "${_owner_out}/owner_test.exe")
+set_tests_properties(wine_d3d12_xs_allocation_owner wine_d3d12_xs_allocation_owner_validation
+    PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120
+    ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+
+# DXC -> xshader -> device slot 86 -> slot 25 -> Draw/DrawIndexed -> GPU pixel oracle/WSI.
+if(HARNESS_DXC AND HARNESS_HAVE_XSHADER_DLL AND HARNESS_GLSLANG AND HARNESS_SPIRV_VAL)
+    set(_stream_out "${_rt_out}/d3d12_xs-stream")
+    foreach(stage vertex fragment)
+        if(stage STREQUAL "vertex")
+            set(_sm vs_6_0)
+            set(_shader_name dxil_vs)
+        else()
+            set(_sm ps_6_0)
+            set(_shader_name dxil_ps)
+        endif()
+        add_custom_command(OUTPUT "${_stream_out}/dxil_${stage}.h"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stream_out}"
+            COMMAND "${HARNESS_DXC}" -T "${_sm}" -E "${stage}_main" -Fh "${_stream_out}/dxil_${stage}.h"
+                    -Vn "${_shader_name}" "${_rt_src}/d3d12_xs/geometry.hlsl"
+            DEPENDS "${_rt_src}/d3d12_xs/geometry.hlsl" VERBATIM)
+    endforeach()
+    add_custom_command(OUTPUT "${_stream_out}/dxil_vertex_resource.h"
+        COMMAND "${HARNESS_DXC}" -T vs_6_0 -E vertex_main -DVS_RESOURCE=1
+            -Fh "${_stream_out}/dxil_vertex_resource.h" -Vn dxil_vs_resource "${_rt_src}/d3d12_xs/geometry.hlsl"
+        DEPENDS "${_rt_src}/d3d12_xs/geometry.hlsl" "${_stream_out}/dxil_vertex.h" VERBATIM)
+    foreach(variant test texture)
+        set(_stream_flags -DGRAPHICS_STREAM)
+        set(_stream_verdict 0)
+        set(_stream_expected "${_rt_src}/d3d12_xs/expected-stream.txt")
+        if(variant STREQUAL "texture")
+            list(APPEND _stream_flags -DGRAPHICS_CONTROL_TEXTURE)
+            set(_stream_verdict fail-verdict)
+            set(_stream_expected -)
+        endif()
+        add_custom_command(OUTPUT "${_stream_out}/stream_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_stream_out}/d3d12_xs.dll"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_stream_out}/xshader.dll"
+            COMMAND ${_rt_cc} ${_stream_flags} -I "${_gfx_out}" -I "${_stream_out}" -I "${_gfx_include}"
+                    -o "${_stream_out}/stream_${variant}.exe" "${_rt_src}/d3d12_xs/graphics_test.c"
+                    "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rt_src}/d3d12_xs/graphics_test.c" "${_rt_src}/d3d12_xs/stream_fixture.h"
+                    "${_stream_out}/dxil_vertex.h" "${_stream_out}/dxil_fragment.h" "${_stream_out}/dxil_vertex_resource.h"
+                    "${_gfx_out}/geometry_vert.h" "${_gfx_out}/geometry_frag.h"
+                    "${_gfx_include}/xruntime_graphics.h" "${_rt_src}/tls/common.h"
+                    "${_rt_out}/kernel32.lib" "${_d3_dll}" "${HARNESS_XSHADER_DLL}" xshader_pe VERBATIM)
+        list(APPEND _stream_outputs "${_stream_out}/stream_${variant}.exe")
+        add_test(NAME wine_d3d12_xs_stream_${variant} COMMAND "${_run_wine}" "${_wine_prefix}"
+            "${_stream_verdict}" "${_stream_expected}" "${_stream_out}/stream_${variant}.exe")
+        set_tests_properties(wine_d3d12_xs_stream_${variant} PROPERTIES SKIP_RETURN_CODE 77
+            RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endforeach()
+    add_custom_target(d3d12_xs_stream_fixture ALL DEPENDS ${_stream_outputs})
+    add_dependencies(d3d12_xs_stream_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_stream_validation COMMAND "${_vkval}" "${_wine_prefix}"
+        clean "${_stream_out}/stream_test.exe")
+    set_tests_properties(wine_d3d12_xs_stream_validation PROPERTIES SKIP_RETURN_CODE 77
+        RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+find_program(HARNESS_MINGW_CC NAMES x86_64-w64-mingw32-gcc-posix x86_64-w64-mingw32-gcc)
+if(HARNESS_MINGW_CC)
+    add_test(NAME sdk_graphics_abi COMMAND "${HARNESS_MINGW_CC}" -std=c11 -c
+        "${_rt_src}/d3d12_xs/abi_contract.c" -I "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include"
+        -o "${_rt_out}/sdk_graphics_abi.o")
+endif()
+add_test(NAME vk_validation_verdict_control COMMAND "${CMAKE_SOURCE_DIR}/tests/runtime/test_vk_validation_verdict.sh" "${CMAKE_SOURCE_DIR}")
+set_tests_properties(vk_validation_verdict_control PROPERTIES SKIP_RETURN_CODE 77)
+
+# Controlled Wine/native loader teardown probe. Leak variants are manual experimental controls.
+set(_lifecycle_out "${_rt_out}/vulkan-lifecycle")
+foreach(mode clean leak)
+    set(_life_flags)
+    if(mode STREQUAL "leak")
+        set(_life_flags -DPROBE_LEAK)
+    endif()
+    add_custom_command(OUTPUT "${_lifecycle_out}/${mode}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_lifecycle_out}"
+        COMMAND ${_rt_cc} ${_life_flags} -I "${CMAKE_BINARY_DIR}/runtime/vk-include" -std=c++23
+            -o "${_lifecycle_out}/${mode}.exe" "${CMAKE_SOURCE_DIR}/tests/gpu/lifecycle/probe.cpp"
+            "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${CMAKE_SOURCE_DIR}/tests/gpu/lifecycle/probe.cpp" "${_rt_src}/tls/common.h"
+                "${_rt_out}/kernel32.lib" VERBATIM)
+    list(APPEND _lifecycle_exes "${_lifecycle_out}/${mode}.exe")
+endforeach()
+add_custom_target(vulkan_lifecycle_fixture ALL DEPENDS ${_lifecycle_exes})
+add_test(NAME wine_vulkan_lifecycle_clean COMMAND "${_vkval}" "${_wine_prefix}" clean "${_lifecycle_out}/clean.exe")
+set_tests_properties(wine_vulkan_lifecycle_clean PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix
+    TIMEOUT 60 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")

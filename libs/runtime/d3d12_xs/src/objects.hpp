@@ -22,6 +22,9 @@ struct CommandAllocator {
     uint32_t type; // D3D12_COMMAND_LIST_TYPE
     VkCommandPool pool;
     uint32_t refs;
+    uint32_t recording_count;
+    uint64_t last_submission;
+    uint64_t generation; // Reset invalidates previously closed recordings
     // Command buffers handed out since the last Reset: [0, used) are in use, [used, count) are
     // reset and reusable. Reset makes them all reusable (D3D12: only after the GPU is done).
     VkCommandBuffer* buffers;
@@ -52,6 +55,7 @@ struct CommandList {
     uint32_t type;
     uint32_t refs;
     bool recording;
+    struct Recording* ownership;
     // Compute state (commandlist.cpp): root signature layout, pipeline, and the push constant
     // block (root descriptors as device addresses, then root constants). A root descriptor whose
     // guest VA could not be translated is invalid until set again, and a dispatch needing it is
@@ -64,8 +68,24 @@ struct CommandList {
     // Bound shader-visible descriptor heaps (console slot 32, SetDescriptorHeaps): [0] CBV/SRV/UAV,
     // [1] sampler; null when none.
     const void* descriptor_heaps[2];
+    uint64_t descriptor_tables[64];
+    struct GraphicsState* graphics;
 };
 void list_setup();
+void graphics_reset(CommandList* list);
+bool graphics_pipeline_known(const void* pipeline);
+bool graphics_try_set_pipeline(CommandList* list, const void* pipeline);
+bool graphics_pipeline_attach_root(void* pipeline, void* root);
+bool graphics_root_contract(const void* root);
+HRESULT create_graphics_stream(const void* desc, const void* riid, void** out);
+void graphics_viewports(CommandList*, uint32_t, const void*);
+void graphics_scissors(CommandList*, uint32_t, const void*);
+void graphics_topology(CommandList*, uint32_t);
+void graphics_destroy(CommandList* list);
+void graphics_close(CommandList* list);
+bool graphics_active(const CommandList* list);
+void graphics_draw(CommandList*, uint32_t, uint32_t, uint32_t, uint32_t);
+void graphics_draw_indexed(CommandList*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
                             const void* riid, void** out);
 
@@ -91,9 +111,12 @@ static_assert(sizeof(ResourceDesc) == 56);
 bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset);
 // Guest GPU VA -> device address for [va, va + bytes) when one import holds it all (resource.cpp,
 // rt/va_table.hpp); imports the live buffer resource holding `va` on first use.
-bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device);
+bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, struct Recording* ownership = nullptr);
 // Device address of the VA table's first level (for shaders), 0 when unavailable.
 uint64_t va_table_device_address();
+bool retain_gpu_allocations(struct Recording* recording);
+// A temporary owning lease for synchronous Vulkan operations outside a command-list recording.
+bool acquire_buffer_range(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Object** owner);
 // The title address and desc of one of our resources; false for anything else.
 bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc);
 void resource_setup();
@@ -171,6 +194,8 @@ struct HeapSlot {
 };
 // False when the handle is in no live heap or not on a slot boundary.
 bool heap_locate(uint64_t cpu_handle, HeapSlot* out);
+bool heap_snapshot(const void* heap, uint64_t handle, CanonicalDescriptor* out);
+bool bind_compute_tables(CommandList* list);
 // Type (D3D12_DESCRIPTOR_HEAP_TYPE), count and flags of one of our descriptor heaps; false for
 // anything else (descriptor_heap.cpp).
 bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flags);
@@ -222,6 +247,7 @@ struct RootParam {
     uint32_t index;       // root descriptor index, or root-constant word offset
     uint32_t words;       // constants only
     uint32_t push_offset; // byte offset in the push constant block
+    uint32_t table_kind, table_offset; // ABI 3 table SRV=5, UAV=6; descriptor offset
 };
 constexpr uint32_t kMaxRootParams = 64;
 struct RootLayout {
@@ -231,14 +257,17 @@ struct RootLayout {
     RootParam params[kMaxRootParams];
     uint32_t descriptors, constant_words, push_bytes;
     VkPipelineLayout layout;
+    VkDescriptorSetLayout table_layout;
+    uint32_t table_count;
 };
 // The layout of one of our root signature objects; null for anything else.
 const RootLayout* root_signature_layout(const void* root_signature);
 
 // The imported VkBuffer and offset holding [va, va + bytes) (importing the live buffer resource
 // that contains it on demand); false when no import covers the range (resource.cpp). The buffer
-// lives as long as its resource (Release destroys it at once: no deferred destruction yet).
-bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset);
+// stays alive through a retained recording when ownership is supplied.
+bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset,
+                  struct Recording* ownership = nullptr);
 
 // The compute VkPipeline (null when it cannot run) and root layout of one of our compute
 // pipeline objects; false for anything else (pipeline.cpp).
@@ -281,6 +310,7 @@ void queue_setup(void** queue_vtable);
 
 // The timeline semaphore of a fence object (null for anything else).
 VkSemaphore fence_semaphore(void* fence);
+void fence_track_submission(void* fence, uint64_t value, uint64_t serial);
 
 // ID3D12Fence over a Vulkan timeline semaphore (fence.cpp).
 void fence_setup();

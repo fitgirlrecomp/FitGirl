@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 3u /* 3: xsh_translate_rdna; versions 1 and 2 functions unchanged */
+#define XSH_ABI_VERSION 5u /* 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -32,9 +32,9 @@ enum xsh_status {
 enum xsh_format { XSH_FORMAT_UNKNOWN = 0, XSH_FORMAT_DXIL = 1, XSH_FORMAT_DXBC = 2 };
 
 typedef struct xsh_result {
-    uint32_t status;         /* enum xsh_status */
-    uint32_t format;         /* enum xsh_format, as detected */
-    const uint32_t* words;   /* SPIR-V, null unless status == XSH_OK */
+    uint32_t status;       /* enum xsh_status */
+    uint32_t format;       /* enum xsh_format, as detected */
+    const uint32_t* words; /* SPIR-V, null unless status == XSH_OK */
     size_t word_count;
     const char* entry_point; /* null unless status == XSH_OK */
     const char* message;     /* diagnostics, never null ("" when none) */
@@ -49,11 +49,20 @@ XSH_API xsh_result* xsh_translate(const void* blob, size_t size);
 XSH_API void xsh_result_free(xsh_result* result);
 
 /* ABI 2: translation with the backend's root-signature layout (shader::RootBinding). */
-enum xsh_root_kind { XSH_ROOT_CONSTANTS = 1, XSH_ROOT_CBV = 2, XSH_ROOT_SRV = 3, XSH_ROOT_UAV = 4 };
+enum xsh_root_kind {
+    XSH_ROOT_CONSTANTS = 1,
+    XSH_ROOT_CBV = 2,
+    XSH_ROOT_SRV = 3,
+    XSH_ROOT_UAV = 4,
+    XSH_TABLE_SRV = 5,
+    XSH_TABLE_UAV = 6,
+    XSH_TEXTURE_2D = 7,
+    XSH_SAMPLER = 8
+};
 typedef struct xsh_root_binding {
     uint32_t kind; /* enum xsh_root_kind */
     uint32_t space, reg;
-    uint32_t index; /* root descriptor index, or root-constant word offset */
+    uint32_t index; /* root descriptor index, root-constant word offset, or set-0 table binding */
     uint32_t words; /* root constants only */
 } xsh_root_binding;
 typedef struct xsh_options {
@@ -68,7 +77,15 @@ typedef struct xsh_options {
 /* As xsh_translate, with `options` (null: the evaluation binding model, like xsh_translate). */
 XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_options* options);
 
-/* ABI 3: RDNA2 machine code (the title's own shaders) to SPIR-V, one stage at a time
+/* ABI 4 bounded graphics contract: POSITION0 float2 -> location 0, TEXCOORD0 float2
+ * -> vertex location 1, interstage TEXCOORD0 -> location 0. Separate sampled 2D image
+ * and sampler root bindings, no arrays. expected_stage uses Vulkan stage bits 1/16.
+ * Unsupported semantics/stages/resources fail translation. Does not decode RDNA metadata. */
+XSH_API xsh_result* xsh_translate_graphics(const void* blob, size_t size, const xsh_options* root,
+                                           uint32_t expected_stage);
+XSH_API uint32_t xsh_result_stage(const xsh_result* result); /* Vulkan stage bits; 0 unknown */
+
+/* ABI 5: RDNA2 machine code (the title's own shaders) to SPIR-V, one stage at a time
  * (libs/shader/src/rdna/translate.hpp). `code` is the stage's program as dumped from the pipeline
  * (it ends at its first s_code_end). The caller supplies what the pipeline's metadata says:
  * user SGPR count, push constant word offset, wave size. */
@@ -86,12 +103,18 @@ typedef struct xsh_rdna_options {
 } xsh_rdna_options;
 
 /* Where a descriptor comes from, in terms of the stage's user SGPRs (rdna::DescriptorSource). */
-enum xsh_rdna_desc_kind { XSH_DESC_USER_SGPRS = 0, XSH_DESC_TABLE32 = 1, XSH_DESC_TABLE64 = 2 };
+enum xsh_rdna_desc_kind {
+    XSH_DESC_USER_SGPRS = 0,
+    XSH_DESC_TABLE32 = 1,
+    XSH_DESC_TABLE64 = 2,
+    XSH_DESC_LITERAL = 3 /* built by the code from constants: `literal` holds the dwords */
+};
 typedef struct xsh_rdna_source {
     uint32_t kind; /* enum xsh_rdna_desc_kind */
     uint32_t sgpr, offset;
     int32_t index_sgpr; /* -1: none */
     uint32_t index_shift, dwords;
+    uint32_t literal[8]; /* XSH_DESC_LITERAL: the descriptor's dwords */
 } xsh_rdna_source;
 typedef struct xsh_rdna_texture {
     xsh_rdna_source image, sampler;

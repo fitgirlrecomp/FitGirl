@@ -17,19 +17,44 @@ struct Backend {
     VkDevice device = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     VkQueue queue = VK_NULL_HANDLE; // graphics + compute; D3D12 queues share it for now
+    bool graphics = false;
+    VkPhysicalDeviceLimits limits{};
     bool timeline_semaphore = false;
     bool pipeline_statistics = false; // VkPhysicalDeviceFeatures::pipelineStatisticsQuery enabled
     bool buffer_device_address = false;
     bool swapchain = false;
+    bool presentation_fences = false;
+    bool robust_buffers = false; // robustBufferAccess2: out-of-view stores must be discarded
+    uint64_t storage_buffer_alignment = 0, max_storage_buffer_range = 0;
+    uint64_t storage_buffer_bounds_alignment = 0;
     bool external_memory_host = false; // VK_EXT_external_memory_host enabled
     uint64_t host_pointer_alignment = 0;
     VkPhysicalDeviceMemoryProperties memory{};
-    void* queue_lock = nullptr; // SRWLOCK: vkQueueSubmit2 needs external synchronization
+    mutable void* queue_lock = nullptr; // SRWLOCK: vkQueueSubmit2 needs external synchronization
 
     PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
     PFN_vkGetDeviceProcAddr get_device_proc = nullptr;
 
     // Device entry points used by the D3D12 objects (loaded once the device exists).
+    PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetImageMemoryRequirements image_requirements = nullptr;
+    PFN_vkBindImageMemory bind_image = nullptr;
+    PFN_vkCreateImageView create_image_view = nullptr;
+    PFN_vkDestroyImageView destroy_image_view = nullptr;
+    PFN_vkCreateSampler create_sampler = nullptr;
+    PFN_vkDestroySampler destroy_sampler = nullptr;
+    PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
+    PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
+    PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
+    PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
+    PFN_vkCmdBindVertexBuffers2 cmd_bind_vertex_buffers2 = nullptr;
+    PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
+    PFN_vkCmdDraw cmd_draw = nullptr;
+    PFN_vkCmdDrawIndexed cmd_draw_indexed = nullptr;
+    PFN_vkCmdCopyBufferToImage cmd_copy_buffer_to_image = nullptr;
+    PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
     PFN_vkCreateSemaphore create_semaphore = nullptr;
     PFN_vkDestroySemaphore destroy_semaphore = nullptr;
     PFN_vkGetSemaphoreCounterValue get_semaphore_counter = nullptr;
@@ -62,22 +87,27 @@ struct Backend {
     PFN_vkCreatePipelineLayout create_pipeline_layout = nullptr;
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
     PFN_vkCreateComputePipelines create_compute_pipelines = nullptr;
+    PFN_vkCreateDescriptorSetLayout create_descriptor_set_layout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroy_descriptor_set_layout = nullptr;
+    PFN_vkCreateDescriptorPool create_descriptor_pool = nullptr;
+    PFN_vkDestroyDescriptorPool destroy_descriptor_pool = nullptr;
+    PFN_vkAllocateDescriptorSets allocate_descriptor_sets = nullptr;
+    PFN_vkUpdateDescriptorSets update_descriptor_sets = nullptr;
+    PFN_vkCmdBindDescriptorSets cmd_bind_descriptor_sets = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
     PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
     PFN_vkCmdPushConstants cmd_push_constants = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkGetBufferDeviceAddress buffer_device_address_of = nullptr;
+    uint32_t max_image_dimension_2d = 0;
     uint32_t max_push_constants = 0; // VkPhysicalDeviceLimits::maxPushConstantsSize
     float timestamp_period = 0;      // ... ::timestampPeriod (ns per tick; 0: none)
     uint32_t timestamp_valid_bits = 0; // of the queue family used
     PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
     // Images (render targets and textures backed by device memory); optional.
-    PFN_vkCreateImage create_image = nullptr;
-    PFN_vkDestroyImage destroy_image = nullptr;
     PFN_vkGetImageMemoryRequirements image_memory_requirements = nullptr;
     PFN_vkBindImageMemory bind_image_memory = nullptr;
     PFN_vkCmdClearColorImage cmd_clear_color_image = nullptr;
-    PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
     PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
     PFN_vkUnmapMemory unmap_memory = nullptr;
     PFN_vkInvalidateMappedMemoryRanges invalidate_mapped_memory = nullptr;
