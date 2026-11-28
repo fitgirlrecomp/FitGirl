@@ -574,6 +574,7 @@ struct IsaPipeline {
     uint64_t bytes[kIsaBlobs];
     // RDNA2 stage translation, on demand (rdna_stage): 0 not tried, 1 translated, 2 failed.
     RdnaStage stage[kIsaMaxStages];
+    void* gpu_cache[2]; // executable VkPipelines when the title binds this pipeline directly
 };
 uint32_t isa_pipeline_add_ref(IsaPipeline* p) {
     return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
@@ -587,6 +588,8 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
         for (auto& s : p->stage)
             if (s.words != nullptr)
                 HeapFree(GetProcessHeap(), 0, s.words);
+        graphics_release_pipeline(p->gpu_cache[0]);
+        graphics_release_pipeline(p->gpu_cache[1]);
         if (p->root_signature) {
             auto* root = static_cast<Object*>(p->root_signature);
             using Release = uint32_t (*)(Object*);
@@ -961,10 +964,18 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
 }
 
 bool final_pipeline_stages(const void* pso, FinalStages* out) {
-    auto* f = const_cast<FinalPipeline*>(static_cast<const FinalPipeline*>(pso));
     if (!is_final_graphics_pipeline(pso))
         return false;
-    IsaPipeline* b = f->base;
+    IsaPipeline* b;
+    void** cache;
+    const auto* any = static_cast<const FinalPipeline*>(pso);
+    if (any->header.vtable == g_vt_final_pipeline) { // the title's final pipeline: its base + state
+        b = const_cast<FinalPipeline*>(any)->base;
+        cache = const_cast<FinalPipeline*>(any)->gpu_cache;
+    } else { // an ISA graphics pipeline bound directly (no state block)
+        b = const_cast<IsaPipeline*>(static_cast<const IsaPipeline*>(pso));
+        cache = b->gpu_cache;
+    }
     char msg[2][160] = {};
     if (b->stages < 2 || !rdna_translate_stage(b, 0, msg[0], sizeof msg[0]) ||
         !rdna_translate_stage(b, 1, msg[1], sizeof msg[1])) {
@@ -984,14 +995,20 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->vs = b->stage[1].words;
     out->vs_bytes = b->stage[1].word_count * 4;
     out->vs_params = b->stage[1].params;
-    out->cache = f->gpu_cache;
+    out->cache = cache;
     return true;
 }
 
+// True for the title's final graphics pipeline (slot 55) and for an ISA graphics pipeline (slot
+// 57) bound directly; both carry translatable RDNA2 stages.
 bool is_final_graphics_pipeline(const void* pso) {
     const auto* f = static_cast<const FinalPipeline*>(pso);
-    return f != nullptr && f->header.magic == rt::com::kObjectMagic &&
-           f->header.vtable == g_vt_final_pipeline;
+    if (f == nullptr || f->header.magic != rt::com::kObjectMagic)
+        return false;
+    if (f->header.vtable == g_vt_final_pipeline)
+        return true;
+    const auto* i = static_cast<const IsaPipeline*>(pso);
+    return i->header.vtable == g_vt_isa_pipeline && i->graphics;
 }
 
 uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes) {

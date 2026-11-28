@@ -71,11 +71,16 @@ using namespace rt::com;
 
 namespace {
 
-// The title reads one byte at device + 0x18 (exe+0x14247924f: `cmpb $0, 0x18(%rcx)`) and takes
-// its inline path only when it is zero; otherwise it calls device slot 17. In this layer that
-// offset is the low byte of `Object::iid` (the pointer to this GUID), so the GUID is aligned to
-// 256 bytes: the low byte is then always 0 and the path does not depend on where the linker
-// happens to place the constant. (Boots before 2026-11-28 relied on that luck.)
+// Device layout contract at offset 0x18 (evidence, exe+0x14247924f..0x142479280): the title reads one
+// byte there. Zero: it writes the constant-buffer descriptor itself, inline, as the two qwords
+// {0x0010000000000000, 0x0002403c00000000} (the hardware V# words 2..3 template: stride 16, the
+// format word the first title draw's V# carries) into its own memory. Non-zero: it calls device
+// slot 17 (CreateConstantBufferView) and expects the runtime to write the descriptor. This layer
+// builds no descriptors (shaders read the title's RDNA2 descriptors from guest memory), so the
+// byte must be 0 and slot 17 stays unimplemented. The field overlays `Object::iid` (the pointer
+// to this GUID), hence the 256-byte alignment, and setup() verifies the byte instead of trusting
+// the linker. (Boots before 2026-11-28 passed by luck of placement.) The meaning of the byte in the
+// console runtime ("descriptors are hardware format"?) is inferred from these two branches only.
 alignas(256) constexpr rt::Guid kDeviceIid = rt::guid("5405c344-d457-444e-b4dd-2366e45aee39");
 constexpr rt::Guid kCommandQueueIid = rt::guid("0ec870a6-5d7e-4c22-8cfc-5baae07616ed");
 constexpr HRESULT kFail = static_cast<HRESULT>(0x80004005);
@@ -609,6 +614,9 @@ HRESULT object_set_name(Object* self, const wchar_t* name) {
 namespace {
 
 void setup() {
+    if ((reinterpret_cast<uint64_t>(g_device.iid) & 0xff) != 0)
+        rt::stub("d3d12_xs.dll", "device layout: byte at +0x18 must be 0 (see kDeviceIid)", __builtin_return_address(0),
+                 reinterpret_cast<uint64_t>(g_device.iid), 0, 0, 0);
     init_vtable(g_vt_device);
     g_vt_device[6] = reinterpret_cast<void*>(&d3d::object_set_name);
     g_vt_device[36] = reinterpret_cast<void*>(&device_create_fence);
