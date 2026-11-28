@@ -1,0 +1,13 @@
+committed allocation supports overlapping placed aliases observed=1 expected=1 ok
+alias keeps owned allocation alive after parent release observed=1 expected=1 ok
+address-write recording closes observed=1 expected=1 ok
+submission retains allocation after every resource is released observed=1 expected=1 ok
+GPU resolves aliased address with exact offset observed=1 expected=1 ok
+GPU writes allocation page without a resource observed=1 expected=1 ok
+last dword resolves within allocation bounds observed=1 expected=1 ok
+invalid and unaligned writes preserve all canaries observed=1 expected=1 ok
+out-of-resource copy fails Close despite larger allocation observed=1 expected=1 ok
+last alias and GPU completion reclaim allocation observed=1 expected=1 ok
+partial reservation keeps guard uncommitted observed=1 expected=1 ok
+overflowing resource range rejected observed=1 expected=1 ok
+result PASS

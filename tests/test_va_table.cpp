@@ -108,3 +108,14 @@ TEST_CASE("va table: unmapped addresses reach the dummy page on the GPU") {
     CHECK(x.t.dummy_host()[0] == 0);
     CHECK(x.t.dummy_device() + rt::VaTable::kDummyBytes == kDev + rt::VaTable::storage_bytes(2));
 }
+
+TEST_CASE("va table: range arithmetic cannot wrap or escape the guest limit") {
+    Table x(2);
+    CHECK(x.t.map(0x10000000, K, 0x500000000ull));
+    CHECK_FALSE(x.t.contiguous(0x10000000, 0));
+    CHECK_FALSE(x.t.contiguous(0x10000000, UINT64_MAX));
+    CHECK_FALSE(x.t.contiguous(UINT64_MAX - 3, 8));
+    CHECK_FALSE(x.t.map(0x20000000, K, UINT64_MAX - K + 1));
+    CHECK(x.t.translate(0x10000000) == 0x500000000ull);
+    CHECK(x.t.translate(0x20000000) == 0);
+}

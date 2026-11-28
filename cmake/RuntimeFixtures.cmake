@@ -597,3 +597,28 @@ if(HARNESS_PE_WINE)
     set_tests_properties(wine_d3d12_xs_lifetime wine_d3d12_xs_lifetime_validation PROPERTIES
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+
+# Allocation-wide import, alias ownership and GPU address resolution, synthetic memory only.
+set(_allocation_out "${_rt_out}/d3d12_xs-allocation")
+add_custom_command(
+    OUTPUT "${_allocation_out}/allocation_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_allocation_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_allocation_out}/d3d12_xs.dll"
+    COMMAND ${_rt_cc} -o "${_allocation_out}/allocation_test.exe"
+            "${_rt_src}/d3d12_xs/allocation_test.c" "${_rt_out}/kernel32.lib"
+            -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/allocation_test.c" "${_rt_src}/tls/common.h"
+            "${_d3_dll}" "${_rt_out}/kernel32.lib" VERBATIM)
+add_custom_target(d3d12_xs_allocation_fixture ALL DEPENDS "${_allocation_out}/allocation_test.exe")
+add_dependencies(d3d12_xs_allocation_fixture d3d12_xs_dll)
+add_test(NAME wine_d3d12_xs_allocation
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/d3d12_xs/expected-allocation.txt"
+                 "${_allocation_out}/allocation_test.exe")
+add_test(NAME wine_d3d12_xs_allocation_validation
+         COMMAND "${_vkval}" "${_wine_prefix}" clean "${_allocation_out}/allocation_test.exe")
+set_tests_properties(wine_d3d12_xs_allocation wine_d3d12_xs_allocation_validation PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_d3d12_xs_allocation wine_d3d12_xs_allocation_validation PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
