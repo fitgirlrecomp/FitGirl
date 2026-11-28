@@ -461,6 +461,131 @@ uint32_t stream_pipeline_release(StreamPipeline* p) {
 
 } // namespace
 
+// ---- Console slot 67: compute pipeline from precompiled RDNA2 code ---------------------------
+//
+// Evidence (boots boot2-20261128T0212*-p67*, probe since removed): the title (exe+0x1424800d5,
+// several threads at once) passes &node->+0x18 of its own hash-table node and
+// IID_ID3D12PipelineState. Desc, as observed (0x60 bytes between consecutive nodes):
+//   +0x00 root signature (one of ours)
+//   +0x08 {pointer, 0x1c}   same 28 bytes in every pipeline seen
+//   +0x18 {pointer, 0x14}   20 bytes, per pipeline
+//   +0x28 {GPU memory pointer, 0x180..0x2c0}   code, in 0x200-aligned slots of title memory
+//   +0x38 {pointer, 0x118..0x1d8}   per pipeline (metadata: not decoded)
+//   +0x48, +0x50 pointers, +0x58 a 64-bit value (hash?): not interpreted
+// The code disassembles as valid gfx1030 (RDNA2) compute kernels (llvm-mc: s_load from user
+// SGPRs, image_sample_l / image_store on 2D arrays, s_endpgm, s_code_end padding; 6-7 invalid
+// encodings only in the first ~0x30 bytes; a random control blob of the same size gives 36).
+// Field names other than the root signature are ASSUMED from those observations.
+//
+// Status: there is no RDNA2 -> SPIR-V frontend, so the pipeline records copies of the four blobs
+// and cannot run: it is not a compute pipeline for compute_pipeline_info(), and every Dispatch
+// with it is refused (commandlist.cpp, logged). Blobs are dumped (D3D12XS_SHADER_DUMP) as
+// isa-a/-b/-code/-meta-<hash>.bin.
+namespace {
+constinit void* g_vt_isa_pipeline[kSlots] = {};
+constexpr uint32_t kIsaBlobs = 4;
+struct IsaPipeline {
+    Object header;
+    uint32_t refs;
+    void* root_signature;
+    uint64_t code_hash;
+    uint8_t* blob[kIsaBlobs]; // HeapAlloc'd copies: a, b, code, meta
+    uint64_t bytes[kIsaBlobs];
+};
+uint32_t isa_pipeline_add_ref(IsaPipeline* p) {
+    return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
+}
+uint32_t isa_pipeline_release(IsaPipeline* p) {
+    const uint32_t left = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
+    if (left == 0) {
+        for (uint32_t i = 0; i < kIsaBlobs; ++i)
+            if (p->blob[i] != nullptr)
+                HeapFree(GetProcessHeap(), 0, p->blob[i]);
+        HeapFree(GetProcessHeap(), 0, p);
+    }
+    return left;
+}
+} // namespace
+
+HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, void* caller) {
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    if (riid == nullptr || !rt::same(riid, kPipelineIid)) {
+        Line().str("d3d12_xs.dll: slot 67 riid=").guid(riid).str(" unknown").emit();
+        rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 67 (unknown riid)", caller,
+                 reinterpret_cast<uint64_t>(desc_in), 0, 0, 0);
+    }
+    if (desc_in == nullptr)
+        return kInvalidArg;
+    const auto* q = static_cast<const uint64_t*>(desc_in);
+    static constexpr const char* kKinds[kIsaBlobs] = {"isa-a", "isa-b", "isa-code", "isa-meta"};
+    auto* p =
+        static_cast<IsaPipeline*>(HeapAlloc(GetProcessHeap(), 0x8 /* zero */, sizeof(IsaPipeline)));
+    if (p == nullptr)
+        return kOutOfMemory;
+    p->root_signature = reinterpret_cast<void*>(q[0]);
+    for (uint32_t i = 0; i < kIsaBlobs; ++i) {
+        const auto* at = reinterpret_cast<const uint8_t*>(q[1 + 2 * i]);
+        const uint64_t bytes = q[2 + 2 * i];
+        if (at == nullptr || bytes == 0 || bytes > (1u << 20)) {
+            Line()
+                .str("d3d12_xs.dll: slot 67 desc blob ")
+                .dec(i)
+                .str(" missing or too large")
+                .kv("at", q[1 + 2 * i])
+                .kv("bytes", bytes)
+                .emit();
+            isa_pipeline_release(p);
+            return kInvalidArg;
+        }
+        p->blob[i] = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+        if (p->blob[i] == nullptr) {
+            isa_pipeline_release(p);
+            return kOutOfMemory;
+        }
+        __builtin_memcpy(p->blob[i], at, bytes);
+        p->bytes[i] = bytes;
+        const uint64_t hash = fnv1a64(at, bytes);
+        dump_shader(kKinds[i], at, bytes, hash);
+        if (i == 2)
+            p->code_hash = hash;
+    }
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    stats::add(stats::kIsaPipelines);
+    if (rt::should_log(n, 32))
+        Line()
+            .str("d3d12_xs.dll: ISA compute pipeline #")
+            .dec(n)
+            .kv("root_signature", q[0])
+            .kv("code_bytes", p->bytes[2])
+            .kv("code_hash", p->code_hash)
+            .kv("meta_bytes", p->bytes[3])
+            .kv("caller", reinterpret_cast<uint64_t>(caller))
+            .str(" (RDNA2 code, no translator: cannot run)")
+            .emit();
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_isa_pipeline, &once, [](void**) {
+        g_vt_isa_pipeline[1] = reinterpret_cast<void*>(&isa_pipeline_add_ref);
+        g_vt_isa_pipeline[2] = reinterpret_cast<void*>(&isa_pipeline_release);
+        g_vt_isa_pipeline[6] = reinterpret_cast<void*>(&object_set_name);
+        g_vt_isa_pipeline[7] = reinterpret_cast<void*>(&pipeline_get_device);
+    });
+    p->header = Object{g_vt_isa_pipeline, "d3d12_xs.dll", "ID3D12PipelineState(ISA compute)",
+                       &kPipelineIid};
+    p->refs = 1;
+    *out = p;
+    return kOk;
+}
+
+uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    const uint64_t hash = fnv1a64(p, bytes);
+    dump_shader(kind, p, bytes, hash);
+    return hash;
+}
+
 HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void** out, void* caller) {
     if (out == nullptr)
         return kPointer;

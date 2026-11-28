@@ -403,6 +403,12 @@ HRESULT device_create_command_signature(const Object* self, const void* desc,
                                          __builtin_return_address(0));
 }
 
+// Console slot 67: compute pipeline from precompiled RDNA2 code (desc, riid, out) (pipeline.cpp).
+HRESULT device_isa_pipeline(const Object* self, const void* desc, const void* riid, void** out) {
+    (void)self;
+    return d3d::create_isa_pipeline(desc, riid, out, __builtin_return_address(0));
+}
+
 // Console slot 86: pipeline state stream (desc, riid, out) (pipeline.cpp).
 HRESULT device_pipeline_from_stream(const Object* self, const void* desc, const void* riid, void** out) {
     (void)self;
@@ -485,6 +491,7 @@ void setup() {
     g_vt_device[24] = reinterpret_cast<void*>(&device_copy_descriptors_simple);
     g_vt_device[74] = reinterpret_cast<void*>(&device_register_memory_pool);
     g_vt_device[86] = reinterpret_cast<void*>(&device_pipeline_from_stream);
+    g_vt_device[67] = reinterpret_cast<void*>(&device_isa_pipeline);
     d3d::heap_setup();
     d3d::resource_setup();
     g_vt_device[78] = reinterpret_cast<void*>(&set_frame_interval);

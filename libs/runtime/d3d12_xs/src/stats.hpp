@@ -23,6 +23,7 @@ enum Counter : unsigned {
     kSamplers,          // console slot 61 samplers (canonical raw desc only)
     kDispatches,        // vkCmdDispatch recorded
     kComputePipelines,  // compute VkPipelines built
+    kIsaPipelines,      // slot 67 pipelines (RDNA2 code, not runnable)
     kDescriptorCopies,  // CopyDescriptorsSimple descriptors copied
     kShadersTranslated, // pipeline shaders translated by xshader.dll
     kShadersFailed,     // ... that it rejected
