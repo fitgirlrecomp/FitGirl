@@ -6,9 +6,9 @@
  * Shaders: dumped by the boot (outside the repository). Path for both: CreateRootSignature
  * (slot 16) from the shader's own RTS0 part, compute pipeline (console slot 62: translated with
  * the root layout, VkPipeline built with the VA table specialization constant), placed buffer
- * resources over test memory (guest GPU VA = CPU address), list: SetComputeRootSignature (29),
- * SetPipelineState (25), SetComputeRootUnorderedAccessView (41), SetComputeRoot32BitConstant(s)
- * (33/35), Dispatch (14), ResourceBarrier (26), Close, ExecuteCommandLists, Signal, fence wait.
+ * resources over test memory (guest GPU VA = CPU address), list (console slots, commandlist.cpp): SetComputeRootSignature (33),
+ * SetPipelineState (25), SetComputeRootUnorderedAccessView (45), SetComputeRoot32BitConstant(s)
+ * (37/39), Dispatch (14), ResourceBarrier (26), Close, ExecuteCommandLists, Signal, fence wait.
  *
  * prefix: cs-e7dfe3c0cd5384dd, XboxBvhBuilder PrefixSum64. RTS0: root UAVs u0 (param 0), u1
  *   (param 1), one root constant b0 (param 2). Each 32-thread group turns its 64 elements of u0
@@ -90,16 +90,16 @@ static object* buffer(ctx* c, void* memory, unsigned long long bytes) {
     object* r = 0;
     return ((placed_fn)c->dev->vtable[133])(c->dev, (unsigned long long)memory, &d, 0, 0, resource_iid, (void**)&r) == 0 ? r : 0;
 }
-static void set_rs(ctx* c) { ((void (*)(object*, object*))c->l->vtable[29])(c->l, c->rs); }
+static void set_rs(ctx* c) { ((void (*)(object*, object*))c->l->vtable[33])(c->l, c->rs); }
 static void set_pso(ctx* c) { ((void (*)(object*, object*))c->l->vtable[25])(c->l, c->pso); }
 static void set_uav(ctx* c, unsigned i, const void* va) {
-    ((void (*)(object*, unsigned, unsigned long long))c->l->vtable[41])(c->l, i, (unsigned long long)va);
+    ((void (*)(object*, unsigned, unsigned long long))c->l->vtable[45])(c->l, i, (unsigned long long)va);
 }
 static void set_c(ctx* c, unsigned i, unsigned v, unsigned at) {
-    ((void (*)(object*, unsigned, unsigned, unsigned))c->l->vtable[33])(c->l, i, v, at);
+    ((void (*)(object*, unsigned, unsigned, unsigned))c->l->vtable[37])(c->l, i, v, at);
 }
 static void set_cs(ctx* c, unsigned i, unsigned n, const void* v, unsigned at) {
-    ((void (*)(object*, unsigned, unsigned, const void*, unsigned))c->l->vtable[35])(c->l, i, n, v, at);
+    ((void (*)(object*, unsigned, unsigned, const void*, unsigned))c->l->vtable[39])(c->l, i, n, v, at);
 }
 static void dispatch(ctx* c, unsigned x) {
     ((void (*)(object*, unsigned, unsigned, unsigned))c->l->vtable[14])(c->l, x, 1, 1);
