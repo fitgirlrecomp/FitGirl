@@ -39,7 +39,11 @@ struct Object {
 };
 
 // Fills `vt` with the diagnostic slots and the three IUnknown methods.
-void init_vtable(void** vt);
+void init_vtable(void** vt, const char* name = nullptr);
+
+// Name of a vtable registered through init_vtable, or null. Lets a diagnostic slot identify an
+// object whose layout does not start with `Object` (it only has the vtable pointer first).
+const char* vtable_name(const void* vt);
 
 // Builds a lazily initialised vtable exactly once: init_vtable, then `fill(vt)` for the object's
 // own slots. Safe when the first objects are created by several threads at once (a plain

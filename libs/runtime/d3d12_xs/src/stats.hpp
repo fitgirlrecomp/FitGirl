@@ -29,6 +29,10 @@ enum Counter : unsigned {
     kShadersTranslated,    // pipeline shaders translated by xshader.dll
     kShadersFailed,        // ... that it rejected
     kShaderTranslateUs,    // total translation time, microseconds
+    kUnresolvedListOps,    // console list calls recorded but not implemented (slot 74)
+    kTextureLayoutTransitions, // enhanced-barrier texture entries seen (layouts not applied: no VkImage yet)
+    kPresents,             // queue slot 35 present requests (recorded; no display output yet)
+    kFrameEventWaits,      // device slot 80 calls (frame event wait, ASSUMED)
     kCount
 };
 

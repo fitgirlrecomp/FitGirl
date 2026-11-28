@@ -156,7 +156,7 @@ bool heap_locate(uint64_t cpu_handle, HeapSlot* out) {
 }
 
 void heap_setup() {
-    init_vtable(g_vt_heap);
+    init_vtable(g_vt_heap, "ID3D12DescriptorHeap");
     g_vt_heap[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_heap[1] = reinterpret_cast<void*>(&heap_add_ref);
     g_vt_heap[2] = reinterpret_cast<void*>(&heap_release);
