@@ -323,6 +323,23 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
             .emit();
         return;
     }
+    ResourceDesc src_desc{}, dst_desc{};
+    uint64_t address = 0;
+    if (!resource_info(src, &address, &src_desc) || !resource_info(dst, &address, &dst_desc) ||
+        src_offset > src_desc.width || bytes > src_desc.width - src_offset ||
+        dst_offset > dst_desc.width || bytes > dst_desc.width - dst_offset) {
+        l->ownership->valid = false;
+        Line().str("d3d12_xs.dll: CopyBufferRegion out of resource bounds").emit();
+        return;
+    }
+    if (!bytes)
+        return;
+    if (vs == vd && os + src_offset < od + dst_offset + bytes &&
+        od + dst_offset < os + src_offset + bytes) {
+        l->ownership->valid = false;
+        Line().str("d3d12_xs.dll: CopyBufferRegion overlaps an aliased allocation").emit();
+        return;
+    }
     if (!recording_hold(l->ownership, src) || !recording_hold(l->ownership, dst))
         return;
     VkBufferCopy c{os + src_offset, od + dst_offset, bytes};
@@ -483,6 +500,8 @@ void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     if (refuse != nullptr)
         return;
     const auto& b = vkb::get();
+    if (!retain_gpu_allocations(l->ownership))
+        return;
     b.cmd_bind_pipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     if (r->push_bytes != 0)
         b.cmd_push_constants(l->cb, r->layout, VK_SHADER_STAGE_ALL, 0, r->push_bytes, l->push);

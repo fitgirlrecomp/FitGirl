@@ -65,7 +65,7 @@ public:
     // (false, nothing changed) when out of range or out of level-2 pages.
     bool map(uint64_t va, uint64_t bytes, uint64_t device) {
         if (!aligned(va) || !aligned(bytes) || device == 0 || (device & 3) != 0 || bytes == 0 ||
-            va >= kVaLimit || bytes > kVaLimit - va)
+            va >= kVaLimit || bytes > kVaLimit - va || device > UINT64_MAX - bytes)
             return false;
         // Reserve every level-2 page first, so a failure leaves the table unchanged.
         uint32_t needed = 0;
@@ -108,9 +108,11 @@ public:
     // True when [va, va + bytes) is mapped to one contiguous device range (so a root descriptor
     // can point at it with a single device address).
     bool contiguous(uint64_t va, uint64_t bytes) const {
+        if (!bytes || va >= kVaLimit || bytes > kVaLimit - va)
+            return false;
         const uint64_t first = translate(va);
-        if (first == 0 || bytes == 0)
-            return first != 0;
+        if (!first)
+            return false;
         for (uint64_t p = (va & ~(kPage - 1)) + kPage; p < va + bytes; p += kPage)
             if (translate(p) != first + (p - va))
                 return false;

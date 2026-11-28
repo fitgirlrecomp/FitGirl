@@ -56,6 +56,7 @@ constexpr rt::Guid kResourceIid = rt::guid("696442be-a72e-4059-bc79-5b5c98040fad
 
 constinit void* g_vt_resource[kSlots] = {};
 
+struct Allocation;
 struct Resource {
     Object header;
     ResourceDesc desc;
@@ -63,23 +64,39 @@ struct Resource {
     uint32_t initial_state;
     uint32_t refs;
     VkBuffer vk_buffer; // null until first GPU use
-    VkDeviceMemory vk_memory;
     uint64_t vk_offset; // offset of `address` inside the imported range
     bool owned;         // committed resource: the memory at `address` is this layer's
     bool title_heap;    // ... and came from the title's XMem allocation hook
-    uint64_t import_start, import_bytes, import_device; // the imported guest range
-    bool in_table;                                      // ... entered in g_va (64 KiB pages)
+    Allocation* allocation;
 };
+
+struct OwnedBlock {
+    OwnedBlock* next;
+    uint64_t address;
+    bool title_heap;
+};
+struct Allocation {
+    Object header;
+    uint32_t refs;
+    Allocation* next;
+    uint64_t start, bytes, device;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    bool in_table;
+    OwnedBlock* owners;
+};
+constinit void* g_vt_allocation[kSlots] = {};
+constinit Allocation* g_allocations = nullptr;
 
 // ---- Guest GPU virtual addresses (rt/va_table.hpp) ----------------------------------------
 //
-// Every import of guest memory is a whole number of 64 KiB pages (the range rounded out; guest
-// GPU memory comes from 64 KiB-granular allocations) and is entered in g_va, so a guest address
-// translates to the device address of the import that holds it. Imports of the same guest page
-// may overlap (two resources in one page); releasing one keeps the pages another live import
-// shows (unmap_if, then the overlapping live imports are entered again).
-// The table storage is a host-visible coherent buffer with a device address: the CPU writes it,
-// shaders read it (va_table_device_address()). 256 level-2 pages cover 256 GiB of guest VA.
+// A backing Allocation owns one imported buffer for a committed guest interval. Placed
+// resource aliases share that backing, device address and table entries. The table is mapped
+// once per Allocation and unmapped only after its last resource/recording reference retires.
+// Compute recordings retain every imported allocation visible when Dispatch is recorded,
+// covering valid indirect guest pointers as well as explicit root descriptors. Callers must
+// keep borrowed VirtualAlloc/XMem mappings accessible and synchronize CPU writes with GPU use.
+// Shader table storage remains the shared ABI: 40-bit guest VA, 64 KiB pages, SpecId 100.
 constexpr uint64_t kVaPage = rt::VaTable::kPage;
 constexpr uint32_t kVaL2Pages = 256;
 constinit rt::VaTable g_va{};
@@ -108,6 +125,8 @@ constexpr uint64_t kCommittedAttributes = (uint64_t{128} << 16) | 0x8000;
 const XMemHooks* title_hooks() {
     static constinit const XMemHooks* hooks = nullptr;
     static constinit bool looked = false;
+    static constinit void* lock = nullptr;
+    AcquireSRWLockExclusive(&lock);
     if (!looked) {
         hooks = static_cast<const XMemHooks*>(
             GetProcAddress(GetModuleHandleW(nullptr), "__XMemAllocationHooks__"));
@@ -118,14 +137,20 @@ const XMemHooks* title_hooks() {
             .kv("at", reinterpret_cast<uint64_t>(hooks))
             .emit();
     }
-    return hooks != nullptr && hooks->alloc != nullptr && hooks->free != nullptr ? hooks : nullptr;
+    const XMemHooks* result =
+        hooks != nullptr && hooks->alloc != nullptr && hooks->free != nullptr ? hooks : nullptr;
+    ReleaseSRWLockExclusive(&lock);
+    return result;
 }
 constinit void* g_import_lock = nullptr;
 
 uint32_t find_type(uint32_t bits) {
     const auto& m = vkb::get().memory;
     for (uint32_t i = 0; i < m.memoryTypeCount; ++i)
-        if (bits & (1u << i))
+        if ((bits & (1u << i)) &&
+            (m.memoryTypes[i].propertyFlags &
+             (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
             return i;
     return ~0u;
 }
@@ -223,19 +248,6 @@ void live_remove(Resource* r) {
             s = nullptr;
 }
 
-// Enters the live imports overlapping [start, end) into g_va again (after a release cleared the
-// pages it owned). Caller holds g_import_lock.
-void remap_overlapping(uint64_t start, uint64_t end) {
-    for (Resource* o : g_live) {
-        if (o == nullptr || !o->in_table)
-            continue;
-        const uint64_t os = o->import_start, oe = o->import_start + o->import_bytes;
-        const uint64_t s = os > start ? os : start, e = oe < end ? oe : end;
-        if (s < e)
-            g_va.map(s, e - s, o->import_device + (s - os));
-    }
-}
-
 bool import_range(Resource* r, uint64_t align);
 
 // Imports whole 64 KiB pages around the resource (the VA table's granularity). When that range
@@ -258,13 +270,18 @@ bool import_backing(Resource* r) {
 // process fails the same way, while an import failing over committed image pages does not have
 // that effect. Such ranges are therefore never handed to the driver.
 bool range_committed(uint64_t start, uint64_t end) {
+    void* allocation_base = nullptr;
     for (uint64_t at = start; at < end;) {
         MemoryInfo info{};
         if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) == 0)
             return false;
+        if (!allocation_base)
+            allocation_base = info.allocation_base;
+        if (info.allocation_base != allocation_base)
+            return false;
         constexpr uint32_t kCommit = 0x1000, kNoAccess = 0x01, kGuard = 0x100;
         if (info.state != kCommit || (info.protect & (kNoAccess | kGuard)) != 0 ||
-            info.protect == 0)
+            ((info.protect & 0xff) != 0x04 && (info.protect & 0xff) != 0x40))
             return false;
         const uint64_t next = reinterpret_cast<uint64_t>(info.base) + info.region_size;
         if (next <= at)
@@ -274,20 +291,78 @@ bool range_committed(uint64_t start, uint64_t end) {
     return true;
 }
 
+bool allocation_extent(uint64_t address, uint64_t* start, uint64_t* end) {
+    MemoryInfo first{};
+    if (!VirtualQuery(reinterpret_cast<void*>(address), &first, sizeof first) ||
+        first.type != 0x20000 /* MEM_PRIVATE */)
+        return false;
+    const uint64_t base = reinterpret_cast<uint64_t>(first.allocation_base);
+    uint64_t at = base;
+    for (;;) {
+        MemoryInfo info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info))
+            return false;
+        if (info.allocation_base != first.allocation_base)
+            break;
+        const uint64_t next = reinterpret_cast<uint64_t>(info.base) + info.region_size;
+        if (next <= at || !range_committed(at, next))
+            return false;
+        at = next;
+    }
+    *start = base;
+    *end = at;
+    return at > base;
+}
+
+bool add_owner(Allocation* a, const Resource* r) {
+    if (!r->owned)
+        return true;
+    for (auto* block = a->owners; block; block = block->next)
+        if (block->address == r->address)
+            return true;
+    auto* block = static_cast<OwnedBlock*>(HeapAlloc(GetProcessHeap(), 0, sizeof(OwnedBlock)));
+    if (!block)
+        return false;
+    *block = {a->owners, r->address, r->title_heap};
+    a->owners = block;
+    return true;
+}
+
+void attach(Resource* r, Allocation* a) {
+    r->allocation = a;
+    r->vk_buffer = a->buffer;
+    r->vk_offset = r->address - a->start;
+}
+
 bool import_range(Resource* r, uint64_t align) {
     const auto& b = vkb::get();
-    const uint64_t start = r->address & ~(align - 1);
-    const uint64_t end = (r->address + r->desc.width + align - 1) & ~(align - 1);
-    if (!range_committed(start, end)) {
-        static constinit uint64_t skipped = 0;
-        if (rt::should_log(rt::bump(&skipped), 16))
-            Line()
-                .str("d3d12_xs.dll: import range reaches uncommitted memory, not tried")
-                .kv("at", start)
-                .kv("bytes", end - start)
-                .emit();
+    if (!r->desc.width || r->address > UINT64_MAX - r->desc.width ||
+        r->address + r->desc.width > UINT64_MAX - (align - 1))
         return false;
+    uint64_t start = r->address & ~(align - 1);
+    uint64_t end = (r->address + r->desc.width + align - 1) & ~(align - 1);
+    uint64_t allocation_start = 0, allocation_end = 0;
+    if (allocation_extent(r->address, &allocation_start, &allocation_end) &&
+        (allocation_start & (align - 1)) == 0 && (allocation_end & (align - 1)) == 0 &&
+        allocation_end >= end) {
+        start = allocation_start;
+        end = allocation_end;
     }
+    for (Allocation* a = g_allocations; a; a = a->next) {
+        if (r->address >= a->start && r->desc.width <= a->bytes &&
+            r->address - a->start <= a->bytes - r->desc.width) {
+            if (!add_owner(a, r))
+                return false;
+            __atomic_add_fetch(&a->refs, 1, __ATOMIC_RELAXED);
+            attach(r, a);
+            return true;
+        }
+        // A partially covered range would create competing device addresses for guest pages.
+        if (start < a->start + a->bytes && a->start < end)
+            return false;
+    }
+    if (!range_committed(start, end))
+        return false;
     void* host = reinterpret_cast<void*>(start);
     VkMemoryHostPointerPropertiesEXT hp{};
     hp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
@@ -316,6 +391,10 @@ bool import_range(Resource* r, uint64_t align) {
         return false;
     VkMemoryRequirements req{};
     b.buffer_memory_requirements(b.device, buffer, &req);
+    if (req.size > end - start) {
+        b.destroy_buffer(b.device, buffer, nullptr);
+        return false;
+    }
     const uint32_t type = find_type(req.memoryTypeBits & hp.memoryTypeBits);
     VkMemoryAllocateFlagsInfo flags{};
     flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
@@ -345,21 +424,39 @@ bool import_range(Resource* r, uint64_t align) {
         b.destroy_buffer(b.device, buffer, nullptr);
         return false;
     }
-    r->vk_buffer = buffer;
-    r->vk_memory = memory;
-    r->vk_offset = r->address - start;
-    bool in_table = false;
-    if (b.buffer_device_address) {
-        VkBufferDeviceAddressInfo ai{};
-        ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-        ai.buffer = buffer;
-        r->import_start = start;
-        r->import_bytes = end - start;
-        r->import_device = b.buffer_device_address_of(b.device, &ai);
-        in_table = va_ready() && ((start | end) & (kVaPage - 1)) == 0 &&
-                   g_va.map(start, end - start, r->import_device);
-        r->in_table = in_table;
+    auto* allocation = static_cast<Allocation*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Allocation)));
+    if (!allocation) {
+        b.destroy_buffer(b.device, buffer, nullptr);
+        b.free_memory(b.device, memory, nullptr);
+        return false;
     }
+    VkBufferDeviceAddressInfo address_info{};
+    address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    address_info.buffer = buffer;
+    const uint64_t device =
+        b.buffer_device_address ? b.buffer_device_address_of(b.device, &address_info) : 0;
+    *allocation = {{g_vt_allocation, "d3d12_xs.dll", "GPU-allocation", &rt::kIUnknown},
+                   1,
+                   nullptr,
+                   start,
+                   end - start,
+                   device,
+                   buffer,
+                   memory,
+                   false,
+                   nullptr};
+    if (!add_owner(allocation, r)) {
+        b.destroy_buffer(b.device, buffer, nullptr);
+        b.free_memory(b.device, memory, nullptr);
+        HeapFree(GetProcessHeap(), 0, allocation);
+        return false;
+    }
+    const bool in_table = device && va_ready() && ((start | end) & (kVaPage - 1)) == 0 &&
+                          g_va.map(start, end - start, device);
+    allocation->in_table = in_table;
+    allocation->next = g_allocations;
+    g_allocations = allocation;
+    attach(r, allocation);
     static constinit uint64_t imports = 0;
     if (rt::should_log(rt::bump(&imports), 32) || !in_table)
         Line()
@@ -367,10 +464,46 @@ bool import_range(Resource* r, uint64_t align) {
             .kv("at", start)
             .kv("bytes", end - start)
             .kv("type", type)
-            .kv("device", r->import_device)
+            .kv("device", allocation->device)
             .str(in_table ? "" : " (NOT in the VA table)")
             .emit();
     return true;
+}
+
+uint32_t allocation_add_ref(Allocation* a) {
+    return __atomic_add_fetch(&a->refs, 1, __ATOMIC_RELAXED);
+}
+uint32_t allocation_release(Allocation* a) {
+    // The registry is weak. Remove its last reference under the same lock as VA lookup,
+    // so lookup cannot resurrect an allocation that has already reached zero references.
+    AcquireSRWLockExclusive(&g_import_lock);
+    const uint32_t left = __atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
+    if (!left) {
+        Allocation** link = &g_allocations;
+        while (*link && *link != a)
+            link = &(*link)->next;
+        if (*link)
+            *link = a->next;
+        if (a->in_table)
+            g_va.unmap_if(a->start, a->bytes, a->device);
+    }
+    ReleaseSRWLockExclusive(&g_import_lock);
+    if (!left) {
+        const auto& b = vkb::get();
+        b.destroy_buffer(b.device, a->buffer, nullptr);
+        b.free_memory(b.device, a->memory, nullptr);
+        while (a->owners) {
+            OwnedBlock* block = a->owners;
+            a->owners = block->next;
+            if (block->title_heap)
+                title_hooks()->free(reinterpret_cast<void*>(block->address), kCommittedAttributes);
+            else
+                VirtualFree(reinterpret_cast<void*>(block->address), 0, 0x8000);
+            HeapFree(GetProcessHeap(), 0, block);
+        }
+        HeapFree(GetProcessHeap(), 0, a);
+    }
+    return left;
 }
 
 uint32_t resource_add_ref(Resource* r) {
@@ -380,22 +513,15 @@ uint32_t resource_add_ref(Resource* r) {
 uint32_t resource_release(Resource* r) {
     const uint32_t left = __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
     if (left == 0) {
-        const auto& b = vkb::get();
         AcquireSRWLockExclusive(&g_import_lock);
         live_remove(r);
-        if (r->in_table) {
-            g_va.unmap_if(r->import_start, r->import_bytes, r->import_device);
-            remap_overlapping(r->import_start, r->import_start + r->import_bytes);
-        }
         ReleaseSRWLockExclusive(&g_import_lock);
-        if (r->vk_buffer != VK_NULL_HANDLE) {
-            b.destroy_buffer(b.device, r->vk_buffer, nullptr);
-            b.free_memory(b.device, r->vk_memory, nullptr); // the title memory stays the title's
-        }
-        if (r->owned && r->title_heap)
+        if (r->allocation)
+            allocation_release(r->allocation);
+        else if (r->owned && r->title_heap)
             title_hooks()->free(reinterpret_cast<void*>(r->address), kCommittedAttributes);
         else if (r->owned)
-            VirtualFree(reinterpret_cast<void*>(r->address), 0, 0x8000 /* MEM_RELEASE */);
+            VirtualFree(reinterpret_cast<void*>(r->address), 0, 0x8000);
         HeapFree(GetProcessHeap(), 0, r);
     }
     return left;
@@ -449,49 +575,41 @@ bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* owne
         return false;
     AcquireSRWLockExclusive(&g_import_lock);
     bool ok = false;
-    if (va_ready()) {
-        if (g_va.translate(va) == 0) // not imported yet: the live buffer resource that holds it
-            for (Resource* r : g_live)
-                if (r != nullptr && r->vk_buffer == VK_NULL_HANDLE && va >= r->address &&
-                    va - r->address < r->desc.width)
-                    import_backing(r);
-        ok = g_va.contiguous(va, bytes);
-        if (ok)
-            *device = g_va.translate(va);
-        // Imports outside the table (host-aligned fallback) still serve whole ranges they hold.
-        for (Resource* r : g_live)
-            if (!ok && r != nullptr && r->import_bytes != 0 && va >= r->import_start &&
-                va + bytes <= r->import_start + r->import_bytes) {
-                *device = r->import_device + (va - r->import_start);
-                ok = true;
-            }
-    }
-    if (ok && ownership) {
-        for (Resource* r : g_live)
-            if (r && r->import_bytes && r->import_start < va + bytes &&
-                va < r->import_start + r->import_bytes)
-                ok = recording_hold(ownership, r) && ok;
-    }
+    for (Allocation* a = g_allocations; a; a = a->next)
+        if (a->device && va >= a->start && bytes <= a->bytes && va - a->start <= a->bytes - bytes) {
+            ok = !ownership || recording_hold(ownership, a);
+            if (ok)
+                *device = a->device + (va - a->start);
+            break;
+        }
     ReleaseSRWLockExclusive(&g_import_lock);
     return ok;
 }
 
-bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Recording* ownership) {
+bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset,
+                  Recording* ownership) {
     if (!bytes || va > UINT64_MAX - bytes)
         return false;
     AcquireSRWLockExclusive(&g_import_lock);
     bool ok = false;
-    for (Resource* r : g_live) // import on demand, as va_to_device
-        if (r != nullptr && r->vk_buffer == VK_NULL_HANDLE && va >= r->address &&
-            va - r->address < r->desc.width)
-            import_backing(r);
-    for (Resource* r : g_live)
-        if (!ok && r != nullptr && r->vk_buffer != VK_NULL_HANDLE && r->import_bytes != 0 &&
-            va >= r->import_start && va + bytes <= r->import_start + r->import_bytes) {
-            *buffer = r->vk_buffer;
-            *offset = va - r->import_start;
-            ok = !ownership || recording_hold(ownership, r);
+    for (Allocation* a = g_allocations; a; a = a->next)
+        if (va >= a->start && bytes <= a->bytes && va - a->start <= a->bytes - bytes) {
+            ok = !ownership || recording_hold(ownership, a);
+            if (ok) {
+                *buffer = a->buffer;
+                *offset = va - a->start;
+            }
+            break;
         }
+    ReleaseSRWLockExclusive(&g_import_lock);
+    return ok;
+}
+
+bool retain_gpu_allocations(Recording* recording) {
+    AcquireSRWLockExclusive(&g_import_lock);
+    bool ok = true;
+    for (Allocation* a = g_allocations; a && ok; a = a->next)
+        ok = recording_hold(recording, a);
     ReleaseSRWLockExclusive(&g_import_lock);
     return ok;
 }
@@ -514,6 +632,9 @@ bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc) 
 }
 
 void resource_setup() {
+    init_vtable(g_vt_allocation);
+    g_vt_allocation[1] = reinterpret_cast<void*>(&allocation_add_ref);
+    g_vt_allocation[2] = reinterpret_cast<void*>(&allocation_release);
     init_vtable(g_vt_resource);
     g_vt_resource[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_resource[1] = reinterpret_cast<void*>(&resource_add_ref);
@@ -525,9 +646,9 @@ void resource_setup() {
     g_vt_resource[11] = reinterpret_cast<void*>(&resource_gpu_address);
 }
 
-HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
+static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
                                   uint32_t initial_state, const void* clear_value, const void* riid,
-                                  void** out) {
+                                  void** out, bool owned = false, bool title_heap = false) {
     void* caller = __builtin_return_address(0);
     if (out == nullptr)
         return kPointer;
@@ -542,7 +663,8 @@ HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                  address, reinterpret_cast<uint64_t>(desc), initial_state,
                  reinterpret_cast<uint64_t>(riid));
     }
-    if (desc == nullptr || address == 0)
+    if (desc == nullptr || address == 0 ||
+        (desc->dimension == 1 && (!desc->width || address > UINT64_MAX - desc->width)))
         return kInvalidArg;
     (void)clear_value;
     auto* r = static_cast<Resource*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Resource)));
@@ -554,14 +676,10 @@ HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                   initial_state,
                   1,
                   VK_NULL_HANDLE,
-                  VK_NULL_HANDLE,
                   0,
-                  false,
-                  false,
-                  0,
-                  0,
-                  0,
-                  false};
+                  owned,
+                  title_heap,
+                  nullptr};
     AcquireSRWLockExclusive(&g_import_lock);
     live_add(r);
     // Buffers are imported at creation: shaders may reach them through raw addresses, which
@@ -591,6 +709,12 @@ HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
             .emit();
     *out = r;
     return kOk;
+}
+
+HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
+                                  uint32_t initial_state, const void* clear_value, const void* riid,
+                                  void** out) {
+    return create_resource_at(address, desc, initial_state, clear_value, riid, out);
 }
 
 // Console slot 127: arguments as the title passes them at exe+0x14193e1b4 (heap properties,
@@ -651,8 +775,8 @@ HRESULT create_committed_resource(const uint32_t* heap_properties, uint32_t heap
             .kv("at", reinterpret_cast<uint64_t>(memory))
             .emit();
     void* resource = nullptr;
-    const HRESULT hr = create_placed_resource_at(reinterpret_cast<uint64_t>(memory), desc,
-                                                 initial_state, clear_value, riid, &resource);
+    const HRESULT hr = create_resource_at(reinterpret_cast<uint64_t>(memory), desc, initial_state,
+                                          clear_value, riid, &resource, true, hooks != nullptr);
     if (hr != kOk) {
         if (hooks != nullptr)
             hooks->free(memory, kCommittedAttributes);
