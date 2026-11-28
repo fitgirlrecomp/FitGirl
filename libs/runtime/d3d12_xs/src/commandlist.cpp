@@ -264,6 +264,18 @@ void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint64_t
     full_barrier(l);
 }
 
+// Console list slot 72 (address, a, b, c): the title passes base + index * 8 of its own array, 0,
+// 0, 1 (exe+0x142482b31): ASSUMED a 64-bit GPU timestamp write to `address` (slot 71's shape,
+// 8-byte entries). NOT IMPLEMENTED: nothing is written and every call is logged (the title reads
+// stale values); it needs a query pool and the on-demand import of the title's memory.
+void list_write_timestamp(CommandList* l, uint64_t address, uint64_t a, uint64_t b, uint32_t c) {
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 16))
+        Line().str("d3d12_xs.dll: list slot 72 (timestamp write?) NOT implemented: nothing written")
+            .kv("list", reinterpret_cast<uint64_t>(l)).kv("address", address).kv("a", a).kv("b", b).kv("c", c)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
+}
+
 // Console list slot 139 (allocator, a, b) -> HRESULT, asserted by the title (exe+0x142474cce),
 // called on a closed list right after the allocator got its memory callback (allocator slot 9).
 // ASSUMED: the console's Reset(allocator, initial pipeline state = a, b unknown); delegates to
@@ -501,6 +513,7 @@ void list_setup() {
     g_vt_list[139] = reinterpret_cast<void*>(&list_reset_x);
     g_vt_list[32] = reinterpret_cast<void*>(&list_set_descriptor_heaps);
     g_vt_list[71] = reinterpret_cast<void*>(&list_write_value);
+    g_vt_list[72] = reinterpret_cast<void*>(&list_write_timestamp);
 }
 
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
