@@ -14,20 +14,21 @@ enum Counter : unsigned {
     kFullBarriers,    // vkCmdPipelineBarrier ALL -> ALL recorded
     kFenceSignalsCpu, // ID3D12Fence::Signal
     kFenceWaitsBlocking,
-    kFenceWaitThreads,  // SetEventOnCompletion that needed a waiter thread
-    kQueueSubmits,      // vkQueueSubmit calls (none yet)
-    kViewsNull,         // views created with a null resource (null descriptors)
-    kViewsAtAddress,    // console slot 70 views (canonical only, no guest encoding)
-    kViewsBuffer,       // SRV/UAV of a buffer resource (canonical only, no guest encoding)
-    kViewsTexture,      // SRV/UAV of a texture resource (canonical only, no guest encoding)
-    kSamplers,          // console slot 61 samplers (canonical raw desc only)
-    kDispatches,        // vkCmdDispatch recorded
-    kComputePipelines,  // compute VkPipelines built
-    kIsaPipelines,      // slot 67 pipelines (RDNA2 code, not runnable)
-    kDescriptorCopies,  // CopyDescriptorsSimple descriptors copied
-    kShadersTranslated, // pipeline shaders translated by xshader.dll
-    kShadersFailed,     // ... that it rejected
-    kShaderTranslateUs, // total translation time, microseconds
+    kFenceWaitThreads,     // SetEventOnCompletion that needed a waiter thread
+    kQueueSubmits,         // vkQueueSubmit calls (none yet)
+    kViewsNull,            // views created with a null resource (null descriptors)
+    kViewsAtAddress,       // console slot 70 views (canonical only, no guest encoding)
+    kViewsBuffer,          // SRV/UAV of a buffer resource (canonical only, no guest encoding)
+    kViewsTexture,         // SRV/UAV of a texture resource (canonical only, no guest encoding)
+    kSamplers,             // console slot 61 samplers (canonical raw desc only)
+    kDispatches,           // vkCmdDispatch recorded
+    kComputePipelines,     // compute VkPipelines built
+    kIsaPipelines,         // slot 67 pipelines (RDNA2 code, not runnable)
+    kIsaGraphicsPipelines, // slot 57 pipelines (RDNA2 code, not runnable)
+    kDescriptorCopies,     // CopyDescriptorsSimple descriptors copied
+    kShadersTranslated,    // pipeline shaders translated by xshader.dll
+    kShadersFailed,        // ... that it rejected
+    kShaderTranslateUs,    // total translation time, microseconds
     kCount
 };
 

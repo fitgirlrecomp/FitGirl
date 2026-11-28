@@ -205,8 +205,9 @@ const RootLayout* root_signature_layout(const void* root_signature);
 // pipeline objects; false for anything else (pipeline.cpp).
 bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);
 
-// Console device slot 67 (pipeline.cpp).
-HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void* caller);
+// Console device slots 67 (compute) and 57 (graphics) (pipeline.cpp).
+HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void* caller,
+                            bool graphics);
 
 // Writes `bytes` at `data` to D3D12XS_SHADER_DUMP as <kind>-<fnv1a64>.bin when that variable is
 // set (derived from the title: outside the repository); returns the hash (pipeline.cpp).
@@ -220,7 +221,7 @@ HRESULT create_root_signature(uint32_t node_mask, const void* blob, uint64_t siz
 
 // GetResourceAllocationInfo (allocation.cpp): writes D3D12_RESOURCE_ALLOCATION_INFO to `ret`.
 void* get_resource_allocation_info(void* ret, uint32_t visible_mask, uint32_t count,
-                                   const ResourceDesc* descs, void* caller);
+                                   const ResourceDesc* descs, void* caller, void* infos1 = nullptr);
 
 void create_render_target_view(const void* resource, const void* desc, uint64_t dest,
                                void* caller);

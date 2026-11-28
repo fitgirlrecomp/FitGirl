@@ -89,9 +89,38 @@ HRESULT queue_wait(Object* self, void* fence, uint64_t value) {
     return semaphore_op(self, 15, fence, value, false);
 }
 
+// Console queue slot 18: GetTimestampFrequency(UINT64*) (public slot 16; ASSUMED from the title,
+// exe+0x1424841a6: it passes a zeroed UINT64, keeps the value only on success and non-zero, and
+// stores 1000.0f / value, milliseconds per tick). Ticks per second of the Vulkan queue's
+// timestamps: 1e9 / timestampPeriod. Fails (E_FAIL, logged) when the device has no timestamps.
+HRESULT queue_timestamp_frequency(Object* self, uint64_t* out) {
+    (void)self;
+    if (out == nullptr)
+        return kInvalidArg;
+    const auto& b = vkb::get();
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (b.timestamp_period <= 0.0f || b.timestamp_valid_bits == 0) {
+        rt::Line()
+            .str("d3d12_xs.dll: GetTimestampFrequency: the Vulkan queue has no timestamps")
+            .emit();
+        return kFail;
+    }
+    *out = static_cast<uint64_t>(1e9 / static_cast<double>(b.timestamp_period) + 0.5);
+    if (rt::should_log(n, 16))
+        rt::Line()
+            .str("d3d12_xs.dll: GetTimestampFrequency #")
+            .dec(n)
+            .kv("ticks_per_second", *out)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
+    return kOk;
+}
+
 } // namespace
 
 void queue_setup(void** vt) {
+    vt[18] = reinterpret_cast<void*>(&queue_timestamp_frequency);
     vt[10] = reinterpret_cast<void*>(&execute_command_lists);
     vt[14] = reinterpret_cast<void*>(&queue_signal);
     vt[15] = reinterpret_cast<void*>(&queue_wait);
