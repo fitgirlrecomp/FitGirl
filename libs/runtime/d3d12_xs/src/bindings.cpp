@@ -67,7 +67,8 @@ bool buffer_info(CommandList* list, const RootParam& param, VkDescriptorBufferIn
         return false;
     const auto& b = vkb::get();
     uint64_t buffer_offset = 0;
-    if (bytes > b.max_storage_buffer_range ||
+    if (!b.storage_buffer_bounds_alignment || bytes % b.storage_buffer_bounds_alignment ||
+        bytes > b.max_storage_buffer_range ||
         !va_to_buffer(view.address + offset, bytes, &out->buffer, &buffer_offset,
                       list->ownership) ||
         buffer_offset % b.storage_buffer_alignment)

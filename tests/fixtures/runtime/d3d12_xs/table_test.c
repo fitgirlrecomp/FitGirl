@@ -70,6 +70,14 @@ static const unsigned char pso_iid[16] = {0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x
 static const unsigned char heap_iid[16] = {0x1d, 0x47, 0xfb, 0x8e, 0x6c, 0x61, 0x49, 0x4f,
                                            0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51};
 #include "table_shader.h"
+__declspec(dllimport) BOOL VirtualFree(void*, unsigned long long, DWORD);
+static unsigned pixel(unsigned seed, unsigned index) {
+#ifdef TABLE_PRESENT
+    return 0xff400000u | (((index / 16) * 31) << 8) | ((seed + 19 * (index % 16)) & 255);
+#else
+    return seed + 7 * index;
+#endif
+}
 typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned, const void*,
                          const void*, void**);
 __declspec(dllimport) void* VirtualAlloc(void*, unsigned long long, DWORD, DWORD);
@@ -143,24 +151,25 @@ void start(void) {
     ((constant_fn)list->vtable[37])(list, 1, 13, 0);
     table_fn table = (table_fn)list->vtable[35];
     dispatch_fn dispatch = (dispatch_fn)list->vtable[14];
-    uav(dev, decoy, 0, &view, base + 2 * increment);
+    uav(dev, decoy, 0, &view, base + 5 * increment);
     table(list, 0, base + 1); // unaligned handle must invalidate the table argument
     dispatch(list, 256, 1, 1);
     view.first = ~0ull;
-    uav(dev, decoy, 0, &view, base + 2 * increment);
-    table(list, 0, base);
+    uav(dev, decoy, 0, &view, base + 5 * increment);
+    table(list, 0, base + 3 * increment);
     dispatch(list, 256, 1, 1); // malformed range must be refused before vkUpdateDescriptorSets
     view.first = 4;
     uav(dev, a, 0, &view, base + 2 * increment);
+    uav(dev, b, 0, &view, base + 3 * increment);
 #ifdef TABLE_CONTROL_WRONG_SLOT
-    uav(dev, decoy, 0, &view, base + 3 * increment);
-    table(list, 0, base + increment);
+    uav(dev, decoy, 0, &view, base + 4 * increment);
+    table(list, 0, base + 2 * increment);
 #else
     table(list, 0, base);
 #endif
     dispatch(list, 256, 1, 1);
-    // A second dispatch must capture the new canonical descriptor without modifying the first set.
-    uav(dev, b, 0, &view, base + 2 * increment);
+    // Static descriptors stay unchanged. A second root handle selects another initialized slot.
+    table(list, 0, base + increment);
     ((constant_fn)list->vtable[37])(list, 1, 29, 0);
     dispatch(list, 256, 1, 1);
     int pass = ok("descriptor-table recording closes", ((reset_fn)list->vtable[9])(list) == 0);
@@ -180,8 +189,8 @@ void start(void) {
     int first = 1, second = 1, guards = 1, untouched = 1;
     for (unsigned i = 0; i < 65536 / 4; i++) {
         if (i >= 4 && i < 132) {
-            first &= am[i] == 13 + 7 * (i - 4);
-            second &= bm[i] == 29 + 7 * (i - 4);
+            first &= am[i] == pixel(13, i - 4);
+            second &= bm[i] == pixel(29, i - 4);
         } else
             guards &= am[i] == 0xa5a5a5a5 && bm[i] == 0xa5a5a5a5;
         untouched &= dm[i] == 0xa5a5a5a5;
@@ -190,6 +199,39 @@ void start(void) {
     pass &= ok("second descriptor snapshot writes the second buffer", second);
     pass &= ok("view bounds discard out-of-view shader writes", guards);
     pass &= ok("invalid handles and overflow preserve the decoy", untouched);
+#ifdef TABLE_PRESENT
+    // A private, synchronous bring-up API exercises the real Vulkan WSI path.
+    void* user = LoadLibraryW(L"user32.dll");
+    typedef void* (*window_fn)(unsigned, const unsigned short*, const unsigned short*, unsigned,
+                               int, int, int, int, void*, void*, void*, void*);
+    typedef BOOL (*destroy_fn)(void*);
+    typedef int (*present_fn)(void*, unsigned long long, unsigned, unsigned, unsigned*);
+    window_fn window = user ? (window_fn)GetProcAddress(user, "CreateWindowExW") : 0;
+    destroy_fn destroy = user ? (destroy_fn)GetProcAddress(user, "DestroyWindow") : 0;
+    present_fn present = (present_fn)GetProcAddress(dll, "XRuntimePresentBuffer");
+    if (!window || !destroy || !present)
+        finish(0, 0);
+    void* hwnd = window(0, L"STATIC", L"Synthetic GPU buffer through Vulkan", 0x10cf0000, 80, 80,
+                        320, 240, 0, 0, 0, 0);
+    if (!hwnd)
+        finish(0, 0);
+    object* frame = 0;
+    if (placed(dev, (unsigned long long)am, &bd, 0, 0, resource_iid, (void**)&frame))
+        finish(0, 0);
+    unsigned observed = 0;
+    int shown = present(hwnd, (unsigned long long)(am + 4), 16, 8, &observed);
+    pass &= ok("Vulkan swapchain presents the synthetic compute frame", shown == 0);
+    pass &= ok("swapchain center readback matches the GPU pattern",
+               shown == 0 && observed == pixel(13, 4 * 16 + 8));
+    observed = 1;
+    pass &= ok("presentation rejects an overflowing source range",
+               present(hwnd, ~0ull - 3, 16, 8, &observed) < 0 && observed == 0);
+    destroy(hwnd);
+    ((refcount_fn)frame->vtable[2])(frame);
+#endif
+    VirtualFree(am, 0, 0x8000);
+    VirtualFree(bm, 0, 0x8000);
+    VirtualFree(dm, 0, 0x8000);
     CloseHandle(ev);
     ((refcount_fn)fence->vtable[2])(fence);
     ((refcount_fn)q->vtable[2])(q);

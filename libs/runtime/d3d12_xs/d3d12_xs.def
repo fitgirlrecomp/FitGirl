@@ -3,3 +3,4 @@ EXPORTS
     D3D12ConfigureVirtualMemoryX
     D3D12SerializeVersionedRootSignature
     D3D12XboxCreateDevice
+    XRuntimePresentBuffer

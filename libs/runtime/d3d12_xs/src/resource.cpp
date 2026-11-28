@@ -9,8 +9,8 @@
 // and writes the title's memory with no copy. E3b measured about 6 GiB/s and an import cost of
 // about 100 ms per GiB for this path: correct, but slow for resources the GPU reads often;
 // promoting those to device-local copies is future work. Textures are not backed yet.
-// Recording/submission owners retain buffers used through supported command paths. Raw guest
-// addresses embedded in shader memory still require allocation ownership.
+// Recording/submission owners retain buffers and their shared backing allocations. Compute
+// submissions conservatively retain all imported allocations for indirect guest addresses.
 //
 // Slots (public ID3D12Resource; IUnknown 0-2, ID3D12Object 3-6, ID3D12DeviceChild 7):
 //    7 GetDevice   8 Map(subresource, readRange, void** data) -> the address (+ nothing: the
@@ -358,8 +358,11 @@ bool import_range(Resource* r, uint64_t align) {
             return true;
         }
         // A partially covered range would create competing device addresses for guest pages.
-        if (start < a->start + a->bytes && a->start < end)
+        if (start < a->start + a->bytes && a->start < end) {
+            Line().str("d3d12_xs.dll: allocation import refused: partial overlap with live backing")
+                .kv("start", start).kv("bytes", end - start).emit();
             return false;
+        }
     }
     if (!range_committed(start, end))
         return false;
@@ -603,6 +606,24 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
         }
     ReleaseSRWLockExclusive(&g_import_lock);
     return ok;
+}
+
+bool acquire_buffer_range(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Object** owner) {
+    if (!bytes || va > UINT64_MAX - bytes)
+        return false;
+    AcquireSRWLockExclusive(&g_import_lock);
+    bool found = false;
+    for (Allocation* a = g_allocations; a; a = a->next)
+        if (va >= a->start && bytes <= a->bytes && va - a->start <= a->bytes - bytes) {
+            allocation_add_ref(a);
+            *buffer = a->buffer;
+            *offset = va - a->start;
+            *owner = &a->header;
+            found = true;
+            break;
+        }
+    ReleaseSRWLockExclusive(&g_import_lock);
+    return found;
 }
 
 bool retain_gpu_allocations(Recording* recording) {
