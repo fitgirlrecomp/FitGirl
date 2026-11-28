@@ -1,5 +1,20 @@
 // Queue and status ABI from Microsoft's SimpleDirectStorageCombo emulation header.
 // Factory slot 10 takes the extended descriptor, including the auto-submit option.
+//
+// Interface contract (GDK reference, learn.microsoft.com .../system/dstorage, read 2026-11-28):
+// IDStorageFactoryX::CreateQueue(const DSTORAGE_QUEUE_DESC*, REFIID, void**) and
+// IDStorageFactoryX2::CreateQueue1(const DSTORAGE_QUEUE_DESC1*, REFIID, void**), riid "such as
+// __uuidof(IDStorageQueueX2)"; IDStorageQueueX <- IDStorageQueueX1 (+EnqueueSetEvent) <-
+// IDStorageQueueX2 (+Query1). The reference gives no IID values. Queue IIDs accepted:
+//   3c02cb0c-c050-4195-99a1-a1ce94ba33c5  what the title passes to CreateQueue1 (exe 0x1462fc7f8,
+//       stored next to the factory, status and file IIDs it uses; the only queue IID in the
+//       package). Most likely IDStorageQueueX2 (the documented example), possibly X1: ASSUMED.
+//   a3f6649a-8c2c-4b3a-8b6e-10186a04b9bc  from the emulation header (storage agent); not in the
+//       package, kept for its fixtures.
+// The queue object implements the base IDStorageQueueX methods; EnqueueSetEvent and Query1 (the
+// derived interfaces' slots) remain diagnostic stubs until the title calls them. Refusals of
+// CreateQueue/CreateQueue1/CreateStatusArray are logged (the title asserts on them: boot
+// boot2-20261128T015612Z-dbgout1, int3 at exe+0x28c95ce after E_NOINTERFACE).
 #include "storage.hpp"
 
 extern "C" {
@@ -12,7 +27,11 @@ __declspec(dllimport) rt::DWORD GetLastError();
 
 namespace ds {
 namespace {
-constexpr auto kQueueIid = rt::guid("a3f6649a-8c2c-4b3a-8b6e-10186a04b9bc");
+constexpr auto kQueueIid = rt::guid("a3f6649a-8c2c-4b3a-8b6e-10186a04b9bc"); // emulation header
+constexpr auto kQueueTitleIid = rt::guid("3c02cb0c-c050-4195-99a1-a1ce94ba33c5"); // the title's
+bool queue_iid(const void* iid) {
+    return iid && (rt::same(iid, kQueueIid) || rt::same(iid, kQueueTitleIid));
+}
 constexpr auto kStatusIid = rt::guid("cd66d752-2786-44f7-9070-e2a6fdad3f1b");
 constexpr HRESULT kPending = static_cast<HRESULT>(0x8000000a);
 constexpr HRESULT kAborted = static_cast<HRESULT>(0x80004004);
@@ -47,10 +66,18 @@ HRESULT create_status(Object*, uint32_t capacity, const char*, const void* iid, 
     if (!out)
         return kPointer;
     *out = nullptr;
-    if (!capacity)
+    if (!capacity) {
+        rt::Line().str("XCRDAPI.dll: CreateStatusArray capacity 0 -> E_INVALIDARG").emit();
         return kInvalidArg;
-    if (!iid || !rt::same(iid, kStatusIid))
+    }
+    if (!iid || !rt::same(iid, kStatusIid)) {
+        rt::Line()
+            .str("XCRDAPI.dll: CreateStatusArray iid=")
+            .guid(iid)
+            .str(" unknown -> E_NOINTERFACE")
+            .emit();
         return kNoInterface;
+    }
     auto* s = static_cast<Status*>(HeapAlloc(GetProcessHeap(), 8 /* zero memory */,
                                              sizeof(Status) + size_t{capacity} * sizeof(HRESULT)));
     if (!s)
@@ -258,23 +285,52 @@ HRESULT create(const Desc* d, uint64_t options, const void* iid, void** out) {
     if (!out)
         return kPointer;
     *out = nullptr;
-    if (!iid || !rt::same(iid, kQueueIid))
+    if (!queue_iid(iid)) {
+        rt::Line()
+            .str("XCRDAPI.dll: CreateQueue iid=")
+            .guid(iid)
+            .str(" unknown -> E_NOINTERFACE")
+            .emit();
         return kNoInterface;
-    if (!d || d->source_type > 1 || d->capacity < 128 || d->capacity > 8192 || d->priority < -1 ||
-        d->priority > 2 || (d->source_type && d->priority != 2) || options > 1)
+    }
+    const char* bad = !d                                        ? "no descriptor"
+                      : d->source_type > 1                      ? "source type"
+                      : d->capacity < 128 || d->capacity > 8192 ? "capacity outside 128..8192"
+                      : d->priority < -1 || d->priority > 2     ? "priority"
+                      : d->source_type && d->priority != 2 ? "memory source needs realtime priority"
+                      : options > 1                        ? "options"
+                                                           : nullptr;
+    static constinit uint64_t calls = 0;
+    if (bad != nullptr || rt::should_log(rt::bump(&calls), 16)) {
+        rt::Line l;
+        l.str("XCRDAPI.dll: CreateQueue");
+        if (d != nullptr)
+            l.kv("source", d->source_type)
+                .kv("capacity", d->capacity)
+                .kv("priority", static_cast<uint32_t>(static_cast<int32_t>(d->priority)))
+                .str(" name=\"")
+                .str(d->name ? d->name : "")
+                .str("\"");
+        l.kv("options", options).str(bad ? " -> E_INVALIDARG: " : "").str(bad ? bad : "").emit();
+    }
+    if (bad != nullptr)
         return kInvalidArg;
     auto* q = static_cast<Queue*>(
         HeapAlloc(GetProcessHeap(), 0, sizeof(Queue) + d->capacity * sizeof(Command)));
     if (!q)
         return kOutOfMemory;
     *q = {};
-    q->header = {queue_vt, "XCRDAPI.dll", "dstorage-queue", &kQueueIid};
+    q->header = {queue_vt, "XCRDAPI.dll", "dstorage-queue",
+                 rt::same(iid, kQueueTitleIid) ? &kQueueTitleIid : &kQueueIid};
     q->refs = 1;
     q->capacity = d->capacity;
     q->memory_source = d->source_type == 1;
     q->auto_submit = options == 0;
     q->ring = reinterpret_cast<Command*>(q + 1);
     if (!register_storage_object(!q->memory_source)) {
+        rt::Line()
+            .str("XCRDAPI.dll: CreateQueue refused: file queue with a zero staging buffer")
+            .emit();
         HeapFree(GetProcessHeap(), 0, q);
         return kInvalidArg;
     }
@@ -285,6 +341,24 @@ HRESULT create(const Desc* d, uint64_t options, const void* iid, void** out) {
         HeapFree(GetProcessHeap(), 0, q);
         return hr;
     }
+    *out = q;
+    return kOk;
+}
+
+// The queue answers IUnknown and every queue IID (IDStorageQueueX2 derives from X1 and X).
+HRESULT query_queue(Queue* q, const void* iid, void** out) {
+    if (!out)
+        return kPointer;
+    *out = nullptr;
+    if (!iid || !(rt::same(iid, rt::kIUnknown) || queue_iid(iid))) {
+        rt::Line()
+            .str("XCRDAPI.dll: dstorage-queue.QueryInterface iid=")
+            .guid(iid)
+            .str(" -> E_NOINTERFACE")
+            .emit();
+        return kNoInterface;
+    }
+    add_ref(q);
     *out = q;
     return kOk;
 }
@@ -302,7 +376,7 @@ void setup_queues(void** factory) {
     factory[5] = reinterpret_cast<void*>(&create_status);
     factory[10] = reinterpret_cast<void*>(&create_queue1);
     init_vtable(queue_vt);
-    queue_vt[0] = reinterpret_cast<void*>(&query<Queue>);
+    queue_vt[0] = reinterpret_cast<void*>(&query_queue);
     queue_vt[1] = reinterpret_cast<void*>(&add_ref<Queue>);
     queue_vt[2] = reinterpret_cast<void*>(&release_queue);
     queue_vt[3] = reinterpret_cast<void*>(&enqueue_read);
