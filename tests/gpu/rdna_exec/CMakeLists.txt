@@ -14,3 +14,10 @@ foreach(prog IN ITEMS exec_mask loads_floats)
                          SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK gpu
                          ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
 endforeach()
+# wave64 as two logical lanes per invocation (32-wide subgroup).
+add_test(NAME gpu_rdna_wave64 COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/wave64.s" --wave64)
+add_test(NAME gpu_rdna_wave64_control_fails
+         COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/wave64.s" --wave64 --fault)
+set_tests_properties(gpu_rdna_wave64_control_fails PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(gpu_rdna_wave64 gpu_rdna_wave64_control_fails PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+                     RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
