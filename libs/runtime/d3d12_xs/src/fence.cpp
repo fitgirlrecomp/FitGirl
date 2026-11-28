@@ -165,7 +165,7 @@ VkSemaphore fence_semaphore(void* fence) {
 }
 
 void fence_setup() {
-    init_vtable(g_vt_fence);
+    init_vtable(g_vt_fence, "ID3D12Fence");
     g_vt_fence[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_fence[1] = reinterpret_cast<void*>(&fence_add_ref);
     g_vt_fence[2] = reinterpret_cast<void*>(&fence_release);

@@ -503,7 +503,7 @@ bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc) 
 }
 
 void resource_setup() {
-    init_vtable(g_vt_resource);
+    init_vtable(g_vt_resource, "ID3D12Resource");
     g_vt_resource[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_resource[1] = reinterpret_cast<void*>(&resource_add_ref);
     g_vt_resource[2] = reinterpret_cast<void*>(&resource_release);

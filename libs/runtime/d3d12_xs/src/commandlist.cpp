@@ -276,6 +276,65 @@ void list_write_timestamp(CommandList* l, uint64_t address, uint64_t a, uint64_t
             .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
 }
 
+// Console list slot 74 (address, 7, 1, flag 0/1), return ignored (exe+0x142484b0c and
+// exe+0x14248ff7c; two title wrappers that differ only in the stack flag). `address` is a GPU
+// address in the title's per-frame block that slot 71 writes 32-bit values into (0x125d00008 and
+// 0x125d0000c in the boot that reached it), and the call has no result. HYPOTHESIS: a GPU-side
+// event/label write at the block start (the shape of an end-of-pipe release), with 7 selecting
+// the event and the flag a variant. The method contract is NOT established, so this is not
+// implemented: the call is counted (stats `unresolved_list_ops`), logged with every argument,
+// and the list is NOT marked as complete. It exists so the boot can continue and show what the
+// title does next, not as a claim of compatibility. Resolve it by observing whether the title
+// reads `address` after the list runs.
+void list_unresolved_74(CommandList* l, uint64_t address, uint64_t a, uint64_t b, uint64_t flag) {
+    static constinit uint64_t calls = 0;
+    stats::add(stats::kUnresolvedListOps);
+    if (rt::should_log(rt::bump(&calls), 16))
+        Line()
+            .str("d3d12_xs.dll: list slot 74 NOT IMPLEMENTED (GPU label write?): recorded as an "
+                 "unresolved op")
+            .kv("list", reinterpret_cast<uint64_t>(l))
+            .kv("address", address)
+            .kv("a", a)
+            .kv("b", b)
+            .kv("flag", flag)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
+}
+
+// Console list slot 146 Barrier(groupCount, groups) = ID3D12GraphicsCommandList7::Barrier
+// (enhanced barriers). VERIFIED by structure, not by name: a probe of the first call showed
+// group {type 1, count 1, pointer} (D3D12_BARRIER_GROUP, type TEXTURE) and the pointed entry
+// {SyncBefore 0x1000 (ALL_SHADING), SyncAfter 0x40 (RENDER_TARGET), AccessBefore 0x10 (UAV),
+// AccessAfter 8 (RENDER_TARGET), LayoutBefore 3 (UAV), LayoutAfter 2 (RENDER_TARGET),
+// pResource 0x2783db0, Subresources.IndexOrFirstMipLevel 0xffffffff} (D3D12_TEXTURE_BARRIER),
+// whose every field is a valid enum value of that structure. Recorded as the same full memory
+// barrier as ResourceBarrier (ADR-0003: over-synchronizes, never under-synchronizes). LIMITATION:
+// image layout transitions are NOT applied, because texture resources have no VkImage backing
+// yet; they are counted (stats `texture_layout_transitions`) so that they are not lost silently.
+struct BarrierGroup {
+    uint32_t type; // 0 GLOBAL, 1 TEXTURE, 2 BUFFER
+    uint32_t count;
+    const void* barriers;
+};
+void list_barrier(CommandList* l, uint32_t group_count, const BarrierGroup* groups) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 146, "Barrier (enhanced barriers) -> full barrier", &calls,
+             __builtin_return_address(0), group_count, reinterpret_cast<uint64_t>(groups));
+    if (groups == nullptr && group_count != 0)
+        rt::stub("d3d12_xs.dll", "console-command-list::Barrier(null groups)",
+                 __builtin_return_address(0), group_count, 0, 0, reinterpret_cast<uint64_t>(l));
+    for (uint32_t i = 0; i < group_count; ++i) {
+        if (groups[i].type > 2)
+            rt::stub("d3d12_xs.dll", "console-command-list::Barrier(unknown group type)",
+                     __builtin_return_address(0), i, groups[i].type, groups[i].count,
+                     reinterpret_cast<uint64_t>(l));
+        if (groups[i].type == 1)
+            stats::add(stats::kTextureLayoutTransitions, groups[i].count);
+    }
+    full_barrier(l);
+}
+
 // Console list slot 139 (allocator, a, b) -> HRESULT, asserted by the title (exe+0x142474cce),
 // called on a closed list right after the allocator got its memory callback (allocator slot 9).
 // ASSUMED: the console's Reset(allocator, initial pipeline state = a, b unknown); delegates to
@@ -488,7 +547,7 @@ void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers)
 } // namespace
 
 void list_setup() {
-    init_vtable(g_vt_list);
+    init_vtable(g_vt_list, "console-command-list(vtable-first)");
     g_vt_list[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_list[0] = reinterpret_cast<void*>(&list_query_interface);
     g_vt_list[1] = reinterpret_cast<void*>(&list_add_ref);
@@ -514,6 +573,8 @@ void list_setup() {
     g_vt_list[32] = reinterpret_cast<void*>(&list_set_descriptor_heaps);
     g_vt_list[71] = reinterpret_cast<void*>(&list_write_value);
     g_vt_list[72] = reinterpret_cast<void*>(&list_write_timestamp);
+    g_vt_list[146] = reinterpret_cast<void*>(&list_barrier);
+    g_vt_list[74] = reinterpret_cast<void*>(&list_unresolved_74);
 }
 
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,

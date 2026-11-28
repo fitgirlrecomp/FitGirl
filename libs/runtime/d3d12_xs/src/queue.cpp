@@ -117,6 +117,40 @@ HRESULT queue_timestamp_frequency(Object* self, uint64_t* out) {
     return kOk;
 }
 
+// Queue slot 35 (planeCount, planes, frame token, flags) -> HRESULT, the result ignored by the
+// title (exe+0x142482689). The shape is PresentX with the frame token that device slot 80
+// (type 0) handed out: r9 is the value of the global the token was written to. HYPOTHESIS:
+// `planes` points at planeCount entries of 8 bytes (one resource pointer each; the first is
+// logged and identified when it is one of ours). There is no swapchain or window yet, so this
+// RECORDS the request (stats `presents`, log) and returns S_OK without producing any output;
+// "a frame was presented" is not claimed anywhere.
+HRESULT queue_present(Object* self, uint32_t plane_count, const uint64_t* planes, uint64_t token,
+                      uint32_t flags) {
+    static constinit uint64_t calls = 0;
+    stats::add(stats::kPresents);
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16)) {
+        Line l;
+        l.str("d3d12_xs.dll: queue slot 35 PresentX? (recorded, no output)")
+            .kv("planes", plane_count)
+            .kv("token", token)
+            .kv("flags", flags);
+        if (planes != nullptr && plane_count != 0) {
+            l.kv("plane0", planes[0]);
+            uint64_t address = 0;
+            ResourceDesc desc{};
+            if (resource_info(reinterpret_cast<const void*>(planes[0]), &address, &desc))
+                l.kv("res_address", address)
+                    .kv("res_width", desc.width)
+                    .kv("res_height", desc.height)
+                    .kv("res_format", desc.format);
+        }
+        l.kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
+    }
+    (void)self;
+    return kOk;
+}
+
 } // namespace
 
 void queue_setup(void** vt) {
@@ -124,6 +158,7 @@ void queue_setup(void** vt) {
     vt[10] = reinterpret_cast<void*>(&execute_command_lists);
     vt[14] = reinterpret_cast<void*>(&queue_signal);
     vt[15] = reinterpret_cast<void*>(&queue_wait);
+    vt[35] = reinterpret_cast<void*>(&queue_present);
 }
 
 } // namespace d3d

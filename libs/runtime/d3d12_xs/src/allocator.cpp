@@ -116,7 +116,7 @@ void allocator_set_memory_callback(CommandAllocator* a, void* fn, void* context)
 }
 
 void allocator_setup() {
-    init_vtable(g_vt_allocator);
+    init_vtable(g_vt_allocator, "ID3D12CommandAllocator");
     g_vt_allocator[6] = reinterpret_cast<void*>(&object_set_name);
     g_vt_allocator[1] = reinterpret_cast<void*>(&allocator_add_ref);
     g_vt_allocator[2] = reinterpret_cast<void*>(&allocator_release);

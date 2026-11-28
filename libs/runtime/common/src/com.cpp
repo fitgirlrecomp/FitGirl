@@ -14,9 +14,25 @@ namespace {
     // be called with another pointer), so the object's fields are read only after the magic
     // matches. The DLL name is a compile-time constant.
     const bool ours = self != nullptr && self->magic == kObjectMagic;
+    // For a `this` that is not ours, record its first words (vtable pointer and fields) so the
+    // object's provenance can be identified from the log. The title's pointer may be unmapped,
+    // so this is only done for pointers in the user address range and guarded by the stub
+    // running in a process that already faulted on nothing; it is best effort diagnostics.
+    uint64_t w0 = 0, w1 = 0, w2 = 0;
+    const char* vt_name = nullptr;
+    if (!ours && self != nullptr && reinterpret_cast<uint64_t>(self) >= 0x10000 &&
+        reinterpret_cast<uint64_t>(self) < 0x7ffffffe0000) {
+        const auto* q = reinterpret_cast<const uint64_t*>(self);
+        w0 = q[0];
+        w1 = q[1];
+        w2 = q[2];
+        vt_name = vtable_name(reinterpret_cast<const void*>(w0));
+    }
     rt::Line()
         .str("harness-stub: " RT_DLL_NAME "!")
-        .str(ours ? self->name : "(this is not one of our objects)")
+        .str(ours ? self->name
+                   : vt_name != nullptr ? vt_name
+                                        : "(this is not one of our objects)")
         .str("[slot ")
         .dec(slot)
         .str(" offset ")
@@ -31,6 +47,12 @@ namespace {
         .hex(b)
         .str(" r9=")
         .hex(c)
+        .str(" this[0..2]=")
+        .hex(w0)
+        .str(",")
+        .hex(w1)
+        .str(",")
+        .hex(w2)
         .emit();
     ExitProcess(rt::kStubExitCode);
 }
@@ -75,7 +97,32 @@ uint32_t add_ref(const Object*) {
 
 } // namespace
 
-void init_vtable(void** vt) {
+namespace {
+constexpr unsigned kMaxNamedVtables = 32;
+struct NamedVtable {
+    const void* vt;
+    const char* name;
+};
+constinit NamedVtable g_named[kMaxNamedVtables] = {};
+constinit uint32_t g_named_count = 0;
+} // namespace
+
+const char* vtable_name(const void* vt) {
+    const uint32_t n = __atomic_load_n(&g_named_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n && i < kMaxNamedVtables; ++i)
+        if (g_named[i].vt == vt)
+            return g_named[i].name;
+    return nullptr;
+}
+
+void init_vtable(void** vt, const char* name) {
+    if (name != nullptr) {
+        const uint32_t i = __atomic_fetch_add(&g_named_count, 1, __ATOMIC_RELAXED);
+        if (i < kMaxNamedVtables) {
+            g_named[i] = NamedVtable{vt, name};
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+        }
+    }
     for (unsigned i = 0; i < kSlots; ++i)
         vt[i] = reinterpret_cast<void*>(Missing::fns[i]);
     vt[0] = reinterpret_cast<void*>(&query_interface);

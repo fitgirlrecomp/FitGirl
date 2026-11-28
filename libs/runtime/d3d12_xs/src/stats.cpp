@@ -25,7 +25,11 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "descriptor_copies",
                                         "shaders_translated",
                                         "shaders_failed",
-                                        "shader_translate_us"};
+                                        "shader_translate_us",
+                                        "unresolved_list_ops",
+                                        "texture_layout_transitions",
+                                        "presents",
+                                        "frame_event_waits"};
 } // namespace
 
 void add(Counter c, uint64_t n) {

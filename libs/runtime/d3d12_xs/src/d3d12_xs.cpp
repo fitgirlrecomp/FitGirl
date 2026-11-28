@@ -262,6 +262,47 @@ HRESULT schedule_frame_event(const Object* self, uint32_t type, uint64_t offset_
     return kOk;
 }
 
+// Device slot 80 (event type, timeout, a, flags, token*) -> HRESULT, next to the frame-pacing
+// calls (78 SetFrameInterval, 79 ScheduleFrameEvent). Two call sites (exe+0x142482405 and
+// exe+0x142482448): (2, 0xffffffff, 0, 0, &token read from a ring table) and
+// (0, 0, 0, 2, &global that was zeroed first), and the title breaks on a negative result.
+// HYPOTHESIS: WaitFrameEventX(type, timeout in ms, a, flags, token*). There is no display
+// pipeline yet, so the layer keeps a frame clock from the interval of slot 78: type 0 reads the
+// current frame and writes its token (a monotonically increasing frame number, never 0) to
+// *token; other types wait for the next frame boundary, bounded by the timeout, and report
+// DXGI_ERROR_WAIT_TIMEOUT when the timeout is shorter than the wait. Nothing here reflects GPU
+// completion: queue_submits is still 0 when this runs.
+extern "C" __declspec(dllimport) uint32_t GetTickCount();
+extern "C" __declspec(dllimport) void Sleep(DWORD);
+constinit uint64_t g_frame_token = 0;
+HRESULT wait_frame_event(const Object* self, uint32_t type, uint32_t timeout_ms, uint64_t a,
+                         uint32_t flags, uint64_t* token) {
+    static constinit uint64_t calls = 0;
+    d3d::stats::add(d3d::stats::kFrameEventWaits);
+    log_call(self, 80, "frame event wait (WaitFrameEventX?)", &calls, __builtin_return_address(0),
+             type, timeout_ms, a);
+    if (rt::should_log(calls, 16))
+        Line()
+            .str("d3d12_xs.dll: device slot 80 flags/token")
+            .kv("flags", flags)
+            .kv("token", reinterpret_cast<uint64_t>(token))
+            .emit();
+    if (token == nullptr)
+        return kPointer;
+    if (type == 0) {
+        *token = __atomic_add_fetch(&g_frame_token, 1, __ATOMIC_RELAXED);
+        return kOk;
+    }
+    const uint32_t interval_ms = g_pacing.interval_us != 0 ? (g_pacing.interval_us + 999) / 1000 : 16;
+    if (timeout_ms != 0xffffffffu && timeout_ms < interval_ms) {
+        if (timeout_ms != 0)
+            Sleep(timeout_ms);
+        return static_cast<HRESULT>(0x887A0027); // DXGI_ERROR_WAIT_TIMEOUT
+    }
+    Sleep(interval_ms);
+    return kOk;
+}
+
 uint32_t descriptor_increment(const Object* self, uint32_t type) {
     static constinit uint64_t calls = 0;
     log_call(self, 15, "GetDescriptorHandleIncrementSize", &calls, __builtin_return_address(0),
@@ -589,6 +630,7 @@ void setup() {
     d3d::resource_setup();
     g_vt_device[78] = reinterpret_cast<void*>(&set_frame_interval);
     g_vt_device[79] = reinterpret_cast<void*>(&schedule_frame_event);
+    g_vt_device[80] = reinterpret_cast<void*>(&wait_frame_event);
     d3d::list_setup();
     g_vt_device[8] = reinterpret_cast<void*>(&create_command_queue);
     g_vt_device[48] = reinterpret_cast<void*>(&create_command_queue_x);
