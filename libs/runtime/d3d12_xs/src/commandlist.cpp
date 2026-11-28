@@ -20,6 +20,7 @@
 #include <rt/guid.hpp>
 
 #include "objects.hpp"
+#include "recording.hpp"
 #include "stats.hpp"
 #include "vk_backend.hpp"
 
@@ -59,6 +60,10 @@ uint32_t list_release(CommandList* l) {
     if (left == 0) {
         // The command buffer belongs to the allocator's pool and goes with it; a list released
         // while its work is in flight must not free it here.
+        if (l->recording)
+            --l->allocator->recording_count;
+        graphics_destroy(l);
+        recording_release(l->ownership);
         HeapFree(GetProcessHeap(), 0, l);
     }
     return left;
@@ -103,6 +108,7 @@ HRESULT list_close(CommandList* l) {
             .emit();
         return kFail;
     }
+    graphics_close(l);
     const auto& b = vkb::get();
     stats::add(stats::kListsClosed);
     // Make the list's writes visible to the host once the queue's fence signals: the title
@@ -121,7 +127,8 @@ HRESULT list_close(CommandList* l) {
     stats::add(stats::kFullBarriers);
     const VkResult r = b.end_command_buffer(l->cb);
     l->recording = false;
-    if (r != VK_SUCCESS) {
+    --l->allocator->recording_count;
+    if (r != VK_SUCCESS || !l->ownership->valid) {
         Line()
             .str("d3d12_xs.dll: vkEndCommandBuffer")
             .kv("VkResult", static_cast<uint32_t>(r))
@@ -132,6 +139,7 @@ HRESULT list_close(CommandList* l) {
 }
 
 void full_barrier(CommandList* l) {
+    if (graphics_active(l)) { l->ownership->valid = false; return; }
 #ifndef D3D_FAULT_BARRIER_ON_CLOSED_LIST
     if (!l->recording)
         return;
@@ -169,9 +177,12 @@ void list_sync_132(CommandList* l, uint64_t a, uint64_t b, uint64_t c, uint64_t 
 bool begin(CommandList* l) {
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    if (vkb::get().begin_command_buffer(l->cb, &bi) != VK_SUCCESS)
+    if (vkb::get().begin_command_buffer(l->cb, &bi) != VK_SUCCESS) {
+        l->ownership->valid = false;
         return false;
+    }
     l->recording = true;
+    ++l->allocator->recording_count;
     return true;
 }
 
@@ -182,7 +193,7 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
     static constinit uint64_t calls = 0;
     log_call(&l->meta, 10, "Reset", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(allocator), reinterpret_cast<uint64_t>(pso));
-    if (allocator == nullptr)
+    if (allocator == nullptr || allocator->recording_count)
         return kInvalidArg;
     if (l->recording) {
         Line()
@@ -191,15 +202,26 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
             .emit();
         return kFail;
     }
+    if (pso && !graphics_pipeline_known(pso)) {
+        VkPipeline pipeline{}; const RootLayout* root=nullptr;
+        if(!compute_pipeline_info(pso,&pipeline,&root)) return kInvalidArg;
+    }
     const VkCommandBuffer cb = allocator_take(allocator);
     if (cb == VK_NULL_HANDLE)
         return kOutOfMemory;
+    Recording* ownership = recording_create(allocator);
+    if (!ownership)
+        return kOutOfMemory;
+    recording_release(l->ownership);
+    l->ownership = ownership;
     l->allocator = allocator;
     l->cb = cb;
+    graphics_reset(l);
     reset_compute_state(l);
+    if (!begin(l)) return kFail;
     if (pso != nullptr) // initial pipeline state (D3D12): as SetPipelineState
         list_set_pipeline_state(l, pso);
-    return begin(l) ? kOk : kFail;
+    return kOk;
 }
 
 // Console list slot 32: SetDescriptorHeaps(count, heaps) (public slot 28; the title,
@@ -227,6 +249,12 @@ void list_set_descriptor_heaps(CommandList* l, uint32_t count, void* const* heap
         Line().str("d3d12_xs.dll: SetDescriptorHeaps refused: ").str(bad).kv("count", count).emit();
         return;
     }
+    if (!recording_hold(l->ownership, bound[0]) || !recording_hold(l->ownership, bound[1]))
+        return;
+    if (l->compute_root && (bound[0] != l->descriptor_heaps[0] || bound[1] != l->descriptor_heaps[1]))
+        for (uint32_t i = 0; i < l->compute_root->param_count; ++i)
+            if (l->compute_root->params[i].type == 0)
+                l->root_valid &= ~(uint64_t{1} << i);
     l->descriptor_heaps[0] = bound[0];
     l->descriptor_heaps[1] = bound[1];
 }
@@ -238,6 +266,7 @@ void list_set_descriptor_heaps(CommandList* l, uint32_t count, void* const* heap
 // vkCmdFillBuffer on the import that holds the address, between full barriers; when no import
 // holds it, nothing is written (logged: the title would read a stale value).
 void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint64_t a, uint64_t b) {
+    if (graphics_active(l)) { l->ownership->valid = false; return; }
     static constinit uint64_t calls = 0, missed = 0;
     log_call(&l->meta, 71, "write 32-bit value (address, value) -> vkCmdFillBuffer", &calls,
              __builtin_return_address(0), address, value, a);
@@ -249,7 +278,7 @@ void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint64_t
             .emit();
     VkBuffer buffer = VK_NULL_HANDLE;
     uint64_t offset = 0;
-    if (!l->recording || (address & 3) != 0 || !va_to_buffer(address, 4, &buffer, &offset)) {
+    if (!l->recording || (address & 3) != 0 || !va_to_buffer(address, 4, &buffer, &offset, l->ownership)) {
         if (rt::should_log(rt::bump(&missed), 16))
             Line()
                 .str("d3d12_xs.dll: list slot 71: value NOT written (closed list, unaligned, or no "
@@ -396,9 +425,12 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
     static constinit uint64_t calls = 0;
     log_call(&l->meta, 15, "CopyBufferRegion", &calls, __builtin_return_address(0), dst_offset,
              src_offset, bytes);
+    if (graphics_active(l)) { l->ownership->valid = false; return; }
     VkBuffer vd{}, vs{};
     uint64_t od = 0, os = 0;
     if (!l->recording || !resource_vk_buffer(dst, &vd, &od) || !resource_vk_buffer(src, &vs, &os)) {
+        if (l->recording)
+            l->ownership->valid = false;
         Line()
             .str("d3d12_xs.dll: CopyBufferRegion not recorded (closed list or unbacked resource)")
             .kv("dst", reinterpret_cast<uint64_t>(dst))
@@ -406,6 +438,25 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
             .emit();
         return;
     }
+    ResourceDesc src_desc{}, dst_desc{};
+    uint64_t address = 0;
+    if (!resource_info(src, &address, &src_desc) || !resource_info(dst, &address, &dst_desc) ||
+        src_offset > src_desc.width || bytes > src_desc.width - src_offset ||
+        dst_offset > dst_desc.width || bytes > dst_desc.width - dst_offset) {
+        l->ownership->valid = false;
+        Line().str("d3d12_xs.dll: CopyBufferRegion out of resource bounds").emit();
+        return;
+    }
+    if (!bytes)
+        return;
+    if (vs == vd && os + src_offset < od + dst_offset + bytes &&
+        od + dst_offset < os + src_offset + bytes) {
+        l->ownership->valid = false;
+        Line().str("d3d12_xs.dll: CopyBufferRegion overlaps an aliased allocation").emit();
+        return;
+    }
+    if (!recording_hold(l->ownership, src) || !recording_hold(l->ownership, dst))
+        return;
     VkBufferCopy c{os + src_offset, od + dst_offset, bytes};
     vkb::get().cmd_copy_buffer(l->cb, vs, vd, 1, &c);
 }
@@ -440,6 +491,8 @@ void list_set_compute_root_signature(CommandList* l, const void* rs) {
     log_call(&l->meta, 33, "SetComputeRootSignature", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(rs));
     l->compute_root = root_signature_layout(rs);
+    if (l->compute_root)
+        recording_hold(l->ownership, rs);
     l->root_valid = 0;
     __builtin_memset(l->push, 0, sizeof l->push);
     if (l->compute_root == nullptr && rs != nullptr)
@@ -454,17 +507,23 @@ void list_set_pipeline_state(CommandList* l, const void* pso) {
     static constinit uint64_t calls = 0;
     log_call(&l->meta, 25, "SetPipelineState", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(pso));
+    if (graphics_try_set_pipeline(l,pso)) {
+        l->compute_pso=nullptr; l->compute_pipeline=VK_NULL_HANDLE; return;
+    }
     VkPipeline p = VK_NULL_HANDLE;
     const RootLayout* root = nullptr;
     graphics_pipeline_bound(pso, __builtin_return_address(0));
-    l->compute_pso = pso;
-    l->compute_pipeline = compute_pipeline_info(pso, &p, &root) ? p : VK_NULL_HANDLE;
+    const bool known = compute_pipeline_info(pso, &p, &root);
+    l->compute_pso = known ? pso : nullptr;
+    l->compute_pipeline = known ? p : VK_NULL_HANDLE;
+    if (known)
+        recording_hold(l->ownership, pso);
 }
 
 const RootParam* root_param(CommandList* l, uint32_t index, uint32_t want_type, const char* what) {
     const RootLayout* r = l->compute_root;
     const RootParam* p = r != nullptr && index < r->param_count ? &r->params[index] : nullptr;
-    if (p == nullptr || (want_type != 0 ? p->type != want_type : p->type < 2)) {
+    if (p == nullptr || (want_type == ~0u ? p->type < 2 : p->type != want_type)) {
         Line()
             .str("d3d12_xs.dll: ")
             .str(what)
@@ -475,6 +534,21 @@ const RootParam* root_param(CommandList* l, uint32_t index, uint32_t want_type, 
         return nullptr;
     }
     return p;
+}
+
+// Console slot 35 follows the public root-table position plus the observed console shift.
+// The synthetic fixture validates this layer's call shape; title compatibility remains partial.
+void list_set_compute_root_table(CommandList* l, uint32_t index, uint64_t handle) {
+    const RootParam* param = root_param(l, index, 0, "SetComputeRootDescriptorTable");
+    if (!param)
+        return;
+    l->descriptor_tables[index] = handle;
+    CanonicalDescriptor ignored{};
+    const bool valid = heap_snapshot(l->descriptor_heaps[0], handle, &ignored);
+    l->root_valid = valid ? l->root_valid | (uint64_t{1} << index)
+                         : l->root_valid & ~(uint64_t{1} << index);
+    if (!valid)
+        Line().str("d3d12_xs.dll: descriptor-table handle is outside the bound heap").emit();
 }
 
 // 39 SetComputeRoot32BitConstants (public 35)(param, count, data, offset in words); 37 sets one.
@@ -503,7 +577,7 @@ void set_root_descriptor(CommandList* l, uint32_t index, uint64_t va, uint32_t t
     uint64_t device = 0;
     // The view's size is unknown here (root descriptors carry none): one dword must translate,
     // and the rest of the buffer lies in the same import (resources are imported whole).
-    const bool ok = va != 0 && va_to_device(va, 4, &device);
+    const bool ok = va != 0 && va_to_device(va, 4, &device, l->ownership);
     __builtin_memcpy(l->push + p->push_offset, &device, 8);
     l->root_valid =
         ok ? l->root_valid | (uint64_t{1} << index) : l->root_valid & ~(uint64_t{1} << index);
@@ -536,6 +610,7 @@ void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     const uint64_t n = rt::bump(&calls);
     VkPipeline pipeline = VK_NULL_HANDLE;
     const RootLayout* pso_root = nullptr;
+    if (graphics_active(l)) { l->ownership->valid = false; return; }
     const bool has_pso = compute_pipeline_info(l->compute_pso, &pipeline, &pso_root);
     const RootLayout* r = l->compute_root;
     const uint64_t need =
@@ -560,6 +635,9 @@ void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     if (refuse != nullptr)
         return;
     const auto& b = vkb::get();
+    l->ownership->indirect_addresses = true;
+    if (!bind_compute_tables(l) || !retain_gpu_allocations(l->ownership))
+        return;
     b.cmd_bind_pipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     if (r->push_bytes != 0)
         b.cmd_push_constants(l->cb, r->layout, VK_SHADER_STAGE_ALL, 0, r->push_bytes, l->push);
@@ -596,11 +674,18 @@ void list_setup() {
     g_vt_list[8] = reinterpret_cast<void*>(&list_get_type);
     g_vt_list[9] = reinterpret_cast<void*>(&list_close);
     g_vt_list[10] = reinterpret_cast<void*>(&list_reset);
+    g_vt_list[12] = reinterpret_cast<void*>(&graphics_draw);
+    g_vt_list[13] = reinterpret_cast<void*>(&graphics_draw_indexed);
     g_vt_list[15] = reinterpret_cast<void*>(&list_copy_buffer_region);
     g_vt_list[14] = reinterpret_cast<void*>(&list_dispatch);
+    // Public prefix call shapes, tested independently; console title compatibility remains partial.
+    g_vt_list[20] = reinterpret_cast<void*>(&graphics_topology);
+    g_vt_list[21] = reinterpret_cast<void*>(&graphics_viewports);
+    g_vt_list[22] = reinterpret_cast<void*>(&graphics_scissors);
     g_vt_list[25] = reinterpret_cast<void*>(&list_set_pipeline_state);
     g_vt_list[26] = reinterpret_cast<void*>(&list_resource_barrier);
     g_vt_list[33] = reinterpret_cast<void*>(&list_set_compute_root_signature);
+    g_vt_list[35] = reinterpret_cast<void*>(&list_set_compute_root_table);
     g_vt_list[37] = reinterpret_cast<void*>(&list_set_compute_root_constant);
     g_vt_list[39] = reinterpret_cast<void*>(&list_set_compute_root_constants);
     g_vt_list[41] = reinterpret_cast<void*>(&list_set_compute_root_cbv);
@@ -634,12 +719,12 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
                  reinterpret_cast<uint64_t>(desc), reinterpret_cast<uint64_t>(allocator),
                  reinterpret_cast<uint64_t>(pso), reinterpret_cast<uint64_t>(riid));
     }
-    if (allocator == nullptr || desc == nullptr)
+    if (allocator == nullptr || desc == nullptr || allocator->recording_count)
         return kInvalidArg;
-    if (pso != nullptr)
-        rt::stub("d3d12_xs.dll", "ID3D12Device::CreateCommandList(initial pipeline state)", caller,
-                 reinterpret_cast<uint64_t>(desc), reinterpret_cast<uint64_t>(allocator),
-                 reinterpret_cast<uint64_t>(pso), 0);
+    if (pso && !graphics_pipeline_known(pso)) {
+        VkPipeline pipeline{}; const RootLayout* root=nullptr;
+        if(!compute_pipeline_info(pso,&pipeline,&root)) return kInvalidArg;
+    }
     const auto* d = static_cast<const uint32_t*>(desc);
     const auto& b = vkb::get();
     VkCommandBuffer cb = allocator_take(allocator);
@@ -660,14 +745,22 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
 
         return kOutOfMemory;
     }
+    l->ownership = recording_create(allocator);
+    if (!l->ownership) {
+        b.end_command_buffer(cb);
+        HeapFree(GetProcessHeap(), 0, l);
+        return kOutOfMemory;
+    }
     l->vtable = g_vt_list;
     l->meta = Object{g_vt_list, "d3d12_xs.dll", "console-command-list", &kListIid};
     l->allocator = allocator;
     l->cb = cb;
+    graphics_reset(l);
     reset_compute_state(l); // zeroed already; explicit for the invariant
     l->type = allocator->type;
     l->refs = 1;
     l->recording = true;
+    ++allocator->recording_count;
     stats::add(stats::kListsCreated);
     static constinit uint64_t created = 0;
     if (rt::should_log(rt::bump(&created), 32))
@@ -680,6 +773,7 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
             .kv("desc2", d[2])
             .kv("desc3", d[3])
             .emit();
+    if(pso) list_set_pipeline_state(l,pso);
     *out = l;
     return kOk;
 }

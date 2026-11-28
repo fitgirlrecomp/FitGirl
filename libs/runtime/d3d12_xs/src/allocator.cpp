@@ -11,6 +11,7 @@
 #include <rt/guid.hpp>
 
 #include "objects.hpp"
+#include "recording.hpp"
 #include "vk_backend.hpp"
 
 extern "C" {
@@ -56,9 +57,13 @@ HRESULT allocator_reset(CommandAllocator* a) {
     static constinit uint64_t calls = 0;
     log_call(&a->header, 8, "Reset", &calls, __builtin_return_address(0));
     const auto& b = vkb::get();
+    if (a->recording_count || allocator_busy(a))
+        return kFail;
     const VkResult r = b.reset_command_pool(b.device, a->pool, 0);
-    if (r == VK_SUCCESS)
+    if (r == VK_SUCCESS) {
+        ++a->generation;
         a->used = 0; // every buffer is back in the initial state and reusable
+    }
     return r == VK_SUCCESS ? kOk : kFail;
 }
 
@@ -162,17 +167,11 @@ HRESULT create_command_allocator(uint32_t type, const void* riid, void** out) {
         b.destroy_command_pool(b.device, pool, nullptr);
         return kOutOfMemory;
     }
-    *a =
-        CommandAllocator{{g_vt_allocator, "d3d12_xs.dll", "ID3D12CommandAllocator", &kAllocatorIid},
-                         type,
-                         pool,
-                         1,
-                         nullptr,
-                         0,
-                         0,
-                         0,
-                         nullptr,
-                         nullptr};
+    *a = {};
+    a->header = {g_vt_allocator, "d3d12_xs.dll", "ID3D12CommandAllocator", &kAllocatorIid};
+    a->type = type;
+    a->pool = pool;
+    a->refs = 1;
     *out = a;
     return kOk;
 }

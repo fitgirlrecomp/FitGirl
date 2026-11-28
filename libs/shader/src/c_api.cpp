@@ -1,9 +1,9 @@
 // C ABI over shader::translate (include/shader/shader_c.h).
 #include <shader/shader_c.h>
-#include <shader/translate.hpp>
 
 #include <cstring>
 #include <new>
+#include <shader/translate.hpp>
 #include <string>
 #include <vector>
 
@@ -14,13 +14,17 @@ struct Owned {
     xsh_result result{};
     std::vector<uint32_t> words;
     std::string entry_point, message;
+    uint32_t stage = 0;
 };
 
 uint32_t format_code(shader::SourceFormat f) {
     switch (f) {
-    case shader::SourceFormat::dxil: return XSH_FORMAT_DXIL;
-    case shader::SourceFormat::dxbc: return XSH_FORMAT_DXBC;
-    case shader::SourceFormat::unknown: break;
+    case shader::SourceFormat::dxil:
+        return XSH_FORMAT_DXIL;
+    case shader::SourceFormat::dxbc:
+        return XSH_FORMAT_DXBC;
+    case shader::SourceFormat::unknown:
+        break;
     }
     return XSH_FORMAT_UNKNOWN;
 }
@@ -39,7 +43,8 @@ XSH_API xsh_result* xsh_translate(const void* blob, size_t size) {
     return xsh_translate_with(blob, size, nullptr);
 }
 
-XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_options* in) {
+static xsh_result* translate_impl(const void* blob, size_t size, const xsh_options* in,
+                                  uint32_t graphics_stage) {
     Owned* o = new (std::nothrow) Owned;
     if (o == nullptr)
         return nullptr;
@@ -51,6 +56,7 @@ XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_
             const auto bytes = std::span(static_cast<const std::byte*>(blob), size);
             o->result.format = format_code(shader::inspect(bytes).format);
             shader::Options opts;
+            opts.graphics_stage = graphics_stage;
             if (in != nullptr && in->size >= sizeof(xsh_options)) {
                 opts.va_table_spec_id = in->va_table_spec_id;
                 if (in->bindings != nullptr || in->root_descriptor_count != 0 ||
@@ -69,11 +75,12 @@ XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_
             if (r) {
                 o->words = std::move(r->words);
                 o->entry_point = std::move(r->entry_point);
+                o->stage = r->stage;
                 o->result.status = XSH_OK;
             } else {
                 o->message = std::move(r.error().message);
                 o->result.status = o->result.format == XSH_FORMAT_DXIL ? XSH_ERROR_TRANSLATION
-                                                                        : XSH_ERROR_UNSUPPORTED;
+                                                                       : XSH_ERROR_UNSUPPORTED;
             }
         }
     } catch (...) {
@@ -88,6 +95,19 @@ XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_
     }
     o->result.message = o->message.c_str();
     return &o->result;
+}
+
+XSH_API xsh_result* xsh_translate_with(const void* blob, size_t size, const xsh_options* in) {
+    return translate_impl(blob, size, in, 0);
+}
+XSH_API xsh_result* xsh_translate_graphics(const void* blob, size_t size, const xsh_options* in,
+                                           uint32_t stage) {
+    if (stage != 1 && stage != 16)
+        return nullptr;
+    return translate_impl(blob, size, in, stage);
+}
+XSH_API uint32_t xsh_result_stage(const xsh_result* result) {
+    return result ? reinterpret_cast<const Owned*>(result)->stage : 0;
 }
 
 XSH_API void xsh_result_free(xsh_result* result) {

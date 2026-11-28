@@ -10,6 +10,7 @@
 #include <rt/diag.hpp>
 
 #include "objects.hpp"
+#include "recording.hpp"
 #include "stats.hpp"
 #include "vk_backend.hpp"
 
@@ -29,6 +30,7 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
     if (count == 0 || lists == nullptr)
         return;
     VkCommandBufferSubmitInfo cbs[kMaxLists];
+    Recording* ownership[kMaxLists];
     if (count > kMaxLists)
         rt::stub("d3d12_xs.dll", "ID3D12CommandQueue::ExecuteCommandLists(more than 256 lists)",
                  __builtin_return_address(0), count, 0, 0, 0);
@@ -38,6 +40,7 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
             rt::stub("d3d12_xs.dll",
                      "ID3D12CommandQueue::ExecuteCommandLists(open or foreign list)",
                      __builtin_return_address(0), i, reinterpret_cast<uint64_t>(l), 0, 0);
+        ownership[i] = l->ownership;
         cbs[i] = VkCommandBufferSubmitInfo{};
         cbs[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
         cbs[i].commandBuffer = l->cb;
@@ -47,7 +50,7 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
     si.commandBufferInfoCount = count;
     si.pCommandBufferInfos = cbs;
     stats::add(stats::kQueueSubmits);
-    const VkResult r = vkb::submit(&si, 1);
+    const VkResult r = submit_recordings(si, ownership, count);
     if (r != VK_SUCCESS)
         Line()
             .str("d3d12_xs.dll: ExecuteCommandLists vkQueueSubmit2")
@@ -77,7 +80,10 @@ HRESULT semaphore_op(Object* self, unsigned slot, void* fence, uint64_t value, b
         si.pWaitSemaphoreInfos = &ss;
     }
     stats::add(stats::kQueueSubmits);
-    const VkResult r = vkb::submit(&si, 1);
+    uint64_t serial = 0;
+    const VkResult r = submit_recordings(si, nullptr, 0, fence, &serial);
+    if (signal && r == VK_SUCCESS)
+        fence_track_submission(fence, value, serial);
     return r == VK_SUCCESS ? kOk : kFail;
 }
 

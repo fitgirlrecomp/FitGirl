@@ -27,6 +27,7 @@ add_executable(harness_tests
     test_runtime_guid.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
+    test_spirv_contract.cpp
     test_va_table.cpp
     test_inflate.cpp
     test_rdna_decode.cpp
@@ -118,3 +119,5 @@ if(HARNESS_RDNA_CORPUS_DIR)
     set_tests_properties(rdna_corpus PROPERTIES ENVIRONMENT "HARNESS_RDNA_CORPUS_DIR=${HARNESS_RDNA_CORPUS_DIR}"
                          TIMEOUT 900)
 endif()
+
+add_subdirectory(gpu/lifecycle)

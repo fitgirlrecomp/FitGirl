@@ -1,0 +1,12 @@
+graphics rejects invalid shader input observed=1 expected=1 ok
+graphics rejects mismatched SPIRV stage observed=1 expected=1 ok
+DrawIndexed bounds violation fails Close observed=1 expected=1 ok
+vertex address overflow poisons recording observed=1 expected=1 ok
+graphics recording closes observed=1 expected=1 ok
+pending graphics retains owned vertex index and upload allocation observed=1 expected=1 ok
+textured Draw and DrawIndexed depth and blending match pixel oracle observed=1 expected=1 ok
+viewport and scissor preserve exact clear region observed=1 expected=1 ok
+graphics readback preserves buffer canaries observed=1 expected=1 ok
+graphics retirement reclaims vertex index and upload allocation observed=1 expected=1 ok
+rendered geometry presents with verified swapchain pixel observed=1 expected=1 ok
+result PASS

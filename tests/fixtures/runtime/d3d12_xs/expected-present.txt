@@ -1,0 +1,9 @@
+descriptor-table recording closes observed=1 expected=1 ok
+first descriptor snapshot writes the first buffer observed=1 expected=1 ok
+second descriptor snapshot writes the second buffer observed=1 expected=1 ok
+view bounds discard out-of-view shader writes observed=1 expected=1 ok
+invalid handles and overflow preserve the decoy observed=1 expected=1 ok
+Vulkan swapchain presents the synthetic compute frame observed=1 expected=1 ok
+swapchain center readback matches the GPU pattern observed=1 expected=1 ok
+presentation rejects an overflowing source range observed=1 expected=1 ok
+result PASS

@@ -17,7 +17,7 @@ __declspec(dllimport) __attribute__((noreturn)) void ExitProcess(unsigned);
 #define TIMEOUT_MS 10000
 
 void* memset(void* dst, int c, unsigned long long n) {
-    unsigned char* p = dst;
+    unsigned char* p = (unsigned char*)dst;
     while (n--) *p++ = (unsigned char)c;
     return dst;
 }

@@ -71,15 +71,37 @@ constexpr std::uint32_t kStorageClear[4] = {55, 66, 77, 88};
 constexpr std::uint32_t kSentinel[4] = {0xC0FFEEu, 0x5EED0001u, 0, 0};
 
 std::uint32_t g_validation_messages = 0;
+std::uint32_t g_setup_messages = 0;
+std::uint32_t g_null_descriptor_messages = 0;
 
 VKAPI_ATTR VkBool32 VKAPI_CALL on_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                           VkDebugUtilsMessageTypeFlagsEXT,
-                                          const VkDebugUtilsMessengerCallbackDataEXT* data,
-                                          void*) {
+                                          const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
     if (severity & (VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
                     VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)) {
-        ++g_validation_messages;
-        std::printf("validation: %s\n", data->pMessage != nullptr ? data->pMessage : "");
+        const char* id = data->pMessageIdName ? data->pMessageIdName : "";
+        const char* text = data->pMessage ? data->pMessage : "";
+        // GPU-AV startup notices are not evidence of API misuse. Keep an exact, narrow
+        // whitelist; unknown warnings, VUIDs, and all errors still fail the clean run.
+        const bool setup =
+            severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT &&
+            std::strcmp(id, "WARNING-GPU-Assisted-Validation") == 0 &&
+            (std::strstr(text, "Internal Warning: Forcing ") != nullptr ||
+             std::strstr(text, "Ray Query validation option was enabled, but the rayQuery feature "
+                               "was not supported") != nullptr ||
+             std::strstr(text, "VK_EXT_descriptor_buffer is enabled, but GPU-AV does not currently "
+                               "support validation of descriptor buffers.") != nullptr);
+        if (setup) {
+            ++g_setup_messages;
+            std::printf("validation setup [%s]: %s\n", id, text);
+            if (std::strstr(text, "VK_EXT_descriptor_buffer"))
+                std::puts("gpu_assisted_coverage descriptor_buffers_not_instrumented");
+        } else {
+            ++g_validation_messages;
+            std::printf("validation [%s]: %s\n", id, text);
+            if (std::strncmp(id, "VUID-", 5) == 0 && std::strstr(text, "nullDescriptor"))
+                ++g_null_descriptor_messages;
+        }
     }
     return VK_FALSE;
 }
@@ -640,9 +662,65 @@ bool compare(const char* run, const Buffer& result, const std::vector<Expect>& w
     return ok;
 }
 
+// Destroy the device while the validation layer and its GPU-AV worker threads are still live.
+// Exiting with a live device used to abort inside layer shutdown (Resource deadlock avoided).
+void destroy_buffer(Ctx& c, Buffer& b) {
+    if (b.map)
+        vkUnmapMemory(c.device, b.memory);
+    if (b.buffer)
+        vkDestroyBuffer(c.device, b.buffer, nullptr);
+    if (b.memory)
+        vkFreeMemory(c.device, b.memory, nullptr);
+    b = {};
+}
+void cleanup(Ctx& c, Buffer& data, Buffer& result, VkBufferView texel, VkBufferView storage_texel,
+             Image& sampled, Image& storage) {
+    check(vkDeviceWaitIdle(c.device), "cleanup wait");
+    vkDestroyCommandPool(c.device, c.pool, nullptr);
+    vkDestroyFence(c.device, c.fence, nullptr);
+    if (c.dpool)
+        vkDestroyDescriptorPool(c.device, c.dpool, nullptr);
+    vkDestroyPipeline(c.device, c.pipeline, nullptr);
+    vkDestroyPipelineLayout(c.device, c.layout, nullptr);
+    vkDestroyDescriptorSetLayout(c.device, c.dsl, nullptr);
+    vkDestroyBufferView(c.device, texel, nullptr);
+    vkDestroyBufferView(c.device, storage_texel, nullptr);
+    for (Image* i : {&sampled, &storage}) {
+        vkDestroyImageView(c.device, i->view, nullptr);
+        vkDestroyImage(c.device, i->image, nullptr);
+        vkFreeMemory(c.device, i->memory, nullptr);
+    }
+    destroy_buffer(c, c.descriptors);
+    destroy_buffer(c, result);
+    destroy_buffer(c, data);
+    vkDestroyDevice(c.device, nullptr);
+    if (c.messenger)
+        vkDestroyDebugUtilsMessengerEXT(c.instance, c.messenger, nullptr);
+    vkDestroyInstance(c.instance, nullptr);
+}
+bool diagnostic_control() {
+    auto data = vk<VkDebugUtilsMessengerCallbackDataEXT>(
+        VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT);
+    data.pMessageIdName = "WARNING-GPU-Assisted-Validation";
+    data.pMessage = "vkCreateDevice(): Internal Warning: Forcing shaderInt64 to VK_TRUE";
+    on_message(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, 0, &data, nullptr);
+    bool ok = g_setup_messages == 1 && g_validation_messages == 0;
+    data.pMessage = "unexpected GPU-AV instrumentation failure";
+    on_message(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, 0, &data, nullptr);
+    ok = ok && g_validation_messages == 1;
+    data.pMessageIdName = "VUID-synthetic-control";
+    data.pMessage = "synthetic API misuse";
+    on_message(VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, 0, &data, nullptr);
+    ok = ok && g_validation_messages == 2 && g_null_descriptor_messages == 0;
+    std::printf("result %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--check-diagnostic-filter")
+        return diagnostic_control() ? 0 : 1;
     Ctx c;
     bool fault_nonnull = false;
     for (int i = 1; i < argc; ++i) {
@@ -663,11 +741,10 @@ int main(int argc, char** argv) {
     }
     init(c);
 
-    Buffer data = make_buffer(c, kDataBytes,
-                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                  VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-                                  VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
+    Buffer data = make_buffer(
+        c, kDataBytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
     auto* d = static_cast<std::uint32_t*>(data.map);
     for (std::uint32_t k = 0; k < kDataBytes / 4; ++k)
         d[k] = 0x1001 + k;
@@ -697,8 +774,11 @@ int main(int argc, char** argv) {
         // Validation control: null descriptors written on a device without nullDescriptor. No
         // dispatch (the driver owes nothing for this misuse); the layer must have spoken.
         write(Bound{});
+        cleanup(c, data, result, texel, storage_texel, sampled, storage);
+        std::printf("validation_setup_messages %u\n", g_setup_messages);
         std::printf("validation_messages %u\n", g_validation_messages);
-        const bool reported = g_validation_messages > 0;
+        const bool reported =
+            g_null_descriptor_messages > 0 && g_validation_messages == g_null_descriptor_messages;
         std::printf("result %s (validation control: the layer %s the misuse)\n",
                     reported ? "PASS" : "FAIL", reported ? "reported" : "did not report");
         return reported ? 0 : 1;
@@ -715,9 +795,10 @@ int main(int argc, char** argv) {
     dispatch(c, sampled, storage);
     ok = compare("null", result, expect_null()) && ok;
 
+    cleanup(c, data, result, texel, storage_texel, sampled, storage);
+    std::printf("validation_setup_messages %u\n", g_setup_messages);
     std::printf("validation_messages %u\n", g_validation_messages);
     ok = ok && g_validation_messages == 0;
     std::printf("result %s\n", ok ? "PASS" : "FAIL");
-    vkDeviceWaitIdle(c.device);
     return ok ? 0 : 1;
 }

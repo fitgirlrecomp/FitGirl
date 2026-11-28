@@ -1,0 +1,15 @@
+find_package(Vulkan REQUIRED)
+foreach(mode clean leak)
+    add_executable(vulkan-lifecycle-${mode} probe.cpp)
+    target_compile_definitions(vulkan-lifecycle-${mode} PRIVATE PROBE_NATIVE)
+    if(mode STREQUAL "leak")
+        target_compile_definitions(vulkan-lifecycle-${mode} PRIVATE PROBE_LEAK)
+    endif()
+    target_link_libraries(vulkan-lifecycle-${mode} PRIVATE harness_options ${CMAKE_DL_LIBS})
+    target_include_directories(vulkan-lifecycle-${mode} PRIVATE ${Vulkan_INCLUDE_DIRS})
+endforeach()
+add_test(NAME vulkan_lifecycle_clean_native COMMAND vulkan-lifecycle-clean)
+set_tests_properties(vulkan_lifecycle_clean_native PROPERTIES RESOURCE_LOCK gpu TIMEOUT 30 ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+set_tests_properties(vulkan_lifecycle_clean_native PROPERTIES
+    PASS_REGULAR_EXPRESSION "result PASS"
+    FAIL_REGULAR_EXPRESSION "VUID-|Validation Error|Resource deadlock avoided|terminate called")

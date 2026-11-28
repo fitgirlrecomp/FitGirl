@@ -19,7 +19,11 @@ struct Owned {
 };
 
 xsh_rdna_source convert(const shader::rdna::DescriptorSource& d) {
-    return {static_cast<uint32_t>(d.kind), d.sgpr, d.offset, d.index_sgpr, d.index_shift, d.dwords};
+    xsh_rdna_source o{static_cast<uint32_t>(d.kind), d.sgpr, d.offset, d.index_sgpr, d.index_shift,
+                      d.dwords, {}};
+    for (unsigned i = 0; i < 8; ++i)
+        o.literal[i] = d.literal[i];
+    return o;
 }
 
 } // namespace
