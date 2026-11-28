@@ -24,16 +24,17 @@ namespace rdna_test {
 // Words of `text` assembled by llvm-mc-19 into an object (so branches to labels are resolved)
 // and extracted with llvm-objcopy-19; nullopt when the tools cannot be run (the caller skips);
 // an assembly error fails the test.
-inline std::optional<std::vector<uint32_t>> assemble(const std::string& text) {
+inline std::optional<std::vector<uint32_t>> assemble(const std::string& text, bool wave64 = false) {
     namespace fs = std::filesystem;
     const std::string stem =
         (fs::temp_directory_path() / ("rdna-asm-" + std::to_string(::getpid()))).string();
     {
         std::ofstream(stem + ".s") << text;
     }
-    const std::vector<std::string> as{"llvm-mc-19",    "-arch=amdgcn", "-mcpu=gfx1030",
-                                      "-filetype=obj", "-o",           stem + ".o",
-                                      stem + ".s"};
+    std::vector<std::string> as{"llvm-mc-19", "-arch=amdgcn", "-mcpu=gfx1030", "-filetype=obj",
+                                "-o",         stem + ".o",    stem + ".s"};
+    if (wave64)
+        as.push_back("-mattr=+wavefrontsize64");
     auto r = harness::process::run_capture(as, std::chrono::seconds(60));
     if (!r) {
         fs::remove(stem + ".s");
