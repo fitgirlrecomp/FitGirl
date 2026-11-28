@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "decode.hpp"
+#include "resource.hpp"
 
 namespace shader::rdna {
 
@@ -61,6 +62,11 @@ struct StageInterface {
     bool depth = false;            // fragment: MRTZ depth export (FragDepth)
     bool kills = false;            // fragment: may discard (EXP with VM and the lane's EXEC clear)
     uint32_t push_words = 0;       // push constant words read (push_offset + user_sgprs)
+    // Sampled textures: at most one (T#, S#) pair, bound by the runtime as set 0 binding 0
+    // (VkImageView from describe_texture of the T#, its dst_sel as the component mapping) and
+    // binding 1 (VkSampler from describe_sampler of the S#); where to read the descriptors at
+    // draw time is given in terms of this stage's user SGPRs.
+    std::vector<TextureBinding> textures;
 };
 struct StageResult {
     std::vector<uint32_t> spirv;

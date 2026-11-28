@@ -3,7 +3,7 @@
 find_package(volk CONFIG REQUIRED)
 add_executable(rdna-exec main.cpp)
 target_link_libraries(rdna-exec PRIVATE shader_rdna harness_common harness_options volk::volk)
-foreach(prog IN ITEMS exec_mask loads_floats global_multi)
+foreach(prog IN ITEMS exec_mask loads_floats global_multi pkrtz)
     add_test(NAME gpu_rdna_${prog}
              COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/${prog}.s")
     # Negative control: a one-bit change of the reference must be detected.

@@ -231,3 +231,27 @@ TEST_CASE("rdna translate: interpolation outside the supported pair pattern is r
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().find("barycentric") != std::string::npos);
 }
+
+TEST_CASE("rdna interp: v_cvt_pkrtz_f16_f32 rounds toward zero (independent expected values)") {
+    // Expected words computed independently with exact rationals (largest f16 <= |x|):
+    // (+Inf, NaN), (-0, 65519), (65504, 2^-24), (2^-25, -65535.99).
+    auto p = program(
+        "v_mov_b32 v8, 0x7f800000\nv_mov_b32 v9, 0x7fc00000\nv_cvt_pkrtz_f16_f32 v0, v8, v9\n"
+        "v_mov_b32 v8, 0x80000000\nv_mov_b32 v9, 0x477fef00\nv_cvt_pkrtz_f16_f32 v1, v8, v9\n"
+        "v_mov_b32 v8, 0x477fe000\nv_mov_b32 v9, 0x33800000\nv_cvt_pkrtz_f16_f32 v2, v8, v9\n"
+        "v_mov_b32 v8, 0x33000000\nv_mov_b32 v9, 0xc77fffff\nv_cvt_pkrtz_f16_f32 v3, v8, v9\n"
+        "s_endpgm\n");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Buffer buf;
+    Wave w;
+    w.s[op::kExecLo] = 1;
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    CHECK(w.v[0][0] == 0x7e007c00u);
+    CHECK(w.v[1][0] == 0x7bff8000u);
+    CHECK(w.v[2][0] == 0x00017bffu);
+    CHECK(w.v[3][0] == 0xfbff0000u);
+}
