@@ -395,6 +395,32 @@ private:
         return r;
     }
     uint32_t as_f(uint32_t u) { return op1(m_.t_f32, OpBitcast, u); }
+    // f32 -> f16 bits rounded toward zero, in integer arithmetic (SPIR-V's FPRoundingMode is
+    // only allowed on conversions stored to 16-bit memory): truncated mantissa, denormal results
+    // shifted, overflow to the largest finite f16, NaN quiet, infinities kept.
+    uint32_t f16_rtz(uint32_t f) {
+        const uint32_t T = m_.t_u32, B = m_.t_bool;
+        const uint32_t x = as_u(f);
+        auto c = [&](uint32_t v) {
+            return m_.u32(v);
+        };
+        const uint32_t sign =
+            op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, x, c(16)), c(0x8000));
+        const uint32_t e = op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, x, c(23)), c(0xff));
+        const uint32_t man = op2(T, OpBitwiseAnd, x, c(0x7fffff));
+        const uint32_t normal =
+            op2(T, OpBitwiseOr, op2(T, OpShiftLeftLogical, op2(T, OpISub, e, c(112)), c(10)),
+                op2(T, OpShiftRightLogical, man, c(13)));
+        // e in 103..112: f16 denormal = (man | 1 << 23) >> (126 - e)
+        const uint32_t denorm = op2(T, OpShiftRightLogical, op2(T, OpBitwiseOr, man, c(0x800000)),
+                                    op2(T, OpISub, c(126), e));
+        uint32_t r = select(T, op2(B, OpUGreaterThanEqual, e, c(113)), normal, denorm);
+        r = select(T, op2(B, OpULessThan, e, c(103)), c(0), r);
+        r = select(T, op2(B, OpUGreaterThanEqual, e, c(143)), c(0x7bff), r); // overflow
+        const uint32_t special = select(T, op2(B, OpINotEqual, man, c(0)), c(0x7e00), c(0x7c00));
+        r = select(T, op2(B, OpIEqual, e, c(255)), special, r);
+        return op2(T, OpBitwiseOr, sign, r);
+    }
     uint32_t as_u(uint32_t f) { return op1(m_.t_u32, OpBitcast, f); }
 
     uint32_t sgpr(uint16_t code) { // variable of a scalar register (0..127)
@@ -550,6 +576,8 @@ private:
         put(cur(), OpStore, {p, op1(t_u8(), OpUConvert, value), kAligned, 1});
     }
     std::expected<void, std::string> emit_image(const Inst& in, std::string_view n);
+    std::expected<void, std::string> emit_sample(const Inst& in, std::string_view n);
+    uint32_t t_image_ = 0, t_sampled_ = 0, image_var_ = 0, sampler_var_ = 0, t_sampler_ = 0;
     uint32_t m31_(uint32_t v) { return op2(m_.t_u32, OpBitwiseAnd, v, m_.u32(31)); }
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
         if (in.format != Format::vop3)
@@ -1133,6 +1161,8 @@ std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::str
         return emit_buffer(in, n);
     if (in.format == Format::mimg && (n == "image_load" || n == "image_store"))
         return emit_image(in, n);
+    if (in.format == Format::mimg && (n == "image_sample" || n == "image_sample_lz"))
+        return emit_sample(in, n);
     if (in.format == Format::vop1 || in.format == Format::vop2 || in.format == Format::vopc ||
         in.format == Format::vop3)
         return emit_valu(in, n);
@@ -1257,6 +1287,71 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
         for (unsigned k = 0; k < 4; ++k)
             mem_store(word_at(k), chans[k]);
     });
+    return {};
+}
+
+// image_sample / image_sample_lz, 2D, through the texture binding pair (set 0 binding 0 sampled
+// image, binding 1 sampler; StageInterface::textures says which T# / S# the runtime binds,
+// translate_stage checks that there is one pair). The sample is taken in every invocation,
+// helpers included and regardless of EXEC: implicit derivatives come from the quad's coordinate
+// VGPRs (the title's compiler computes coordinates in WQM and samples with the exact EXEC, which
+// is only correct if the hardware does the same; hypothesis, not stated in the ISA guide).
+// Only the result is written by EXEC. Implicit LOD in pixel shaders only.
+std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::string_view n) {
+    const uint32_t F = m_.t_f32;
+    const bool lz = n == "image_sample_lz";
+    if (in.dim != 1)
+        return std::unexpected(std::string(n) + ": only 2D (dim " + std::to_string(in.dim) + ")");
+    if (!lz && stage_ != Stage::fragment)
+        return std::unexpected("image_sample (implicit LOD) outside a pixel shader");
+    if (in.dmask == 0)
+        return std::unexpected(std::string(n) + " with dmask 0");
+    if (image_var_ == 0) {
+        if (m_.t_vec4f == 0) {
+            m_.t_vec4f = m_.id();
+            m_.put_global(OpTypeVector, m_.t_vec4f, {F, 4});
+        }
+        if (m_.t_vec2f == 0) {
+            m_.t_vec2f = m_.id();
+            m_.put_global(OpTypeVector, m_.t_vec2f, {F, 2});
+        }
+        t_image_ = m_.id();
+        m_.put_global(25 /* OpTypeImage */, t_image_, {F, 1 /* 2D */, 0, 0, 0, 1 /* sampled */, 0});
+        t_sampler_ = m_.id();
+        m_.put_global(26 /* OpTypeSampler */, t_sampler_, {});
+        t_sampled_ = m_.id();
+        m_.put_global(27 /* OpTypeSampledImage */, t_sampled_, {t_image_});
+        image_var_ = m_.global_var(0 /* UniformConstant */, t_image_);
+        sampler_var_ = m_.global_var(0, t_sampler_);
+        put(m_.decorations, OpDecorate, {image_var_, 34 /* DescriptorSet */, 0});
+        put(m_.decorations, OpDecorate, {image_var_, 33 /* Binding */, 0});
+        put(m_.decorations, OpDecorate, {sampler_var_, 34, 0});
+        put(m_.decorations, OpDecorate, {sampler_var_, 33, 1});
+        interface_.push_back(image_var_);
+        interface_.push_back(sampler_var_);
+    }
+    const uint32_t img = load(t_image_, image_var_), smp = load(t_sampler_, sampler_var_);
+    const uint32_t si = m_.id();
+    put(cur(), 86 /* OpSampledImage */, {t_sampled_, si, img, smp});
+    const uint32_t coord = m_.id();
+    put(cur(), 80 /* OpCompositeConstruct */,
+        {m_.t_vec2f, coord, as_f(load(m_.t_u32, vgpr(in.vaddr))),
+         as_f(load(m_.t_u32, vgpr(static_cast<uint16_t>(in.vaddr + 1))))});
+    const uint32_t texel = m_.id();
+    if (lz)
+        put(cur(), 88 /* OpImageSampleExplicitLod */,
+            {m_.t_vec4f, texel, si, coord, 2 /* Lod */, m_.f32(0)});
+    else
+        put(cur(), 87 /* OpImageSampleImplicitLod */, {m_.t_vec4f, texel, si, coord});
+    const uint32_t active = exec_bit();
+    unsigned dst = 0;
+    for (unsigned k = 0; k < 4; ++k) {
+        if (!((in.dmask >> k) & 1))
+            continue;
+        const uint32_t c = m_.id();
+        put(cur(), OpCompositeExtract, {F, c, texel, k});
+        vwrite(static_cast<uint16_t>(in.vdata + dst++), as_u(c), active);
+    }
     return {};
 }
 
@@ -1642,7 +1737,12 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         r = fres(op2(F, OpFSub, fy(), fx()));
     else if (n == "v_mul_f32")
         r = fres(op2(F, OpFMul, fx(), fy()));
-    else if (n == "v_min_f32")
+    else if (n == "v_cvt_pkrtz_f16_f32") {
+        if (in.clamp || in.omod)
+            return std::unexpected("v_cvt_pkrtz_f16_f32 with clamp / omod not supported");
+        r = op2(T, OpBitwiseOr, f16_rtz(fx()),
+                op2(T, OpShiftLeftLogical, f16_rtz(fy()), m_.u32(16)));
+    } else if (n == "v_min_f32")
         r = fres(glsl(F, kGlslFMin, {fx(), fy()}));
     else if (n == "v_max_f32")
         r = fres(glsl(F, kGlslFMax, {fx(), fy()}));
@@ -1731,10 +1831,17 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
     }
     if (options.push_offset + options.user_sgprs > 104)
         return std::unexpected("too many user SGPRs");
+    auto textures = find_texture_bindings(program, options.user_sgprs);
+    if (!textures)
+        return std::unexpected(textures.error());
+    if (textures->size() > 1)
+        return std::unexpected(std::to_string(textures->size()) +
+                               " sampled textures: one (T#, S#) binding pair supported");
     Translator t(program, options);
     auto words = t.run();
     if (!words)
         return std::unexpected(words.error());
+    t.io_.textures = std::move(*textures);
     return StageResult{std::move(*words), t.io_};
 }
 

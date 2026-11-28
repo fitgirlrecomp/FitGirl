@@ -2,6 +2,7 @@
 // (instruction descriptions, chapters 4-12); wave32.
 #include "interp.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -161,6 +162,7 @@ enum class K {
     image_store,
     buffer_load,
     buffer_store,
+    image_sample,
     v_bfrev_b32,
     s_bfe_u32,
     v_interp,
@@ -199,6 +201,7 @@ enum class K {
     v_mul_f32,
     v_min_f32,
     v_max_f32,
+    v_cvt_pkrtz_f16_f32,
     v_min_u32,
     v_max_u32,
     v_min_i32,
@@ -299,6 +302,8 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(image_load);
         S(image_store);
         S(v_bfrev_b32);
+        m["image_sample"] = {K::image_sample, 0};
+        m["image_sample_lz"] = {K::image_sample, 1};
         S(s_bfe_u32);
         m["s_setprio"] = {K::nop};
         S(exp);
@@ -334,6 +339,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_mul_f32);
         S(v_min_f32);
         S(v_max_f32);
+        S(v_cvt_pkrtz_f16_f32);
         S(v_min_u32);
         S(v_max_u32);
         S(v_min_i32);
@@ -392,6 +398,34 @@ const std::unordered_map<std::string_view, Entry>& table() {
 }
 
 // T# (image resource, AMD RDNA2 ISA guide table 45) fields used by image_load / image_store.
+// f32 -> f16 rounding toward zero, by search: the largest-magnitude f16 whose exact value does
+// not exceed |x| (f16 values decode exactly in a float); overflow gives the largest finite f16
+// (IEEE round toward zero), NaN a quiet NaN, infinities stay infinite.
+float f16_value(uint32_t h) {
+    const uint32_t e = (h >> 10) & 31, m = h & 1023;
+    const float v =
+        e == 0 ? std::ldexp(static_cast<float>(m), -24)
+               : std::ldexp(1.0f + static_cast<float>(m) / 1024.0f, static_cast<int>(e) - 15);
+    return (h & 0x8000) ? -v : v;
+}
+uint32_t f16_toward_zero(float x) {
+    const uint32_t sign = std::signbit(x) ? 0x8000u : 0u;
+    if (std::isnan(x))
+        return sign | 0x7e00u;
+    if (std::isinf(x))
+        return sign | 0x7c00u;
+    const float a = std::fabs(x);
+    uint32_t lo = 0, hi = 0x7bff; // f16 magnitudes, ordered as their codes
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi + 1) / 2;
+        if (f16_value(mid) <= a)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return sign | lo;
+}
+
 struct ImageDesc {
     uint64_t base;
     uint32_t format, width, height, sel[4], sw_mode, type;
@@ -803,6 +837,114 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             wave.scc = r != 0;
             break;
         }
+        case K::image_sample: {
+            // 2D sampling of a linear one-level T# (image_load's formats) with the S# in 4 SGPRs,
+            // decoded here from the raw fields (AMD RDNA2 ISA guide, tables 45 and 46) and
+            // filtered with Vulkan's formulas (texel coordinates, wrapping, linear weights):
+            // point or bilinear (mag = min filter: one level, so the LOD never matters), clamp
+            // modes Wrap, Mirror, ClampLastTexel, MirrorOnceLastTexel. Any other field value is
+            // refused, by name.
+            const ImageDesc t = image_desc(wave, static_cast<uint16_t>(in.srsrc * 4));
+            const uint32_t* smp = &wave.s[in.ssamp * 4];
+            const uint32_t* tw = &wave.s[in.srsrc * 4];
+            const uint32_t clamp[2] = {smp[0] & 7, (smp[0] >> 3) & 7};
+            const uint32_t mag = (smp[2] >> 20) & 3, min = (smp[2] >> 22) & 3;
+            const unsigned bpp = texel_bytes(t.format);
+            if (in.dim != 1)
+                return err("image_sample: only 2D");
+            if (t.type != 9 || t.sw_mode != 0 || bpp == 0 || t.format == 20)
+                return err("image_sample: T# type / tiled layout / format not supported");
+            if (((tw[3] >> 12) & 0xff) != 0)
+                return err("image_sample: T# with more than one mip level");
+            if (mag != min || mag > 1 || clamp[0] > 3 || clamp[1] > 3)
+                return err("image_sample: S# filters (mag != min or anisotropic) or border clamp");
+            if ((smp[0] &
+                 ((7u << 9) | (1u << 15) | (1u << 19) | (1u << 20) | (1u << 27) | (3u << 29))) ||
+                ((smp[2] >> 14) & 0x3f) || ((smp[2] >> 24) & 3))
+                return err(
+                    "image_sample: S# aniso / unnormalized / truncation / degamma / reduction / "
+                    "secondary bias / z filter");
+            for (unsigned k = 0; k < 4; ++k)
+                if (t.sel[k] == 2 || t.sel[k] == 3)
+                    return err("image_sample: T# dst_sel 2 / 3");
+            auto wrap = [](int64_t i, int64_t size, uint32_t mode) -> int64_t {
+                auto mirror = [](int64_t n) {
+                    return n >= 0 ? n : -(1 + n);
+                };
+                switch (mode) {
+                case 0:
+                    return ((i % size) + size) % size; // repeat
+                case 1:
+                    return (size - 1) - mirror((((i % (2 * size)) + 2 * size) % (2 * size)) - size);
+                case 2:
+                    return std::clamp<int64_t>(i, 0, size - 1); // edge
+                default:
+                    return std::clamp<int64_t>(mirror(i), 0, size - 1); // mirror once
+                }
+            };
+            auto fetch = [&](int64_t x, int64_t y, float out[4]) -> bool {
+                x = wrap(x, t.width, clamp[0]);
+                y = wrap(y, t.height, clamp[1]);
+                uint8_t raw[16] = {};
+                if (!memory.read(
+                        t.base +
+                            (static_cast<uint64_t>(y) * t.width + static_cast<uint64_t>(x)) * bpp,
+                        raw, bpp))
+                    return false;
+                float wv[4];
+                std::memcpy(wv, raw, 16);
+                out[0] = out[1] = out[2] = 0;
+                out[3] = 1;
+                switch (t.format) {
+                case 1:
+                    out[0] = static_cast<float>(raw[0]) / 255.0f;
+                    break;
+                case 22:
+                    out[0] = wv[0];
+                    break;
+                case 56:
+                    for (unsigned k = 0; k < 4; ++k)
+                        out[k] = static_cast<float>(raw[k]) / 255.0f;
+                    break;
+                default:
+                    std::memcpy(out, wv, 16);
+                    break; // 77
+                }
+                return true;
+            };
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const float uu = f(wave.v[in.vaddr][lane]) * static_cast<float>(t.width);
+                const float vv = f(wave.v[in.vaddr + 1][lane]) * static_cast<float>(t.height);
+                float ch[4];
+                if (mag == 0) {
+                    if (!fetch(static_cast<int64_t>(std::floor(uu)),
+                               static_cast<int64_t>(std::floor(vv)), ch))
+                        return err("image sample out of memory");
+                } else {
+                    const float x = uu - 0.5f, y = vv - 0.5f;
+                    const int64_t i0 = static_cast<int64_t>(std::floor(x)),
+                                  j0 = static_cast<int64_t>(std::floor(y));
+                    const float wa = x - std::floor(x), wb = y - std::floor(y);
+                    float q[4][4];
+                    for (unsigned k = 0; k < 4; ++k)
+                        if (!fetch(i0 + (k & 1), j0 + (k >> 1), q[k]))
+                            return err("image sample out of memory");
+                    for (unsigned k = 0; k < 4; ++k)
+                        ch[k] = (1 - wa) * (1 - wb) * q[0][k] + wa * (1 - wb) * q[1][k] +
+                                (1 - wa) * wb * q[2][k] + wa * wb * q[3][k];
+                }
+                unsigned out = 0;
+                for (unsigned k = 0; k < 4; ++k) {
+                    const uint32_t sel = t.sel[k];
+                    const float v = sel == 0 ? 0.0f : sel == 1 ? 1.0f : ch[sel - 4];
+                    if ((in.dmask >> k) & 1)
+                        wave.v[in.vdata + out++][lane] = u(v);
+                }
+            }
+            break;
+        }
         case K::buffer_load:
         case K::buffer_store: {
             // V# (AMD RDNA2 ISA guide, table 37): linear (swizzle disabled) addressing
@@ -1163,6 +1305,11 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 case K::v_min_f32:
                     r = u(std::fmin(fx, fy));
                     is_float = true;
+                    break;
+                case K::v_cvt_pkrtz_f16_f32:
+                    if (in.clamp || in.omod)
+                        return err("v_cvt_pkrtz_f16_f32 with clamp / omod");
+                    r = f16_toward_zero(fx) | (f16_toward_zero(fy) << 16);
                     break;
                 case K::v_max_f32:
                     r = u(std::fmax(fx, fy));

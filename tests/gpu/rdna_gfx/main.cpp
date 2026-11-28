@@ -6,16 +6,28 @@
 // finds the covered pixels, and the interpreter runs the PS on them with barycentrics I, J and
 // the vertices' parameters.
 //
-//   rdna-gfx VS PS [--interp] [--fault] [--reference-ps PS2]
+//   rdna-gfx VS PS [--interp] [--fault] [--reference-ps PS2] [--texture point|linear]
+//            [--swizzle] [--tolerance N]
 //
 // VS / PS: RDNA2 text (.s, assembled wave64 with llvm-mc-19) or raw code (.bin, from the
 // title; outside the repository). Both use the title's VS ABI (decoded from its code and
 // metadata): s[0:1] = table address, s2 = base vertex (0), s9 = table address (32 bits); table
 // dword 0 = V# of the vertices (x, y, z, then two parameters; stride 20), dword 8 = V# of a 4x4
 // matrix. PS: v0/v1 = barycentrics I/J (their values are not used: v_interp pairs read the
-// interpolated inputs). Push constants: s0..s9 for both stages.
+// interpolated inputs). Push constants: VS s0..s9 at word 0; PS s0..s12 at word 16, in the
+// title's PS ABI for sampling (decoded from its code, e.g. PS 2019f2ef2d6da607): s8 = address
+// of a T# table (32 bits), s9 = sampler index, s11 = address of an S# table (16 bytes per S#),
+// s12 = primitive mask (M0). --texture: an 8x8 RGBA8 linear texture (T# at the table's start,
+// dst_sel RGBA, or BGRA with --swizzle) and an S# at index 2 (point or bilinear, clamp last
+// texel). The GPU path binds it the way the runtime must: the PS's StageInterface::textures
+// says where the T# / S# are (resolved from the PS user SGPRs), describe_texture /
+// describe_sampler give the VkImageView / VkSampler. The reference instead executes the
+// program's own descriptor loads and decodes the raw fields (interp.cpp). Point sampling:
+// pixels whose texel coordinate lies within 1/64 texel of a texel boundary are not compared
+// (GPU texture units use a fixed-point sub-texel position); their number is printed.
 // Comparison: exact, or with --interp at most 1 per 8-bit channel (the GPU rasterizer and the
-// CPU compute the interpolation with different arithmetic; justified tolerance, stated).
+// CPU compute the interpolation with different arithmetic; justified tolerance, stated);
+// --tolerance N states another bound (bilinear filtering: fixed-point weights on the GPU).
 // --fault perturbs one reference pixel; --reference-ps runs another PS in the reference (a
 // negative control on the program itself): either way the comparison must fail.
 // Exit: 0 equal, 1 different / failure, 77 skip.
@@ -36,6 +48,7 @@
 #include <vector>
 
 #include "../../../libs/shader/src/rdna/interp.hpp"
+#include "../../../libs/shader/src/rdna/resource.hpp"
 #include "../../../libs/shader/src/rdna/translate.hpp"
 
 namespace {
@@ -121,15 +134,18 @@ uint8_t unorm8(float v) {
 }
 
 constexpr uint32_t kSize = 32;
-constexpr VkDeviceSize kBytes = 4096;
-constexpr uint32_t kVerts = 256, kMatrix = 512; // byte offsets in the buffer (table at 0)
+constexpr VkDeviceSize kBytes = 8192;
+// byte offsets in the buffer: VS table at 0, vertices, matrix, T# table, S# table, texels
+constexpr uint32_t kVerts = 256, kMatrix = 512, kTexTable = 1024, kSampTable = 1280, kTexels = 2048;
+constexpr uint32_t kTex = 8, kSamplerIndex = 2, kPsPush = 16;
 
 } // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> paths;
-    bool fault = false, interp = false;
-    std::string reference_ps;
+    bool fault = false, interp = false, swizzle = false;
+    int tolerance = -1;
+    std::string reference_ps, texture;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--fault")
@@ -138,6 +154,12 @@ int main(int argc, char** argv) {
             interp = true;
         else if (a == "--reference-ps" && i + 1 < argc)
             reference_ps = argv[++i];
+        else if (a == "--texture" && i + 1 < argc)
+            texture = argv[++i];
+        else if (a == "--swizzle")
+            swizzle = true;
+        else if (a == "--tolerance" && i + 1 < argc)
+            tolerance = std::atoi(argv[++i]);
         else
             paths.push_back(a);
     }
@@ -149,7 +171,13 @@ int main(int argc, char** argv) {
     vo.stage = shader::rdna::Stage::vertex;
     fo.stage = shader::rdna::Stage::fragment;
     vo.wave_size = fo.wave_size = 64;
-    vo.user_sgprs = fo.user_sgprs = 10;
+    vo.user_sgprs = 10;
+    fo.user_sgprs = 13;
+    fo.push_offset = kPsPush;
+    if (tolerance < 0)
+        tolerance = interp ? 1 : 0;
+    if (!texture.empty() && texture != "point" && texture != "linear")
+        die(1, "--texture point|linear");
     auto vt = shader::rdna::translate_stage(vs, vo);
     if (!vt)
         die(1, "VS translation failed: " + vt.error());
@@ -165,6 +193,21 @@ int main(int argc, char** argv) {
                 "colors 0x%x kill %d)\n",
                 vs.size(), vt->io.params, ps.size(), ft->io.smooth, ft->io.flat, ft->io.colors,
                 ft->io.kills);
+    for (const auto& t : ft->io.textures) {
+        auto show = [](const shader::rdna::DescriptorSource& d) {
+            return (d.kind == shader::rdna::DescriptorSource::Kind::user_sgprs ? "user SGPRs from s"
+                    : d.kind == shader::rdna::DescriptorSource::Kind::table32  ? "table32 at s"
+                                                                               : "table64 at s") +
+                   std::to_string(d.sgpr) + " + " + std::to_string(d.offset) +
+                   (d.index_sgpr >= 0 ? " + (s" + std::to_string(d.index_sgpr) + " << " +
+                                            std::to_string(d.index_shift) + ")"
+                                      : std::string());
+        };
+        std::printf("texture: T# %s; S# %s\n", show(t.image).c_str(), show(t.sampler).c_str());
+    }
+    if (ft->io.textures.empty() != texture.empty())
+        die(1, texture.empty() ? "the PS samples a texture: give --texture"
+                               : "--texture given but the PS samples none");
 
     // Geometry (NDC, z 0.5) and parameters: a triangle that avoids pixel-center ties.
     const float pos[3][3] = {{-0.9f, -0.8f, 0.5f}, {0.85f, -0.3f, 0.5f}, {-0.2f, 0.95f, 0.5f}};
@@ -253,7 +296,8 @@ int main(int argc, char** argv) {
     // Buffer with the table, the vertices and the matrix (host-visible, device address).
     auto bci = vk<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
     bci.size = kBytes;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     VkBuffer buffer{};
     check(vkCreateBuffer(device, &bci, nullptr, &buffer), "vkCreateBuffer");
     VkMemoryRequirements req{};
@@ -289,9 +333,34 @@ int main(int argc, char** argv) {
     }
     const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     std::memcpy(&init[kMatrix / 4], identity, 64);
+    // Texture: texel (x, y) = (32x + 16, 32y + 16, 16 (x ^ y), 255 - 8x); T# (table 45) and S#
+    // (table 46) encoded here from the ISA guide's field tables.
+    if ((address + kTexels) % 256 != 0)
+        die(77, "texel data must be 256-byte aligned");
+    for (uint32_t y = 0; y < kTex; ++y)
+        for (uint32_t x = 0; x < kTex; ++x)
+            init[kTexels / 4 + y * kTex + x] = (32 * x + 16) | ((32 * y + 16) << 8) |
+                                               ((16 * (x ^ y)) << 16) | ((255 - 8 * x) << 24);
+    {
+        uint32_t* t = &init[kTexTable / 4];
+        const uint64_t a8 = (address + kTexels) >> 8;
+        t[0] = static_cast<uint32_t>(a8);
+        t[1] = static_cast<uint32_t>((a8 >> 32) & 0xff) | (56u << 20) | (((kTex - 1) & 3) << 30);
+        t[2] = ((kTex - 1) >> 2) | ((kTex - 1) << 14) | (1u << 31);
+        const uint32_t sel = swizzle ? (6u | (5u << 3) | (4u << 6) | (7u << 9))
+                                     : (4u | (5u << 3) | (6u << 6) | (7u << 9));
+        t[3] = sel | (9u << 28); // levels 0..0, SW mode 0 (linear), type 2D
+        uint32_t* s = &init[(kSampTable + 16 * kSamplerIndex) / 4];
+        s[0] = 2u | (2u << 3) | (2u << 6); // ClampLastTexel x, y, z
+        const uint32_t filter = texture == "linear" ? 1u : 0u;
+        s[2] = (filter << 20) | (filter << 22); // mag, min; mip filter none
+    }
     std::memcpy(map, init.data(), kBytes);
-    const uint32_t push[10] = {static_cast<uint32_t>(address), 0, 0, 0, 0, 0, 0, 0, 0,
-                               static_cast<uint32_t>(address)};
+    uint32_t push[32] = {};
+    push[0] = push[9] = static_cast<uint32_t>(address);
+    push[kPsPush + 8] = static_cast<uint32_t>(address + kTexTable);
+    push[kPsPush + 9] = kSamplerIndex;
+    push[kPsPush + 11] = static_cast<uint32_t>(address + kSampTable);
 
     // Render target and readback buffer.
     auto imci = vk<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
@@ -343,10 +412,118 @@ int main(int argc, char** argv) {
         return m;
     };
     VkShaderModule vsm = module(vt->spirv), fsm = module(ft->spirv);
+
+    // Texture binding from the PS's StageInterface (as the runtime does at draw time).
+    VkImage tex{};
+    VkDeviceMemory tex_memory{};
+    VkImageView tex_view{};
+    VkSampler sampler{};
+    VkDescriptorSetLayout set_layout{};
+    VkDescriptorPool dpool{};
+    VkDescriptorSet set{};
+    shader::rdna::TextureView tv{};
+    if (!ft->io.textures.empty()) {
+        const std::span<const uint32_t> ps_sgprs(push + kPsPush, fo.user_sgprs);
+        auto read_desc = [&](const shader::rdna::DescriptorSource& src, uint32_t* out) {
+            if (auto a = shader::rdna::descriptor_address(src, ps_sgprs)) {
+                if (*a < address || *a + 4 * src.dwords > address + kBytes)
+                    die(1, "descriptor address outside the buffer");
+                std::memcpy(out, &init[(*a - address) / 4], 4 * src.dwords);
+            } else {
+                std::memcpy(out, &ps_sgprs[src.sgpr], 4 * src.dwords);
+            }
+        };
+        uint32_t tsharp[8] = {}, ssharp[4] = {};
+        read_desc(ft->io.textures[0].image, tsharp);
+        read_desc(ft->io.textures[0].sampler, ssharp);
+        auto d = shader::rdna::describe_texture(std::span<const uint32_t, 8>(tsharp));
+        if (!d)
+            die(1, "texture refused: " + d.error());
+        tv = *d;
+        auto ss = shader::rdna::describe_sampler(std::span<const uint32_t, 4>(ssharp));
+        if (!ss)
+            die(1, "sampler refused: " + ss.error());
+        if (tv.address < address ||
+            tv.address + uint64_t{tv.width} * tv.height * tv.texel_bytes > address + kBytes)
+            die(1, "texel data outside the buffer");
+        auto tci = vk<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        tci.imageType = VK_IMAGE_TYPE_2D;
+        tci.format = static_cast<VkFormat>(tv.format);
+        tci.extent = {tv.width, tv.height, 1};
+        tci.mipLevels = tci.arrayLayers = 1;
+        tci.samples = VK_SAMPLE_COUNT_1_BIT;
+        tci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        check(vkCreateImage(device, &tci, nullptr, &tex), "vkCreateImage (texture)");
+        vkGetImageMemoryRequirements(device, tex, &req);
+        auto tmai = vk<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        tmai.allocationSize = req.size;
+        tmai.memoryTypeIndex = memtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        check(vkAllocateMemory(device, &tmai, nullptr, &tex_memory), "vkAllocateMemory");
+        check(vkBindImageMemory(device, tex, tex_memory, 0), "vkBindImageMemory");
+        auto tvci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        tvci.image = tex;
+        tvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        tvci.format = tci.format;
+        tvci.components = {static_cast<VkComponentSwizzle>(tv.swizzle[0]),
+                           static_cast<VkComponentSwizzle>(tv.swizzle[1]),
+                           static_cast<VkComponentSwizzle>(tv.swizzle[2]),
+                           static_cast<VkComponentSwizzle>(tv.swizzle[3])};
+        tvci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(device, &tvci, nullptr, &tex_view), "vkCreateImageView (texture)");
+        auto sci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+        sci.magFilter = static_cast<VkFilter>(ss->mag_filter);
+        sci.minFilter = static_cast<VkFilter>(ss->min_filter);
+        sci.mipmapMode = static_cast<VkSamplerMipmapMode>(ss->mipmap_mode);
+        sci.addressModeU = static_cast<VkSamplerAddressMode>(ss->address[0]);
+        sci.addressModeV = static_cast<VkSamplerAddressMode>(ss->address[1]);
+        sci.addressModeW = static_cast<VkSamplerAddressMode>(ss->address[2]);
+        sci.minLod = ss->min_lod;
+        sci.maxLod = ss->max_lod;
+        sci.mipLodBias = ss->lod_bias;
+        check(vkCreateSampler(device, &sci, nullptr, &sampler), "vkCreateSampler");
+        const VkDescriptorSetLayoutBinding b[2] = {
+            {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        auto dslci = vk<VkDescriptorSetLayoutCreateInfo>(
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        dslci.bindingCount = 2;
+        dslci.pBindings = b;
+        check(vkCreateDescriptorSetLayout(device, &dslci, nullptr, &set_layout),
+              "vkCreateDescriptorSetLayout");
+        const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
+                                               {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
+        auto dpci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = sizes;
+        check(vkCreateDescriptorPool(device, &dpci, nullptr, &dpool), "vkCreateDescriptorPool");
+        auto dsai = vk<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        dsai.descriptorPool = dpool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &set_layout;
+        check(vkAllocateDescriptorSets(device, &dsai, &set), "vkAllocateDescriptorSets");
+        const VkDescriptorImageInfo ii{VK_NULL_HANDLE, tex_view,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo si{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkWriteDescriptorSet wr[2] = {
+            vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET),
+            vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)};
+        for (unsigned k = 0; k < 2; ++k) {
+            wr[k].dstSet = set;
+            wr[k].dstBinding = k;
+            wr[k].descriptorCount = 1;
+            wr[k].descriptorType =
+                k == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
+            wr[k].pImageInfo = k == 0 ? &ii : &si;
+        }
+        vkUpdateDescriptorSets(device, 2, wr, 0, nullptr);
+    }
     VkPushConstantRange range{stages, 0, sizeof push};
     auto plci = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &range;
+    plci.setLayoutCount = set_layout ? 1 : 0;
+    plci.pSetLayouts = &set_layout;
     VkPipelineLayout layout{};
     check(vkCreatePipelineLayout(device, &plci, nullptr, &layout), "vkCreatePipelineLayout");
     VkPipelineShaderStageCreateInfo st[2] = {
@@ -415,17 +592,32 @@ int main(int argc, char** argv) {
     auto cbbi = vk<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer");
     auto barrier = [&](VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
-                       VkPipelineStageFlags s0, VkPipelineStageFlags s1) {
+                       VkPipelineStageFlags s0, VkPipelineStageFlags s1,
+                       VkImage target = VK_NULL_HANDLE) {
         auto b = vk<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
         b.oldLayout = from;
         b.newLayout = to;
         b.srcAccessMask = src;
         b.dstAccessMask = dst;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = image;
+        b.image = target ? target : image;
         b.subresourceRange = ivci.subresourceRange;
         vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
     };
+    if (tex) { // upload the linear texels (rows of width texels) from the buffer
+        barrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, tex);
+        VkBufferImageCopy up{};
+        up.bufferOffset = tv.address - address;
+        up.bufferRowLength = tv.width;
+        up.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        up.imageExtent = {tv.width, tv.height, 1};
+        vkCmdCopyBufferToImage(cmd, buffer, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &up);
+        barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, tex);
+    }
     barrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
@@ -443,6 +635,9 @@ int main(int argc, char** argv) {
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdPushConstants(cmd, layout, stages, 0, sizeof push, push);
+    if (set)
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0,
+                                nullptr);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);
     barrier(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -519,6 +714,8 @@ int main(int argc, char** argv) {
     };
     const float area = edge(0, 1, sx[2], sy[2]);
     std::vector<uint32_t> cpu(kSize * kSize, 0);
+    std::vector<bool> ambiguous(kSize * kSize, false);
+    size_t ambiguous_count = 0;
     std::vector<unsigned> pixels;
     std::vector<float> bi, bj;
     for (uint32_t y = 0; y < kSize; ++y)
@@ -534,6 +731,18 @@ int main(int argc, char** argv) {
                 bi.push_back(
                     w1); // I: weight of vertex 1, J: of vertex 2 (w = 1: linear = perspective)
                 bj.push_back(w2);
+                if (texture == "point") { // texel coordinate of PARAM0.xy near a texel boundary
+                    bool near = false;
+                    for (unsigned c = 0; c < 2; ++c) {
+                        const float t = (w0 * par[0][c] + w1 * par[1][c] + w2 * par[2][c]) * kTex;
+                        const float fr = t - std::floor(t);
+                        near |= fr < 1.0f / 64 || fr > 1.0f - 1.0f / 64;
+                    }
+                    if (near) {
+                        ambiguous[y * kSize + x] = true;
+                        ++ambiguous_count;
+                    }
+                }
             }
         }
     // PS: waves of 32 pixels (the upper half absent, as on the GPU).
@@ -541,8 +750,8 @@ int main(int argc, char** argv) {
         const size_t count = std::min<size_t>(32, pixels.size() - first);
         shader::rdna::Wave w;
         w.lanes = 64;
-        for (unsigned i = 0; i < 10; ++i)
-            w.s[i] = push[i];
+        for (unsigned i = 0; i < fo.user_sgprs; ++i)
+            w.s[i] = push[kPsPush + i];
         w.s[shader::rdna::op::kExecLo] = count == 32 ? ~0u : ((1u << count) - 1);
         for (unsigned l = 0; l < count; ++l) {
             float i = bi[first + l], j = bj[first + l];
@@ -584,30 +793,44 @@ int main(int argc, char** argv) {
                                          (uint32_t{unorm8(rgba[l * 4 + 2])} << 16) |
                                          (uint32_t{unorm8(rgba[l * 4 + 3])} << 24);
     }
-    if (fault)
-        cpu[pixels[pixels.size() / 2]] ^= 0x00000080u;
+    if (fault) {
+        size_t k = pixels.size() / 2;
+        while (ambiguous[pixels[k]])
+            ++k;
+        cpu[pixels[k]] ^= 0x00000080u;
+    }
 
     // Compare.
     size_t differ = 0;
     int worst = 0;
     for (uint32_t i = 0; i < kSize * kSize; ++i) {
         int d = 0;
+        if (ambiguous[i])
+            continue;
         for (unsigned k = 0; k < 4; ++k)
             d = std::max(d, std::abs(static_cast<int>((gpu[i] >> (8 * k)) & 0xff) -
                                      static_cast<int>((cpu[i] >> (8 * k)) & 0xff)));
         worst = std::max(worst, d);
-        if (d > (interp ? 1 : 0) && differ++ < 8)
+        if (d > tolerance && differ++ < 8)
             std::printf("pixel (%u, %u): GPU 0x%08x, reference 0x%08x\n", i % kSize, i / kSize,
                         gpu[i], cpu[i]);
     }
-    std::printf("covered pixels %zu; pixels differing beyond %d: %zu (largest channel difference "
-                "%d); validation messages: %u\n",
-                pixels.size(), interp ? 1 : 0, differ, worst, g_messages);
+    std::printf("covered pixels %zu (not compared: %zu near a texel boundary); pixels differing "
+                "beyond %d: %zu (largest channel difference %d); validation messages: %u\n",
+                pixels.size(), ambiguous_count, tolerance, differ, worst, g_messages);
     const bool pass = differ == 0 && !pixels.empty() && g_messages == 0;
     std::printf("result %s\n", pass ? "PASS" : "FAIL");
     vkDeviceWaitIdle(device);
     vkDestroyPipeline(device, pipeline, nullptr);
     vkDestroyPipelineLayout(device, layout, nullptr);
+    if (tex) {
+        vkDestroyDescriptorPool(device, dpool, nullptr);
+        vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+        vkDestroySampler(device, sampler, nullptr);
+        vkDestroyImageView(device, tex_view, nullptr);
+        vkDestroyImage(device, tex, nullptr);
+        vkFreeMemory(device, tex_memory, nullptr);
+    }
     vkDestroyShaderModule(device, vsm, nullptr);
     vkDestroyShaderModule(device, fsm, nullptr);
     vkDestroyCommandPool(device, pool, nullptr);

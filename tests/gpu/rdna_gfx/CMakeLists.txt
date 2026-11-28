@@ -19,6 +19,24 @@ add_test(NAME gpu_rdna_gfx_interpolation_control_fails
 set_tests_properties(gpu_rdna_gfx_interpolation_control_fails PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(gpu_rdna_gfx_interpolation gpu_rdna_gfx_interpolation_control_fails PROPERTIES
                      SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+# Texture sampling through the binding contract (StageInterface::textures, describe_texture /
+# describe_sampler) against the reference executing the program's own descriptor loads.
+set(_props SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+add_test(NAME gpu_rdna_gfx_sample_point COMMAND $<TARGET_FILE:rdna-gfx> "${_g}/transform_params.s" "${_g}/sample_uv.s" --texture point)
+add_test(NAME gpu_rdna_gfx_sample_swizzle
+         COMMAND $<TARGET_FILE:rdna-gfx> "${_g}/transform_params.s" "${_g}/sample_uv.s" --texture point --swizzle)
+add_test(NAME gpu_rdna_gfx_sample_linear
+         COMMAND $<TARGET_FILE:rdna-gfx> "${_g}/transform_params.s" "${_g}/sample_uv.s" --texture linear --tolerance 1)
+add_test(NAME gpu_rdna_gfx_sample_point_control_fails
+         COMMAND $<TARGET_FILE:rdna-gfx> "${_g}/transform_params.s" "${_g}/sample_uv.s" --texture point --fault)
+add_test(NAME gpu_rdna_gfx_sample_program_control_fails
+         COMMAND $<TARGET_FILE:rdna-gfx> "${_g}/transform_params.s" "${_g}/sample_vu.s" --texture point
+                 --reference-ps "${_g}/sample_uv.s")
+set_tests_properties(gpu_rdna_gfx_sample_point_control_fails gpu_rdna_gfx_sample_program_control_fails
+                     PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(gpu_rdna_gfx_sample_point gpu_rdna_gfx_sample_swizzle gpu_rdna_gfx_sample_linear
+                     gpu_rdna_gfx_sample_point_control_fails gpu_rdna_gfx_sample_program_control_fails
+                     PROPERTIES ${_props})
 # A complete graphics pipeline of the title (VS 8a1482bab36fec1a + PS 91ac688cba7bff8c, RDNA2
 # code dumped by a boot; outside the repository) against the CPU reference.
 if(HARNESS_RDNA_CORPUS_DIR AND EXISTS "${HARNESS_RDNA_CORPUS_DIR}/isa-code-8a1482bab36fec1a.bin"
@@ -28,4 +46,14 @@ if(HARNESS_RDNA_CORPUS_DIR AND EXISTS "${HARNESS_RDNA_CORPUS_DIR}/isa-code-8a148
                      "${HARNESS_RDNA_CORPUS_DIR}/isa-code-91ac688cba7bff8c.bin")
     set_tests_properties(gpu_rdna_gfx_title_pipeline PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK gpu
                          ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+endif()
+# The title's sampling pixel shader 2019f2ef2d6da607 (corpus) with the synthetic VS.
+if(HARNESS_RDNA_CORPUS_DIR AND EXISTS "${HARNESS_RDNA_CORPUS_DIR}/isa-code-2019f2ef2d6da607.bin")
+    add_test(NAME gpu_rdna_gfx_title_sample_point
+             COMMAND $<TARGET_FILE:rdna-gfx> "${_g}/transform_params.s"
+                     "${HARNESS_RDNA_CORPUS_DIR}/isa-code-2019f2ef2d6da607.bin" --texture point)
+    add_test(NAME gpu_rdna_gfx_title_sample_linear
+             COMMAND $<TARGET_FILE:rdna-gfx> "${_g}/transform_params.s"
+                     "${HARNESS_RDNA_CORPUS_DIR}/isa-code-2019f2ef2d6da607.bin" --texture linear --tolerance 1)
+    set_tests_properties(gpu_rdna_gfx_title_sample_point gpu_rdna_gfx_title_sample_linear PROPERTIES ${_props})
 endif()
