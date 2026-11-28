@@ -51,6 +51,9 @@ struct SamplerState {
     uint32_t mipmap_mode = 0;                // VkSamplerMipmapMode
     uint32_t address[3] = {};                // VkSamplerAddressMode u, v, w
     float min_lod = 0, max_lod = 0, lod_bias = 0;
+    // S# mip filter "none": sample the T#'s base level only (the view gets one level); the LOD
+    // is still computed, clamped and selects the mag or min filter.
+    bool base_level_only = false;
 };
 // Point / bilinear mag and min filters, mip filter none / point / linear, clamp modes Wrap,
 // Mirror, ClampLastTexel, MirrorOnceLastTexel, normalized coordinates, no anisotropy, no

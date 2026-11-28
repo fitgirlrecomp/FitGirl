@@ -104,8 +104,7 @@ std::expected<SamplerState, std::string> describe_sampler(std::span<const uint32
     r.mipmap_mode = mip == 2 ? vkenum::kMipmapLinear : vkenum::kMipmapNearest;
     r.min_lod = static_cast<float>(field(s, 32, 12)) / 256.0f; // u4.8
     r.max_lod = static_cast<float>(field(s, 44, 12)) / 256.0f;
-    if (mip == 0) // mipmapping disabled: the base level only
-        r.max_lod = r.min_lod = 0;
+    r.base_level_only = mip == 0;
     int32_t bias = static_cast<int32_t>(field(s, 64, 14)); // s6.8, bits 77:64
     if (bias & 0x2000)
         bias -= 0x4000;

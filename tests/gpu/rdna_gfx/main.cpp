@@ -134,10 +134,10 @@ uint8_t unorm8(float v) {
 }
 
 constexpr uint32_t kSize = 32;
-constexpr VkDeviceSize kBytes = 8192;
+constexpr VkDeviceSize kBytes = 2048 + 128 * 128 * 4; // up to a 128x128 texture
 // byte offsets in the buffer: VS table at 0, vertices, matrix, T# table, S# table, texels
 constexpr uint32_t kVerts = 256, kMatrix = 512, kTexTable = 1024, kSampTable = 1280, kTexels = 2048;
-constexpr uint32_t kTex = 8, kSamplerIndex = 2, kPsPush = 16;
+constexpr uint32_t kSamplerIndex = 2, kPsPush = 16;
 
 } // namespace
 
@@ -145,7 +145,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> paths;
     bool fault = false, interp = false, swizzle = false;
     int tolerance = -1;
-    std::string reference_ps, texture;
+    std::string reference_ps, texture, min_filter;
+    uint32_t tex_size = 8;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--fault")
@@ -158,6 +159,10 @@ int main(int argc, char** argv) {
             texture = argv[++i];
         else if (a == "--swizzle")
             swizzle = true;
+        else if (a == "--min" && i + 1 < argc)
+            min_filter = argv[++i];
+        else if (a == "--texture-size" && i + 1 < argc)
+            tex_size = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--tolerance" && i + 1 < argc)
             tolerance = std::atoi(argv[++i]);
         else
@@ -178,6 +183,11 @@ int main(int argc, char** argv) {
         tolerance = interp ? 1 : 0;
     if (!texture.empty() && texture != "point" && texture != "linear")
         die(1, "--texture point|linear");
+    if (min_filter.empty())
+        min_filter = texture;
+    if (tex_size < 1 || tex_size > 128 || (tex_size & (tex_size - 1)))
+        die(1, "--texture-size: a power of two up to 128");
+    const bool any_point = texture == "point" || min_filter == "point";
     auto vt = shader::rdna::translate_stage(vs, vo);
     if (!vt)
         die(1, "VS translation failed: " + vt.error());
@@ -333,14 +343,17 @@ int main(int argc, char** argv) {
     }
     const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     std::memcpy(&init[kMatrix / 4], identity, 64);
-    // Texture: texel (x, y) = (32x + 16, 32y + 16, 16 (x ^ y), 255 - 8x); T# (table 45) and S#
-    // (table 46) encoded here from the ISA guide's field tables.
+    // Texture (N x N, N = --texture-size): texel (x, y) = (37x + 11y + 16, 5x + 29y + 16,
+    // 16 (x ^ y) + 3x, 255 - (x + 3y) mod 128), each mod 256 (neighbours differ in every
+    // channel); T# (table 45) and S# (table 46) encoded here from the ISA guide's field tables.
+    const uint32_t kTex = tex_size;
     if ((address + kTexels) % 256 != 0)
         die(77, "texel data must be 256-byte aligned");
     for (uint32_t y = 0; y < kTex; ++y)
         for (uint32_t x = 0; x < kTex; ++x)
-            init[kTexels / 4 + y * kTex + x] = (32 * x + 16) | ((32 * y + 16) << 8) |
-                                               ((16 * (x ^ y)) << 16) | ((255 - 8 * x) << 24);
+            init[kTexels / 4 + y * kTex + x] = ((37 * x + 11 * y + 16) & 255) | (((5 * x + 29 * y + 16) & 255) << 8) |
+                                               (((16 * (x ^ y) + 3 * x) & 255) << 16) |
+                                               ((255 - ((x + 3 * y) & 127)) << 24);
     {
         uint32_t* t = &init[kTexTable / 4];
         const uint64_t a8 = (address + kTexels) >> 8;
@@ -352,8 +365,9 @@ int main(int argc, char** argv) {
         t[3] = sel | (9u << 28); // levels 0..0, SW mode 0 (linear), type 2D
         uint32_t* s = &init[(kSampTable + 16 * kSamplerIndex) / 4];
         s[0] = 2u | (2u << 3) | (2u << 6); // ClampLastTexel x, y, z
-        const uint32_t filter = texture == "linear" ? 1u : 0u;
-        s[2] = (filter << 20) | (filter << 22); // mag, min; mip filter none
+        s[1] = 0xf00u << 12;               // min LOD 0, max LOD 15.0 (u4.8)
+        const uint32_t mag = texture == "linear" ? 1u : 0u, min = min_filter == "linear" ? 1u : 0u;
+        s[2] = (mag << 20) | (min << 22); // mip filter none (one level)
     }
     std::memcpy(map, init.data(), kBytes);
     uint32_t push[32] = {};
@@ -716,8 +730,11 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> cpu(kSize * kSize, 0);
     std::vector<bool> ambiguous(kSize * kSize, false);
     size_t ambiguous_count = 0;
+    // Per pixel: coverage and barycentrics I, J (extrapolated outside the triangle, as for
+    // helper invocations).
+    std::vector<bool> covered(kSize * kSize, false);
+    std::vector<float> bi(kSize * kSize), bj(kSize * kSize);
     std::vector<unsigned> pixels;
-    std::vector<float> bi, bj;
     for (uint32_t y = 0; y < kSize; ++y)
         for (uint32_t x = 0; x < kSize; ++x) {
             const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
@@ -726,50 +743,80 @@ int main(int argc, char** argv) {
             const float margin = 1e-3f / std::fabs(area) * 64.0f;
             if (std::fabs(w0) < margin || std::fabs(w1) < margin || std::fabs(w2) < margin)
                 die(1, "a pixel center lies on an edge: change the test triangle");
+            const unsigned at = y * kSize + x;
+            bi[at] = w1; // I: weight of vertex 1, J: of vertex 2 (w = 1: linear = perspective)
+            bj[at] = w2;
             if (w0 > 0 && w1 > 0 && w2 > 0) {
-                pixels.push_back(y * kSize + x);
-                bi.push_back(
-                    w1); // I: weight of vertex 1, J: of vertex 2 (w = 1: linear = perspective)
-                bj.push_back(w2);
-                if (texture == "point") { // texel coordinate of PARAM0.xy near a texel boundary
+                covered[at] = true;
+                pixels.push_back(at);
+                if (any_point) { // texel coordinate of PARAM0.xy near a texel boundary
                     bool near = false;
                     for (unsigned c = 0; c < 2; ++c) {
-                        const float t = (w0 * par[0][c] + w1 * par[1][c] + w2 * par[2][c]) * kTex;
+                        const float t = (w0 * par[0][c] + w1 * par[1][c] + w2 * par[2][c]) * static_cast<float>(kTex);
                         const float fr = t - std::floor(t);
                         near |= fr < 1.0f / 64 || fr > 1.0f - 1.0f / 64;
                     }
                     if (near) {
-                        ambiguous[y * kSize + x] = true;
+                        ambiguous[at] = true;
                         ++ambiguous_count;
                     }
                 }
             }
         }
-    // PS: waves of 32 pixels (the upper half absent, as on the GPU).
-    for (size_t first = 0; first < pixels.size(); first += 32) {
-        const size_t count = std::min<size_t>(32, pixels.size() - first);
+    if (!texture.empty()) { // the LOD the texture sees (affine mapping: one value)
+        auto uv = [&](float px, float py, unsigned c) {
+            const float w1 = edge(2, 0, px, py) / area, w2 = edge(0, 1, px, py) / area;
+            return ((1 - w1 - w2) * par[0][c] + w1 * par[1][c] + w2 * par[2][c]) * static_cast<float>(kTex);
+        };
+        const float dx = std::hypot(uv(17, 16, 0) - uv(16, 16, 0), uv(17, 16, 1) - uv(16, 16, 1));
+        const float dy = std::hypot(uv(16, 17, 0) - uv(16, 16, 0), uv(16, 17, 1) - uv(16, 16, 1));
+        std::printf("texture %ux%u: lambda %.3f (%s filter)\n", kTex, kTex, std::log2(std::fmax(dx, dy)),
+                    std::log2(std::fmax(dx, dy)) <= 0 ? "mag" : "min");
+    }
+    // PS: waves of 8 aligned 2x2 quads (32 lanes, the upper half absent as on the GPU); lane
+    // 4q + k is pixel (2 qx + (k & 1), 2 qy + (k >> 1)); lanes of uncovered pixels are helpers
+    // (EXEC clear). Only quads with a covered pixel run.
+    std::vector<unsigned> quads;
+    for (uint32_t qy = 0; qy < kSize / 2; ++qy)
+        for (uint32_t qx = 0; qx < kSize / 2; ++qx) {
+            bool any = false;
+            for (unsigned k = 0; k < 4; ++k)
+                any |= covered[(2 * qy + (k >> 1)) * kSize + 2 * qx + (k & 1)];
+            if (any)
+                quads.push_back(qy * (kSize / 2) + qx);
+        }
+    for (size_t first = 0; first < quads.size(); first += 8) {
+        const size_t nq = std::min<size_t>(8, quads.size() - first);
+        unsigned lane_pixel[32] = {};
         shader::rdna::Wave w;
         w.lanes = 64;
         for (unsigned i = 0; i < fo.user_sgprs; ++i)
             w.s[i] = push[kPsPush + i];
-        w.s[shader::rdna::op::kExecLo] = count == 32 ? ~0u : ((1u << count) - 1);
-        for (unsigned l = 0; l < count; ++l) {
-            float i = bi[first + l], j = bj[first + l];
-            std::memcpy(&w.v[0][l], &i, 4);
-            std::memcpy(&w.v[1][l], &j, 4);
+        uint32_t exec = 0;
+        for (unsigned q = 0; q < nq; ++q) {
+            const unsigned qx = quads[first + q] % (kSize / 2), qy = quads[first + q] / (kSize / 2);
+            for (unsigned k = 0; k < 4; ++k) {
+                const unsigned l = 4 * q + k, at = (2 * qy + (k >> 1)) * kSize + 2 * qx + (k & 1);
+                lane_pixel[l] = at;
+                if (covered[at])
+                    exec |= 1u << l;
+                std::memcpy(&w.v[0][l], &bi[at], 4);
+                std::memcpy(&w.v[1][l], &bj[at], 4);
+            }
         }
+        w.s[shader::rdna::op::kExecLo] = exec;
         m.attribute = [&](unsigned, unsigned attr, unsigned chan, float p[3]) {
             for (unsigned v = 0; v < 3; ++v)
                 p[v] = param[v][attr][chan];
             return true;
         };
         std::vector<float> rgba(32 * 4, 0.0f);
-        std::vector<bool> killed(32, false);
+        std::vector<bool> killed(32, false), wrote(32, false);
         m.exports = [&](unsigned lane, unsigned target, const uint32_t v[4], unsigned en,
-                        bool compr, bool done, bool vm, bool exec) {
-            if (lane >= count)
+                        bool compr, bool done, bool vm, bool lane_exec) {
+            if (lane >= 4 * nq)
                 return;
-            if (target == 0 && exec) {
+            if (target == 0 && lane_exec) {
                 float c[4];
                 for (unsigned k = 0; k < 4; ++k) {
                     if (compr)
@@ -779,19 +826,20 @@ int main(int argc, char** argv) {
                     if ((en >> k) & 1)
                         rgba[lane * 4 + k] = c[k];
                 }
+                wrote[lane] = true;
             }
-            if (done && vm && !exec)
+            if (done && vm && !lane_exec)
                 killed[lane] = true;
         };
         auto r = shader::rdna::run(ref_ps, w, m);
         if (!r)
             die(1, "PS interpreter: " + r.error().message);
-        for (unsigned l = 0; l < count; ++l)
-            if (!killed[l])
-                cpu[pixels[first + l]] = uint32_t{unorm8(rgba[l * 4])} |
-                                         (uint32_t{unorm8(rgba[l * 4 + 1])} << 8) |
-                                         (uint32_t{unorm8(rgba[l * 4 + 2])} << 16) |
-                                         (uint32_t{unorm8(rgba[l * 4 + 3])} << 24);
+        for (unsigned l = 0; l < 4 * nq; ++l)
+            if (covered[lane_pixel[l]] && !killed[l])
+                cpu[lane_pixel[l]] = uint32_t{unorm8(rgba[l * 4])} |
+                                     (uint32_t{unorm8(rgba[l * 4 + 1])} << 8) |
+                                     (uint32_t{unorm8(rgba[l * 4 + 2])} << 16) |
+                                     (uint32_t{unorm8(rgba[l * 4 + 3])} << 24);
     }
     if (fault) {
         size_t k = pixels.size() / 2;
