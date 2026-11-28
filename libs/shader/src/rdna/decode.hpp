@@ -1,0 +1,92 @@
+// RDNA2 (gfx10.3) instruction decoder: the first stage of the RDNA2 -> SPIR-V frontend.
+//
+// Encodings and field positions: AMD "RDNA 2" Instruction Set Architecture Reference Guide
+// (2020-12-01, gpuopen.com). Opcode names: opcodes.inc, generated from llvm-mc (AMD's AMDGPU
+// backend) by tools/rdna-tables/gen_opcodes.py; llvm-mc is also the test oracle
+// (tests/test_rdna_decode.cpp). Own code (MIT).
+//
+// Scope: every format is framed (its length found, literal / DPP / SDWA / MIMG NSA dwords
+// included) so a program decodes without losing sync; fields are decoded for the formats the
+// translator needs. Unknown opcodes keep their format and length and have name == nullptr.
+#pragma once
+
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace shader::rdna {
+
+enum class Format : uint8_t {
+    sop2,
+    sopk,
+    sop1,
+    sopc,
+    sopp,
+    smem,
+    vop2,
+    vop1,
+    vopc,
+    vop3,
+    vop3p,
+    vintrp,
+    ds,
+    flat,
+    global,
+    scratch,
+    mubuf,
+    mtbuf,
+    mimg,
+    exp
+};
+const char* format_name(Format f);
+
+// Operand codes (9 bits, as in the encodings): 0-105 SGPR, 106/107 VCC_LO/HI, 124 M0, 125 NULL,
+// 126/127 EXEC_LO/HI, 128 zero, 129-192 integers 1..64, 193-208 -1..-16, 240-248 float
+// constants, 250 DPP16, 233 DPP8, 249 SDWA, 251 VCCZ, 252 EXECZ, 253 SCC, 255 literal,
+// 256-511 VGPR 0-255.
+namespace op {
+inline constexpr uint16_t kVccLo = 106, kVccHi = 107, kM0 = 124, kNull = 125, kExecLo = 126,
+                          kExecHi = 127, kZero = 128, kDpp8 = 233, kSdwa = 249, kDpp16 = 250,
+                          kVccz = 251, kExecz = 252, kScc = 253, kLiteral = 255, kVgpr = 256;
+}
+
+struct Inst {
+    uint32_t offset = 0; // bytes from the start of the program
+    Format format{};
+    uint16_t opcode = 0;        // within the format (VOP3: the 10-bit VOP3 opcode)
+    uint8_t dwords = 1;         // total length, extra dwords included
+    const char* name = nullptr; // llvm-mc mnemonic without _e32/_e64; null: unknown opcode
+    uint32_t word[2] = {0, 0};
+    bool has_literal = false;
+    uint32_t literal = 0;
+    bool dpp = false, sdwa = false;
+    uint32_t extra = 0; // the DPP / SDWA dword
+
+    // ALU fields (SOP*, VOP*): sdst/vdst as operand codes (a VGPR destination is 256 + n).
+    uint16_t dst = 0, sdst = 0, src[3] = {0, 0, 0};
+    int32_t simm16 = 0;                            // SOPK / SOPP
+    uint8_t abs = 0, neg = 0, omod = 0, opsel = 0; // VOP3 modifiers (bit per source)
+    bool clamp = false;
+
+    // SMEM: sdata, sbase (SGPR pair index * 2), offset (21-bit signed), soffset (operand or 125)
+    // GLOBAL / FLAT / SCRATCH: vdst, data, addr (VGPR numbers), saddr (operand code, 125 = off),
+    //   offset (12-bit signed); MUBUF / MTBUF: vdata, vaddr, srsrc (SGPR / 4), soffset, offset,
+    //   offen, idxen; MIMG: vdata, vaddr, srsrc, ssamp, dmask, dim.
+    uint16_t sdata = 0, sbase = 0, soffset = 0, vdata = 0, vaddr = 0, saddr = 0, srsrc = 0,
+             ssamp = 0;
+    int32_t mem_offset = 0;
+    bool glc = false, slc = false, dlc = false, offen = false, idxen = false;
+    uint8_t dmask = 0, dim = 0;
+};
+
+struct DecodeError {
+    uint32_t offset;
+    std::string message;
+};
+
+// Decodes the whole program (byte size a multiple of 4).
+std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> words);
+
+} // namespace shader::rdna

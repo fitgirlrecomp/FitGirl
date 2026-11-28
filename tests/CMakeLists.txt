@@ -28,13 +28,14 @@ add_executable(harness_tests
     test_shader_container.cpp
     test_texture_layout.cpp
     test_va_table.cpp
-    test_inflate.cpp)
+    test_inflate.cpp
+    test_rdna_decode.cpp)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PeFixtures.cmake)
 set(HARNESS_PE_WINE "" CACHE FILEPATH "Wine x64 runner for the PE reference runtime tests")
 include(${CMAKE_SOURCE_DIR}/cmake/RuntimeFixtures.cmake)
 
-target_link_libraries(harness_tests PRIVATE harness_common topology_core inspector_core
+target_link_libraries(harness_tests PRIVATE harness_common topology_core inspector_core shader_rdna
                       harness_loader harness_options xmem_headers runtime_common_headers shader_container
                       ${HARNESS_DOCTEST})
 target_compile_definitions(harness_tests PRIVATE
@@ -102,4 +103,13 @@ if(HARNESS_HAVE_DXIL_SPIRV AND HARNESS_SHADER_CORPUS_DIR AND HARNESS_SHADER_CORP
                      $<TARGET_FILE:shader-translate> "${HARNESS_SHADER_CORPUS_DIR}"
                      "${HARNESS_SHADER_CORPUS_EXPECT}" "${CMAKE_CURRENT_BINARY_DIR}/tmp/shader-corpus")
     set_tests_properties(shader_corpus PROPERTIES TIMEOUT 600)
+endif()
+
+# RDNA2 decoder against llvm-mc on the title's code blobs (isa-code-*.bin dumped by a boot
+# through D3D12XS_SHADER_DUMP; outside the repository). Needs llvm-mc-19.
+set(HARNESS_RDNA_CORPUS_DIR "" CACHE PATH "Directory of dumped RDNA2 code blobs (isa-code-*.bin) for rdna_corpus")
+if(HARNESS_RDNA_CORPUS_DIR)
+    add_test(NAME rdna_corpus COMMAND harness_tests "--test-case=rdna decode: title corpus*")
+    set_tests_properties(rdna_corpus PROPERTIES ENVIRONMENT "HARNESS_RDNA_CORPUS_DIR=${HARNESS_RDNA_CORPUS_DIR}"
+                         TIMEOUT 900)
 endif()
