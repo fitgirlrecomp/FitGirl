@@ -26,6 +26,9 @@ struct CommandAllocator {
     // reset and reusable. Reset makes them all reusable (D3D12: only after the GPU is done).
     VkCommandBuffer* buffers;
     uint32_t count, capacity, used;
+    // Console slot 9 (allocator.cpp): the title's memory callback and its context, recorded only.
+    void* memory_callback;
+    void* memory_context;
 };
 void allocator_setup();
 // The next reusable command buffer of `a`, allocating one when none is left. Null on failure.
@@ -58,6 +61,9 @@ struct CommandList {
     VkPipeline compute_pipeline;
     uint64_t root_valid; // bit per root parameter
     alignas(8) uint8_t push[256];
+    // Bound shader-visible descriptor heaps (console slot 32, SetDescriptorHeaps): [0] CBV/SRV/UAV,
+    // [1] sampler; null when none.
+    const void* descriptor_heaps[2];
 };
 void list_setup();
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
@@ -148,6 +154,9 @@ struct HeapSlot {
 };
 // False when the handle is in no live heap or not on a slot boundary.
 bool heap_locate(uint64_t cpu_handle, HeapSlot* out);
+// Type (D3D12_DESCRIPTOR_HEAP_TYPE), count and flags of one of our descriptor heaps; false for
+// anything else (descriptor_heap.cpp).
+bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flags);
 
 // View creation (views.cpp). `caller` is the title's return address, for diagnostics.
 void create_shader_resource_view(const void* resource, const void* desc, uint64_t dest,

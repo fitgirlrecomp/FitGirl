@@ -251,4 +251,14 @@ HRESULT create_descriptor_heap(const void* desc_in, uint32_t increment, const vo
     return kOk;
 }
 
+bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flags) {
+    const auto* h = static_cast<const DescriptorHeap*>(heap);
+    if (h == nullptr || h->header.magic != rt::com::kObjectMagic || h->header.vtable != g_vt_heap)
+        return false;
+    *type = h->desc.type;
+    *count = h->desc.count;
+    *flags = h->desc.flags;
+    return true;
+}
+
 } // namespace d3d

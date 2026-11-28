@@ -94,6 +94,27 @@ VkCommandBuffer allocator_take(CommandAllocator* a) {
     return cb;
 }
 
+// Console allocator slot 9 (fn, context), return ignored by the title (exe+0x1401884fe). The
+// function (exe+0x14555df10) allocates memory of a size (4th argument) and alignment (log2 in
+// the 5th, or the value itself when >= 16) from the title's own heap for the context (7th
+// argument), keeps it at context+0x12798 (freeing the previous block) and returns it: a supplier
+// of command-buffer memory for the console's command allocator (ASSUMED from that code).
+// Command lists here record into Vulkan command buffers, so the callback is recorded and never
+// called; logged so a later dependency on it is visible.
+void allocator_set_memory_callback(CommandAllocator* a, void* fn, void* context) {
+    a->memory_callback = fn;
+    a->memory_context = context;
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 16))
+        Line()
+            .str("d3d12_xs.dll: ID3D12CommandAllocator[9] memory callback recorded (not called)")
+            .kv("allocator", reinterpret_cast<uint64_t>(a))
+            .kv("fn", reinterpret_cast<uint64_t>(fn))
+            .kv("context", reinterpret_cast<uint64_t>(context))
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
+}
+
 void allocator_setup() {
     init_vtable(g_vt_allocator);
     g_vt_allocator[6] = reinterpret_cast<void*>(&object_set_name);
@@ -101,6 +122,7 @@ void allocator_setup() {
     g_vt_allocator[2] = reinterpret_cast<void*>(&allocator_release);
     g_vt_allocator[7] = reinterpret_cast<void*>(&allocator_get_device);
     g_vt_allocator[8] = reinterpret_cast<void*>(&allocator_reset);
+    g_vt_allocator[9] = reinterpret_cast<void*>(&allocator_set_memory_callback);
 }
 
 HRESULT create_command_allocator(uint32_t type, const void* riid, void** out) {
@@ -148,7 +170,9 @@ HRESULT create_command_allocator(uint32_t type, const void* riid, void** out) {
                          nullptr,
                          0,
                          0,
-                         0};
+                         0,
+                         nullptr,
+                         nullptr};
     *out = a;
     return kOk;
 }
