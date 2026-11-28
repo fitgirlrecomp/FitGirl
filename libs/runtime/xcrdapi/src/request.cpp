@@ -1,4 +1,11 @@
 // CPU execution for virtual-address destinations and file or memory sources.
+//
+// Compressed requests (option bit 0: zlib streams) use zlib1.dll's uncompress2 when the DLL is
+// beside the title or in system32, else the built-in decoder (inflate.hpp, own code): the boot
+// has no zlib1.dll, and without a decoder every shaders.rpf read failed with
+// ERROR_NOT_SUPPORTED (boot2-20261128T021816Z-ds2), leaving the graphics pipelines' code
+// unloaded.
+#include "inflate.hpp"
 #include "storage.hpp"
 
 extern "C" {
@@ -62,15 +69,28 @@ Uncompress codec() {
 
 HRESULT inflate(const Request& r, const void* source) {
     auto decode = codec();
-    if (!decode)
-        return kUnsupported;
+    static constinit uint32_t logged = 0;
+    if (__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED) == 0)
+        rt::Line()
+            .str("XCRDAPI.dll: zlib decoder: ")
+            .str(decode ? "zlib1.dll uncompress2" : "built-in (inflate.hpp)")
+            .emit();
     // Separate output also supports overlapping source and destination and avoids publishing
     // partial bytes on a corrupt trailer or declared size mismatch.
     void* output = HeapAlloc(GetProcessHeap(), 0, r.destination_size);
     if (!output)
         return kOutOfMemory;
     unsigned long consumed = r.source_size, produced = r.destination_size;
-    const int rc = decode(output, &produced, source, &consumed);
+    int rc = 0;
+    if (decode) {
+        rc = decode(output, &produced, source, &consumed);
+    } else {
+        const auto z = zinflate::zlib_decompress(static_cast<const uint8_t*>(source), r.source_size,
+                                                 static_cast<uint8_t*>(output), r.destination_size);
+        rc = z.status == zinflate::Status::ok ? 0 : -3 /* Z_DATA_ERROR */;
+        produced = static_cast<unsigned long>(z.produced);
+        consumed = static_cast<unsigned long>(z.consumed);
+    }
     const bool valid = rc == 0 && consumed == r.source_size && produced == r.destination_size;
     if (valid)
         RtlMoveMemory(r.destination, output, produced);
@@ -80,8 +100,13 @@ HRESULT inflate(const Request& r, const void* source) {
 } // namespace
 
 HRESULT execute(const Request& r, bool memory_queue) {
-    if (r.options & ~(kMemory | 1))
+    if (r.options & ~(kMemory | 1)) {
+        rt::Line()
+            .str("XCRDAPI.dll: request options not supported")
+            .kv("options", r.options)
+            .emit();
         return kUnsupported;
+    }
     if (!r.source || !r.destination || bool(r.options & kMemory) != memory_queue ||
         r.intermediate_size || !r.source_size)
         return kInvalidArg;

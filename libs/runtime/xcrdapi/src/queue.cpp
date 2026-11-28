@@ -161,6 +161,11 @@ rt::DWORD worker(void* arg) {
                     .kv("hr", static_cast<uint32_t>(hr))
                     .kv("source_size", c.read.source_size)
                     .kv("destination_size", c.read.destination_size)
+                    .kv("options", c.read.options)
+                    .kv(q->memory_source ? "source" : "file",
+                        reinterpret_cast<uint64_t>(c.read.source))
+                    .kv("offset", c.read.offset)
+                    .kv("destination", reinterpret_cast<uint64_t>(c.read.destination))
                     .emit();
             }
         }
