@@ -26,6 +26,12 @@
 // Return: D3D12_RESOURCE_ALLOCATION_INFO (16 bytes) through the hidden pointer in rcx, `this` in
 // rdx; visibleMask, count, descs follow. An invalid desc gives SizeInBytes = UINT64_MAX, as
 // D3D12 does.
+//
+// Console slot 108 = GetResourceAllocationInfo1 (ASSUMED from the call, exe+0x140abfe07: the same
+// return convention, mask 1, count 1, descs, then an infos1 pointer, and the same small-resource
+// check on Alignment == 4096 and the 4 GiB assert as for slot 25). infos1, when not null,
+// receives per resource D3D12_RESOURCE_ALLOCATION_INFO1 {Offset, Alignment, SizeInBytes}, with
+// the offsets of the same 64 KiB-aligned packing the total uses.
 #include <rt/diag.hpp>
 
 #include <rt/resource_size.hpp>
@@ -60,7 +66,11 @@ uint64_t resource_bound_bytes(const ResourceDesc& desc) {
 }
 
 void* get_resource_allocation_info(void* ret, uint32_t visible_mask, uint32_t count,
-                                   const ResourceDesc* descs, void* caller) {
+                                   const ResourceDesc* descs, void* caller, void* infos1_out) {
+    struct Info1 {
+        uint64_t offset, alignment, size;
+    };
+    auto* infos1 = static_cast<Info1*>(infos1_out);
     auto* out = static_cast<AllocationInfo*>(ret);
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
@@ -78,12 +88,16 @@ void* get_resource_allocation_info(void* ret, uint32_t visible_mask, uint32_t co
                      descs[i].format, descs[i].dimension, descs[i].width, descs[i].height);
         }
         invalid = b == 0;
-        total = align_up(total, k64K) + b;
+        const uint64_t offset = align_up(total, k64K);
+        if (infos1 != nullptr)
+            infos1[i] = invalid ? Info1{~0ull, 0, ~0ull} : Info1{offset, k64K, b};
+        total = offset + b;
     }
     *out = invalid ? AllocationInfo{~0ull, 0} : AllocationInfo{total, k64K};
     if (rt::should_log(n, 32)) {
         Line l;
-        l.str("d3d12_xs.dll: GetResourceAllocationInfo #")
+        l.str(infos1 != nullptr ? "d3d12_xs.dll: GetResourceAllocationInfo1 #"
+                                : "d3d12_xs.dll: GetResourceAllocationInfo #")
             .dec(n)
             .kv("mask", visible_mask)
             .kv("count", count);

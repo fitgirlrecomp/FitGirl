@@ -140,6 +140,7 @@ bool create() {
         VkPhysicalDeviceProperties p{};
         get_props(b.physical, &p);
         b.max_push_constants = p.limits.maxPushConstantsSize;
+        b.timestamp_period = p.limits.timestampPeriod;
     }
 
     VkQueueFamilyProperties families[32];
@@ -150,6 +151,7 @@ bool create() {
         const VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
         if ((families[i].queueFlags & need) == need) {
             b.queue_family = i;
+            b.timestamp_valid_bits = families[i].timestampValidBits;
             found = true;
         }
     }

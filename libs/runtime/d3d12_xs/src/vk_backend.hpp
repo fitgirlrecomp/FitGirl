@@ -67,6 +67,8 @@ struct Backend {
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkGetBufferDeviceAddress buffer_device_address_of = nullptr;
     uint32_t max_push_constants = 0; // VkPhysicalDeviceLimits::maxPushConstantsSize
+    float timestamp_period = 0;      // ... ::timestampPeriod (ns per tick; 0: none)
+    uint32_t timestamp_valid_bits = 0; // of the queue family used
     PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
 };
 

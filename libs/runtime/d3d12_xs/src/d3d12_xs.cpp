@@ -332,6 +332,15 @@ void* device_allocation_info(void* ret, const Object* self, uint32_t visible_mas
                                              __builtin_return_address(0));
 }
 
+// Slot 108: GetResourceAllocationInfo1 (ASSUMED from the call shape; allocation.cpp): slot 25's
+// arguments, then D3D12_RESOURCE_ALLOCATION_INFO1* (may be null).
+void* device_allocation_info1(void* ret, const Object* self, uint32_t visible_mask, uint32_t count,
+                              const d3d::ResourceDesc* descs, void* infos1) {
+    (void)self;
+    return d3d::get_resource_allocation_info(ret, visible_mask, count, descs,
+                                             __builtin_return_address(0), infos1);
+}
+
 // Console slot 127: committed resource, CreateCommittedResource3 argument shape (resource.cpp).
 HRESULT device_committed_resource(const Object* self, const uint32_t* heap_properties,
                                   uint32_t heap_flags, const d3d::ResourceDesc* desc,
@@ -403,10 +412,92 @@ HRESULT device_create_command_signature(const Object* self, const void* desc,
                                          __builtin_return_address(0));
 }
 
+struct MemoryInfo { // MEMORY_BASIC_INFORMATION
+    void* base;
+    void* allocation_base;
+    rt::DWORD allocation_protect;
+    uint16_t partition;
+    size_t region_size;
+    rt::DWORD state, protect, type;
+};
+extern "C" __declspec(dllimport) size_t VirtualQuery(const void*, MemoryInfo*, size_t);
+
+// True when [address, address + bytes) is committed, readable memory (one region).
+bool readable(uint64_t address, uint64_t bytes) {
+    MemoryInfo m{};
+    if (address < 0x10000 ||
+        VirtualQuery(reinterpret_cast<const void*>(address), &m, sizeof m) == 0)
+        return false;
+    const uint64_t end = reinterpret_cast<uint64_t>(m.base) + m.region_size;
+    return m.state == 0x1000 && (m.protect & 0x101) == 0 && m.protect != 0 &&
+           address + bytes <= end;
+}
+
+// Investigation probe for an unknown (desc, riid, out) creation slot: the first caller dumps
+// 0x100 bytes of the desc and every {pointer, size} pair at even qword offsets 1, 3, ... that
+// points at readable memory (blobs to D3D12XS_SHADER_DUMP as probe<slot>-<hash>.bin), then
+// stops through the slot diagnostic; concurrent callers wait so the dump is complete.
+[[maybe_unused]] [[noreturn]] void probe_desc_slot(unsigned slot, const char* kind,
+                                                   const void* desc, const void* riid, void** out,
+                                                   void* caller) {
+    static constinit uint32_t first = 0;
+    if (__atomic_exchange_n(&first, 1, __ATOMIC_ACQ_REL) != 0)
+        for (;;)
+            Sleep(1000);
+    Line()
+        .str("d3d12_xs.dll: ID3D12Device(x)[")
+        .dec(slot)
+        .str("] PROBE desc=")
+        .hex(reinterpret_cast<uint64_t>(desc))
+        .str(" riid=")
+        .guid(riid)
+        .kv("out", reinterpret_cast<uint64_t>(out))
+        .kv("caller", reinterpret_cast<uint64_t>(caller))
+        .emit();
+    if (desc != nullptr && readable(reinterpret_cast<uint64_t>(desc), 0x100)) {
+        dump(kind, desc, 0x100);
+        const uint64_t* q = static_cast<const uint64_t*>(desc);
+        for (unsigned k = 0; k < 15; ++k) {
+            const uint64_t at = q[1 + 2 * k], bytes = q[2 + 2 * k];
+            if (bytes == 0 || bytes > (1u << 20) || !readable(at, bytes))
+                continue;
+            const uint64_t hash = d3d::dump_blob(kind, reinterpret_cast<const void*>(at), bytes);
+            Line()
+                .str("d3d12_xs.dll: ")
+                .str(kind)
+                .str(" pair ")
+                .dec(k)
+                .kv("at", at)
+                .kv("bytes", bytes)
+                .kv("hash", hash)
+                .emit();
+        }
+        for (unsigned k = 0; k < 32; ++k)
+            if (readable(q[k], 0x40) && q[k] >= 0x100000000ull && q[k] < 0x6f0000000000ull)
+                Line()
+                    .str("d3d12_xs.dll: ")
+                    .str(kind)
+                    .str(" qword ")
+                    .dec(k)
+                    .str(" -> readable ")
+                    .hex(q[k])
+                    .emit();
+    }
+    rt::stub("d3d12_xs.dll", "ID3D12Device(x) creation slot (probe)", caller, slot,
+             reinterpret_cast<uint64_t>(desc), reinterpret_cast<uint64_t>(riid),
+             reinterpret_cast<uint64_t>(out));
+}
+
+// Console slot 57: graphics pipeline from precompiled RDNA2 code (desc, riid, out) (pipeline.cpp).
+HRESULT device_isa_graphics_pipeline(const Object*, const void* desc, const void* riid,
+                                     void** out) {
+    return d3d::create_isa_pipeline(desc, riid, out, __builtin_return_address(0), true);
+}
+
 // Console slot 67: compute pipeline from precompiled RDNA2 code (desc, riid, out) (pipeline.cpp).
 HRESULT device_isa_pipeline(const Object* self, const void* desc, const void* riid, void** out) {
     (void)self;
-    return d3d::create_isa_pipeline(desc, riid, out, __builtin_return_address(0));
+    return d3d::create_isa_pipeline(desc, riid, out, __builtin_return_address(0), false);
 }
 
 // Console slot 86: pipeline state stream (desc, riid, out) (pipeline.cpp).
@@ -481,6 +572,7 @@ void setup() {
     g_vt_device[21] = reinterpret_cast<void*>(&device_create_dsv);
     g_vt_device[70] = reinterpret_cast<void*>(&device_create_srv_at_address);
     g_vt_device[25] = reinterpret_cast<void*>(&device_allocation_info);
+    g_vt_device[108] = reinterpret_cast<void*>(&device_allocation_info1);
     g_vt_device[127] = reinterpret_cast<void*>(&device_committed_resource);
     g_vt_device[16] = reinterpret_cast<void*>(&device_create_root_signature);
     g_vt_device[62] = reinterpret_cast<void*>(&device_compute_pipeline_x);
@@ -492,6 +584,7 @@ void setup() {
     g_vt_device[74] = reinterpret_cast<void*>(&device_register_memory_pool);
     g_vt_device[86] = reinterpret_cast<void*>(&device_pipeline_from_stream);
     g_vt_device[67] = reinterpret_cast<void*>(&device_isa_pipeline);
+    g_vt_device[57] = reinterpret_cast<void*>(&device_isa_graphics_pipeline);
     d3d::heap_setup();
     d3d::resource_setup();
     g_vt_device[78] = reinterpret_cast<void*>(&set_frame_interval);

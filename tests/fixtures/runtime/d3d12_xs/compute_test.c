@@ -253,6 +253,22 @@ void start(void) {
         pass &= ok("c2b slot 67 ISA pipeline kept; missing blob refused; Release frees",
                    made && refused && ((refcount_fn)isa->vtable[2])(isa) == 0);
     }
+    { /* c2c: console slot 57 (precompiled RDNA2 graphics pipeline): two stages, then a null code
+         pointer; a desc without stages is refused. */
+        static unsigned char a[0x184], b[0xbc], ps[0x200], psm[0xd0], vs[0x200], vsm[0xb0];
+        unsigned long long d57[16] = {(unsigned long long)c.rs, (unsigned long long)a, sizeof a,
+                                      (unsigned long long)b, sizeof b, (unsigned long long)ps, sizeof ps,
+                                      (unsigned long long)psm, sizeof psm, (unsigned long long)vs, sizeof vs,
+                                      (unsigned long long)vsm, sizeof vsm, 0, 0, 0};
+        typedef int (*slot57_fn)(object*, const void*, const void*, void**);
+        object* g = 0;
+        const int made = ((slot57_fn)dev->vtable[57])(dev, d57, pso_iid, (void**)&g) == 0 && g;
+        d57[5] = 0;
+        object* none = (object*)1;
+        const int refused = ((slot57_fn)dev->vtable[57])(dev, d57, pso_iid, (void**)&none) == (int)0x80070057 && !none;
+        pass &= ok("c2c slot 57 ISA graphics pipeline kept; no stage refused; Release frees",
+                   made && refused && ((refcount_fn)g->vtable[2])(g) == 0);
+    }
     queue_desc qd = {0, 0, 0, 1};
     unsigned ldesc[4] = {0, 2, 1, 0};
     const int setup =
@@ -261,6 +277,11 @@ void start(void) {
         ((int (*)(object*, unsigned, const void*, void**))dev->vtable[9])(dev, 0, allocator_iid, (void**)&c.al) == 0 &&
         ((int (*)(object*, const void*, object*, void*, const void*, void**))dev->vtable[73])(dev, ldesc, c.al, 0, list_iid, (void**)&c.l) == 0;
     pass &= ok("c3 queue, fence, allocator, list", setup);
+    if (setup) { /* c3b: console queue slot 18 = GetTimestampFrequency(UINT64*) */
+        unsigned long long hz = 0;
+        pass &= ok("c3b queue timestamp frequency (slot 18) non-zero",
+                   ((int (*)(object*, unsigned long long*))c.q->vtable[18])(c.q, &hz) == 0 && hz >= 1000000);
+    }
     if (!setup || !c.pso || !c.rs) finish(1, 0);
     pass &= is_va ? va(&c, control) : prefix(&c, control);
     ((refcount_fn)c.l->vtable[2])(c.l);
