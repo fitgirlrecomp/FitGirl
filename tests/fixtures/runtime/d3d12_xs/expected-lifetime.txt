@@ -1,0 +1,14 @@
+allocator reset rejects an active recording observed=1 expected=1 ok
+recorded copy closes observed=1 expected=1 ok
+recording retains source after caller release observed=1 expected=1 ok
+queue waits for CPU gate observed=1 expected=1 ok
+allocator reset rejects pending GPU work observed=1 expected=1 ok
+list resets immediately while old GPU work is pending observed=1 expected=1 ok
+new empty recording closes observed=1 expected=1 ok
+list releases before pending submission finishes observed=1 expected=1 ok
+old allocator retained by submission observed=1 expected=1 ok
+completion signal queued observed=1 expected=1 ok
+CPU gate signaled observed=1 expected=1 ok
+GPU copy survives caller releases and list reset observed=1 expected=1 ok
+completed submission reclaims owned source memory observed=1 expected=1 ok
+result PASS

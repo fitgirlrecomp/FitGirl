@@ -9,8 +9,8 @@
 // and writes the title's memory with no copy. E3b measured about 6 GiB/s and an import cost of
 // about 100 ms per GiB for this path: correct, but slow for resources the GPU reads often;
 // promoting those to device-local copies is future work. Textures are not backed yet.
-// Known gap: Release destroys the Vulkan objects at once (no deferred destruction for work
-// still in flight).
+// Recording/submission owners retain buffers used through supported command paths. Raw guest
+// addresses embedded in shader memory still require allocation ownership.
 //
 // Slots (public ID3D12Resource; IUnknown 0-2, ID3D12Object 3-6, ID3D12DeviceChild 7):
 //    7 GetDevice   8 Map(subresource, readRange, void** data) -> the address (+ nothing: the
@@ -22,6 +22,7 @@
 #include <rt/va_table.hpp>
 
 #include "objects.hpp"
+#include "recording.hpp"
 #include "vk_backend.hpp"
 
 extern "C" {
@@ -443,7 +444,9 @@ bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset) {
     return true;
 }
 
-bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device) {
+bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* ownership) {
+    if (!bytes || va > UINT64_MAX - bytes)
+        return false;
     AcquireSRWLockExclusive(&g_import_lock);
     bool ok = false;
     if (va_ready()) {
@@ -463,11 +466,19 @@ bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device) {
                 ok = true;
             }
     }
+    if (ok && ownership) {
+        for (Resource* r : g_live)
+            if (r && r->import_bytes && r->import_start < va + bytes &&
+                va < r->import_start + r->import_bytes)
+                ok = recording_hold(ownership, r) && ok;
+    }
     ReleaseSRWLockExclusive(&g_import_lock);
     return ok;
 }
 
-bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset) {
+bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Recording* ownership) {
+    if (!bytes || va > UINT64_MAX - bytes)
+        return false;
     AcquireSRWLockExclusive(&g_import_lock);
     bool ok = false;
     for (Resource* r : g_live) // import on demand, as va_to_device
@@ -479,7 +490,7 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
             va >= r->import_start && va + bytes <= r->import_start + r->import_bytes) {
             *buffer = r->vk_buffer;
             *offset = va - r->import_start;
-            ok = true;
+            ok = !ownership || recording_hold(ownership, r);
         }
     ReleaseSRWLockExclusive(&g_import_lock);
     return ok;

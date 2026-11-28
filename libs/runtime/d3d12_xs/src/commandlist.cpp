@@ -20,6 +20,7 @@
 #include <rt/guid.hpp>
 
 #include "objects.hpp"
+#include "recording.hpp"
 #include "stats.hpp"
 #include "vk_backend.hpp"
 
@@ -59,6 +60,9 @@ uint32_t list_release(CommandList* l) {
     if (left == 0) {
         // The command buffer belongs to the allocator's pool and goes with it; a list released
         // while its work is in flight must not free it here.
+        if (l->recording)
+            --l->allocator->recording_count;
+        recording_release(l->ownership);
         HeapFree(GetProcessHeap(), 0, l);
     }
     return left;
@@ -121,7 +125,8 @@ HRESULT list_close(CommandList* l) {
     stats::add(stats::kFullBarriers);
     const VkResult r = b.end_command_buffer(l->cb);
     l->recording = false;
-    if (r != VK_SUCCESS) {
+    --l->allocator->recording_count;
+    if (r != VK_SUCCESS || !l->ownership->valid) {
         Line()
             .str("d3d12_xs.dll: vkEndCommandBuffer")
             .kv("VkResult", static_cast<uint32_t>(r))
@@ -169,9 +174,12 @@ void list_sync_132(CommandList* l, uint64_t a, uint64_t b, uint64_t c, uint64_t 
 bool begin(CommandList* l) {
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    if (vkb::get().begin_command_buffer(l->cb, &bi) != VK_SUCCESS)
+    if (vkb::get().begin_command_buffer(l->cb, &bi) != VK_SUCCESS) {
+        l->ownership->valid = false;
         return false;
+    }
     l->recording = true;
+    ++l->allocator->recording_count;
     return true;
 }
 
@@ -182,7 +190,7 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
     static constinit uint64_t calls = 0;
     log_call(&l->meta, 10, "Reset", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(allocator), reinterpret_cast<uint64_t>(pso));
-    if (allocator == nullptr)
+    if (allocator == nullptr || allocator->recording_count)
         return kInvalidArg;
     if (l->recording) {
         Line()
@@ -194,6 +202,11 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
     const VkCommandBuffer cb = allocator_take(allocator);
     if (cb == VK_NULL_HANDLE)
         return kOutOfMemory;
+    Recording* ownership = recording_create(allocator);
+    if (!ownership)
+        return kOutOfMemory;
+    recording_release(l->ownership);
+    l->ownership = ownership;
     l->allocator = allocator;
     l->cb = cb;
     reset_compute_state(l);
@@ -227,6 +240,8 @@ void list_set_descriptor_heaps(CommandList* l, uint32_t count, void* const* heap
         Line().str("d3d12_xs.dll: SetDescriptorHeaps refused: ").str(bad).kv("count", count).emit();
         return;
     }
+    if (!recording_hold(l->ownership, bound[0]) || !recording_hold(l->ownership, bound[1]))
+        return;
     l->descriptor_heaps[0] = bound[0];
     l->descriptor_heaps[1] = bound[1];
 }
@@ -249,7 +264,7 @@ void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint64_t
             .emit();
     VkBuffer buffer = VK_NULL_HANDLE;
     uint64_t offset = 0;
-    if (!l->recording || (address & 3) != 0 || !va_to_buffer(address, 4, &buffer, &offset)) {
+    if (!l->recording || (address & 3) != 0 || !va_to_buffer(address, 4, &buffer, &offset, l->ownership)) {
         if (rt::should_log(rt::bump(&missed), 16))
             Line()
                 .str("d3d12_xs.dll: list slot 71: value NOT written (closed list, unaligned, or no "
@@ -308,6 +323,8 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
             .emit();
         return;
     }
+    if (!recording_hold(l->ownership, src) || !recording_hold(l->ownership, dst))
+        return;
     VkBufferCopy c{os + src_offset, od + dst_offset, bytes};
     vkb::get().cmd_copy_buffer(l->cb, vs, vd, 1, &c);
 }
@@ -342,6 +359,8 @@ void list_set_compute_root_signature(CommandList* l, const void* rs) {
     log_call(&l->meta, 33, "SetComputeRootSignature", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(rs));
     l->compute_root = root_signature_layout(rs);
+    if (l->compute_root)
+        recording_hold(l->ownership, rs);
     l->root_valid = 0;
     __builtin_memset(l->push, 0, sizeof l->push);
     if (l->compute_root == nullptr && rs != nullptr)
@@ -359,7 +378,10 @@ void list_set_pipeline_state(CommandList* l, const void* pso) {
     VkPipeline p = VK_NULL_HANDLE;
     const RootLayout* root = nullptr;
     l->compute_pso = pso;
-    l->compute_pipeline = compute_pipeline_info(pso, &p, &root) ? p : VK_NULL_HANDLE;
+    const bool known = compute_pipeline_info(pso, &p, &root);
+    l->compute_pipeline = known ? p : VK_NULL_HANDLE;
+    if (known)
+        recording_hold(l->ownership, pso);
 }
 
 const RootParam* root_param(CommandList* l, uint32_t index, uint32_t want_type, const char* what) {
@@ -404,7 +426,7 @@ void set_root_descriptor(CommandList* l, uint32_t index, uint64_t va, uint32_t t
     uint64_t device = 0;
     // The view's size is unknown here (root descriptors carry none): one dword must translate,
     // and the rest of the buffer lies in the same import (resources are imported whole).
-    const bool ok = va != 0 && va_to_device(va, 4, &device);
+    const bool ok = va != 0 && va_to_device(va, 4, &device, l->ownership);
     __builtin_memcpy(l->push + p->push_offset, &device, 8);
     l->root_valid =
         ok ? l->root_valid | (uint64_t{1} << index) : l->root_valid & ~(uint64_t{1} << index);
@@ -532,7 +554,7 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
                  reinterpret_cast<uint64_t>(desc), reinterpret_cast<uint64_t>(allocator),
                  reinterpret_cast<uint64_t>(pso), reinterpret_cast<uint64_t>(riid));
     }
-    if (allocator == nullptr || desc == nullptr)
+    if (allocator == nullptr || desc == nullptr || allocator->recording_count)
         return kInvalidArg;
     if (pso != nullptr)
         rt::stub("d3d12_xs.dll", "ID3D12Device::CreateCommandList(initial pipeline state)", caller,
@@ -558,6 +580,12 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
 
         return kOutOfMemory;
     }
+    l->ownership = recording_create(allocator);
+    if (!l->ownership) {
+        b.end_command_buffer(cb);
+        HeapFree(GetProcessHeap(), 0, l);
+        return kOutOfMemory;
+    }
     l->vtable = g_vt_list;
     l->meta = Object{g_vt_list, "d3d12_xs.dll", "console-command-list", &kListIid};
     l->allocator = allocator;
@@ -566,6 +594,7 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
     l->type = allocator->type;
     l->refs = 1;
     l->recording = true;
+    ++allocator->recording_count;
     stats::add(stats::kListsCreated);
     static constinit uint64_t created = 0;
     if (rt::should_log(rt::bump(&created), 32))

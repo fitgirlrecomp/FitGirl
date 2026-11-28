@@ -571,3 +571,29 @@ set_tests_properties(wine_xg_com_ownership PROPERTIES SKIP_RETURN_CODE 77 RESOUR
 if(HARNESS_PE_WINE)
     set_tests_properties(wine_xg_com_ownership PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+
+# Pending GPU lifetime regression, using only synthetic buffers and CPU-gated execution.
+set(_life_out "${_rt_out}/d3d12_xs-lifetime")
+add_custom_command(
+    OUTPUT "${_life_out}/lifetime_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_life_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_life_out}/d3d12_xs.dll"
+    COMMAND ${_rt_cc} -o "${_life_out}/lifetime_test.exe"
+            "${_rt_src}/d3d12_xs/lifetime_test.c" "${_rt_out}/kernel32.lib"
+            -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/lifetime_test.c" "${_rt_src}/tls/common.h"
+            "${_d3_dll}" "${_rt_out}/kernel32.lib"
+    VERBATIM)
+add_custom_target(d3d12_xs_lifetime_fixture ALL DEPENDS "${_life_out}/lifetime_test.exe")
+add_dependencies(d3d12_xs_lifetime_fixture d3d12_xs_dll)
+add_test(NAME wine_d3d12_xs_lifetime
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0
+                 "${_rt_src}/d3d12_xs/expected-lifetime.txt" "${_life_out}/lifetime_test.exe")
+add_test(NAME wine_d3d12_xs_lifetime_validation
+         COMMAND "${_vkval}" "${_wine_prefix}" clean "${_life_out}/lifetime_test.exe")
+set_tests_properties(wine_d3d12_xs_lifetime wine_d3d12_xs_lifetime_validation PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_d3d12_xs_lifetime wine_d3d12_xs_lifetime_validation PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
