@@ -21,6 +21,10 @@ static const Guid factory_id = {
     0x62959d11, 0xd45f, 0x4884, {0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae}};
 static const Guid queue_id = {
     0xa3f6649a, 0x8c2c, 0x4b3a, {0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc}};
+/* The queue IID the title passes to CreateQueue1 (exe 0x1462fc7f8); regression for
+   boot2-20261128T015612Z-dbgout1 (E_NOINTERFACE, then the title's int3). */
+static const Guid title_queue_id = {
+    0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
 static const Guid status_id = {
     0xcd66d752, 0x2786, 0x44f7, {0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b}};
 static const Guid file_id = {
@@ -142,6 +146,19 @@ void start(void) {
     pass &=
         ok("invalid queue capacity", create(factory, &desc, &queue_id, &bad) == INVALID && !bad);
     desc.capacity = 128;
+    {
+        typedef int (*Query)(Obj*, const Guid*, Obj**);
+        Obj *t = 0, *other = 0;
+        desc.options = 1; /* the title's descriptor: options 1 */
+        const int made = create(factory, &desc, &title_queue_id, &t) == 0 && t;
+        pass &= ok("title queue IID accepted by CreateQueue1", made);
+        if (made) {
+            pass &= ok("title queue answers the emulation queue IID",
+                       METHOD(t, 0, Query)(t, &queue_id, &other) == 0 && other == t);
+            pass &= ok("queried queue reference counted", release(t) == 1 && release(other) == 0);
+        }
+        desc.options = 0;
+    }
     if (create(factory, &desc, &queue_id, &q) ||
         METHOD(factory, 5, CreateStatus)(factory, 2, 0, &status_id, &s))
         finish(0, 0);
