@@ -22,6 +22,7 @@
 #include <rt/va_table.hpp>
 
 #include "objects.hpp"
+#include "../include/xruntime_memory.h"
 #include "recording.hpp"
 #include "vk_backend.hpp"
 
@@ -75,6 +76,10 @@ struct OwnedBlock {
     uint64_t address;
     bool title_heap;
 };
+struct BorrowedOwner {
+    BorrowedOwner* next;
+    Object* identity;
+};
 struct Allocation {
     Object header;
     uint32_t refs;
@@ -84,6 +89,7 @@ struct Allocation {
     VkDeviceMemory memory;
     bool in_table;
     OwnedBlock* owners;
+    BorrowedOwner* borrowers;
 };
 constinit void* g_vt_allocation[kSlots] = {};
 constinit Allocation* g_allocations = nullptr;
@@ -448,6 +454,7 @@ bool import_range(Resource* r, uint64_t align) {
                    buffer,
                    memory,
                    false,
+                   nullptr,
                    nullptr};
     if (!add_owner(allocation, r)) {
         b.destroy_buffer(b.device, buffer, nullptr);
@@ -505,6 +512,13 @@ uint32_t allocation_release(Allocation* a) {
                 VirtualFree(reinterpret_cast<void*>(block->address), 0, 0x8000);
             HeapFree(GetProcessHeap(), 0, block);
         }
+        while (a->borrowers) {
+            BorrowedOwner* node = a->borrowers;
+            a->borrowers = node->next;
+            using Release = uint32_t (*)(Object*);
+            reinterpret_cast<Release>(node->identity->vtable[2])(node->identity);
+            HeapFree(GetProcessHeap(), 0, node);
+        }
         HeapFree(GetProcessHeap(), 0, a);
     }
     return left;
@@ -558,6 +572,71 @@ uint64_t resource_gpu_address(Resource* r) {
 }
 
 } // namespace
+
+extern "C" int32_t XRuntimeGetBufferAllocation(void* resource, XrmAllocationInfo* info) {
+    if (!info || info->size != sizeof(*info)) return kInvalidArg;
+    *info = {sizeof(*info), 0, 0, 0, 0};
+    VkBuffer buffer{};
+    uint64_t offset = 0;
+    if (!resource_vk_buffer(resource, &buffer, &offset))
+        return kInvalidArg;
+    auto* r = static_cast<Resource*>(resource);
+    AcquireSRWLockExclusive(&g_import_lock);
+    const Allocation* a = r->allocation;
+    *info = {sizeof(*info),
+             (a->owners ? 1u : 0u) | (a->borrowers ? 2u : 0u) | (a->in_table ? 4u : 0u), a->start,
+             a->bytes, a->device};
+    ReleaseSRWLockExclusive(&g_import_lock);
+    return kOk;
+}
+extern "C" int32_t XRuntimeAttachAllocationOwner(void* resource, void* owner) {
+    auto* source = static_cast<Object*>(owner);
+    if (!source || !source->vtable || !source->vtable[0] || owner == resource)
+        return kInvalidArg;
+    // Never permit our resource/allocation to own itself indirectly through another alias.
+    if (source->vtable == g_vt_resource || source->vtable == g_vt_allocation)
+        return kInvalidArg;
+    VkBuffer buffer{};
+    uint64_t offset = 0;
+    if (!resource_vk_buffer(resource, &buffer, &offset))
+        return kInvalidArg;
+    auto* node = static_cast<BorrowedOwner*>(HeapAlloc(GetProcessHeap(), 0, sizeof(BorrowedOwner)));
+    if (!node)
+        return kOutOfMemory;
+    Object* identity = nullptr;
+    using Query = HRESULT (*)(Object*, const void*, void**);
+    const HRESULT hr = reinterpret_cast<Query>(source->vtable[0])(
+        source, &rt::kIUnknown, reinterpret_cast<void**>(&identity));
+    if (hr != kOk || !identity) {
+        HeapFree(GetProcessHeap(), 0, node);
+        return kInvalidArg;
+    }
+    bool attached = false;
+    HRESULT result = kInvalidArg;
+    if (identity->vtable != g_vt_resource && identity->vtable != g_vt_allocation) {
+        AcquireSRWLockExclusive(&g_import_lock);
+        auto* a = static_cast<Resource*>(resource)->allocation;
+        if (!a->owners) {
+            bool duplicate = false;
+            for (auto* n = a->borrowers; n; n = n->next)
+                duplicate |= n->identity == identity;
+            if (!duplicate) {
+                *node = {a->borrowers, identity};
+                a->borrowers = node;
+                attached = true;
+            }
+            result = kOk;
+        }
+        ReleaseSRWLockExclusive(&g_import_lock);
+    }
+    // Foreign QueryInterface/Release can reenter this runtime. Neither runs under the lock.
+    if (!attached) {
+        using Release = uint32_t (*)(Object*);
+        reinterpret_cast<Release>(identity->vtable[2])(identity);
+        HeapFree(GetProcessHeap(), 0, node);
+    }
+    return result;
+}
 
 bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset) {
     auto* r = static_cast<Resource*>(resource);

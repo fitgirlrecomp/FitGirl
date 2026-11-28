@@ -752,3 +752,24 @@ if(HARNESS_GLSLANG AND HARNESS_SPIRV_VAL)
     set_tests_properties(wine_d3d12_xs_graphics_validation PROPERTIES SKIP_RETURN_CODE 77
         RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+
+# An external IUnknown owner supplies borrowed mapping lifetime through GPU retirement.
+set(_owner_out "${_rt_out}/d3d12_xs-owner")
+add_custom_command(OUTPUT "${_owner_out}/owner_test.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_owner_out}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_owner_out}/d3d12_xs.dll"
+    COMMAND ${_rt_cc} -DALLOCATION_OWNER -I "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include"
+            -o "${_owner_out}/owner_test.exe" "${_rt_src}/d3d12_xs/allocation_test.c"
+            "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_rt_src}/d3d12_xs/allocation_test.c" "${_rt_src}/tls/common.h"
+            "${CMAKE_SOURCE_DIR}/libs/runtime/d3d12_xs/include/xruntime_memory.h"
+            "${_rt_out}/kernel32.lib" "${_d3_dll}" VERBATIM)
+add_custom_target(d3d12_xs_owner_fixture ALL DEPENDS "${_owner_out}/owner_test.exe")
+add_dependencies(d3d12_xs_owner_fixture d3d12_xs_dll)
+add_test(NAME wine_d3d12_xs_allocation_owner COMMAND "${_run_wine}" "${_wine_prefix}" 0
+    "${_rt_src}/d3d12_xs/expected-owner.txt" "${_owner_out}/owner_test.exe")
+add_test(NAME wine_d3d12_xs_allocation_owner_validation COMMAND "${_vkval}" "${_wine_prefix}"
+    clean "${_owner_out}/owner_test.exe")
+set_tests_properties(wine_d3d12_xs_allocation_owner wine_d3d12_xs_allocation_owner_validation
+    PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120
+    ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
