@@ -2,6 +2,8 @@ stream rejects swapped shader stages observed=1 expected=1 ok
 stream rejects truncated public state observed=1 expected=1 ok
 stream rejects mismatched vertex semantics observed=1 expected=1 ok
 stream rejects vertex texture visibility mismatch observed=1 expected=1 ok
+opaque pipeline owns root metadata observed=1 expected=1 ok
+failed opaque pipeline releases root metadata observed=1 expected=1 ok
 graphics rejects invalid shader input observed=1 expected=1 ok
 graphics rejects mismatched SPIRV stage observed=1 expected=1 ok
 DrawIndexed bounds violation fails Close observed=1 expected=1 ok

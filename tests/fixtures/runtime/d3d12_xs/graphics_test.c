@@ -223,6 +223,37 @@ void start(void) {
     stream_pass &=
         ok("stream rejects vertex texture visibility mismatch",
            make_stream(dev, stream_root, &pd, &invalid_stream, 4) < 0 && !invalid_stream);
+    /* Ownership regression only: these opaque synthetic blobs are never executed as ISA. */
+    unsigned before = ((refcount_fn)stream_root->vtable[1])(stream_root);
+    drop(stream_root);
+    unsigned opaque = 0x12345678;
+    unsigned long long isa_desc[13] = {(unsigned long long)stream_root,
+                                       (unsigned long long)&opaque,
+                                       4,
+                                       (unsigned long long)&opaque,
+                                       4,
+                                       (unsigned long long)&opaque,
+                                       4,
+                                       (unsigned long long)&opaque,
+                                       4};
+    object* isa = 0;
+    require(((int (*)(object*, const void*, const void*, void**))dev->vtable[67])(
+        dev, isa_desc, stream_pso_iid, (void**)&isa));
+    unsigned during = ((refcount_fn)stream_root->vtable[1])(stream_root);
+    drop(stream_root);
+    drop(isa);
+    unsigned after = ((refcount_fn)stream_root->vtable[1])(stream_root);
+    drop(stream_root);
+    stream_pass &=
+        ok("opaque pipeline owns root metadata", during == before + 1 && after == before);
+    isa_desc[8] = 0;
+    isa = (object*)1;
+    int failed = ((int (*)(object*, const void*, const void*, void**))dev->vtable[67])(
+        dev, isa_desc, stream_pso_iid, (void**)&isa);
+    after = ((refcount_fn)stream_root->vtable[1])(stream_root);
+    drop(stream_root);
+    stream_pass &=
+        ok("failed opaque pipeline releases root metadata", failed < 0 && !isa && after == before);
     drop(stream_root); /* Both pipelines must retain it through recording/submission. */
     /* Exercise initial PSO at both CreateCommandList and Reset through existing vtables. */
     require(((reset_fn)list->vtable[9])(list));
