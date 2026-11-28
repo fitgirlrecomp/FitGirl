@@ -63,3 +63,6 @@ if(HARNESS_MINGW_CXX AND EXISTS "${_dxs_mingw}/libdxil-spirv-c-static.a")
 else()
     message(STATUS "MinGW-w64 dxil-spirv build not found: xshader.dll skipped")
 endif()
+
+add_executable(rdna-coverage "${CMAKE_SOURCE_DIR}/tools/rdna-coverage/main.cpp")
+target_link_libraries(rdna-coverage PRIVATE shader_rdna harness_options)
