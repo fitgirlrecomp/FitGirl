@@ -34,6 +34,7 @@ enum Counter : unsigned {
     kRdnaPsOk, kRdnaPsFailed, kRdnaVsOk, kRdnaVsFailed, // distinct stage codes (probe only)
     kGraphicsBound,        // SetPipelineState with a final graphics pipeline
     kGraphicsTranslatable, // ... whose VS and PS both translated (still no VkPipeline)
+    kRdnaDrawsRequested,   // DrawInstanced calls on the console path (RDNA pipelines): requested, not executed
     kFinalPipelines,       // console slot 55 final graphics pipelines (recorded, not executable)
     kClears,               // ClearRenderTargetView recorded (vkCmdClearColorImage)
     kPresents,             // queue slot 35 present requests (recorded; no display output yet)

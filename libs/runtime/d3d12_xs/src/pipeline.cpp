@@ -957,6 +957,12 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
     }
 }
 
+bool is_final_graphics_pipeline(const void* pso) {
+    const auto* f = static_cast<const FinalPipeline*>(pso);
+    return f != nullptr && f->header.magic == rt::com::kObjectMagic &&
+           f->header.vtable == g_vt_final_pipeline;
+}
+
 uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
     const uint64_t hash = fnv1a64(p, bytes);

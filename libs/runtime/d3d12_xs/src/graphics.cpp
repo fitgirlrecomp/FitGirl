@@ -328,6 +328,9 @@ void graphics_reset(CommandList* l) {
     if (l->graphics)
         *l->graphics = {};
 }
+bool graphics_bridge_pipeline_bound(const CommandList* l) {
+    return l->graphics && l->graphics->pipeline;
+}
 bool graphics_active(const CommandList* l) {
     return l->graphics && l->graphics->rendering;
 }
