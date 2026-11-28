@@ -34,6 +34,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <rt/debug_output.hpp>
 #include <rt/diag.hpp>
 #include <xmem/page_table.hpp>
 #include <xmem/translate.hpp>
@@ -327,7 +328,9 @@ bool place(char* at, size_t n, const uint64_t* numbers) {
 
 extern "C" {
 
-BOOL __stdcall _DllMainCRTStartup(void*, DWORD, void*) {
+BOOL __stdcall _DllMainCRTStartup(void*, DWORD reason, void*) {
+    if (reason == 1) // DLL_PROCESS_ATTACH: xmem loads first; log the title's debug strings
+        rt::install_debug_output_log();
     return 1;
 }
 
