@@ -18,7 +18,13 @@ n=$(cat "$dir/$stem-stdout.txt" "$dir/$stem-stderr.txt" | grep -c "VUID-\|Valida
 echo "validation messages: $n"
 grep -m3 "VUID-" "$dir/$stem-stdout.txt" "$dir/$stem-stderr.txt" | cut -c1-300
 case $expect in
-    clean) [ "$rc" -eq 0 ] && [ "$n" -eq 0 ] ;;
+    clean)
+        # Wine can lose ExitProcess status after a Vulkan device exists. Require the program's
+        # explicit success verdict, as well as exit status and absence of validation errors.
+        verdict=$(tail -n 1 "$dir/$stem-stdout.txt" | tr -d '\r')
+        [ "$rc" -eq 0 ] && [ "$n" -eq 0 ] && [ "$verdict" = 'result PASS' ] &&
+            ! grep -Eq 'terminate called|Resource deadlock avoided|Aborted|Segmentation fault' "$dir/$stem-stderr.txt" ;;
+
     errors) [ "$n" -gt 0 ] ;;
     *) echo "bad EXPECT $expect"; exit 2 ;;
 esac

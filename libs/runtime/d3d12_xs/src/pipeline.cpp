@@ -665,6 +665,8 @@ uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes) {
 }
 
 HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void** out, void* caller) {
+    const HRESULT graphics=create_graphics_stream(desc_in,riid,out);
+    if(graphics!=static_cast<HRESULT>(0x80004001)) return graphics;
     if (out == nullptr)
         return kPointer;
     *out = nullptr;

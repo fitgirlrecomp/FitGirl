@@ -417,6 +417,29 @@ void log_blob_head(const char* what, const void* blob, uint64_t size) {
 
 } // namespace
 
+bool graphics_root_contract(const void* ptr) {
+    const auto* r=static_cast<const RootSignature*>(ptr);
+    if(!r || r->header.vtable!=g_vt_rootsig || r->summary.version!=2) return false;
+    const auto* p=r->rts0;
+    if(get32(p+4)!=3 || get32(p+12)!=0 || (get32(p+20)&~1u)) return false;
+    const uint32_t at=get32(p+8); uint32_t kinds=0;
+    for(uint32_t i=0;i<3;++i) {
+        const uint8_t* h=p+at+12*i; const uint32_t type=get32(h),visibility=get32(h+4),data=get32(h+8);
+        if(type==1) {
+            if(visibility || get32(p+data) || get32(p+data+4) || get32(p+data+8)!=5 || (kinds&1)) return false;
+            kinds|=1;
+        } else if(type==0) {
+            if(visibility!=0 && visibility!=5) return false;
+            if(get32(p+data)!=1) return false;
+            const auto* range=p+get32(p+data+4); const uint32_t kind=get32(range);
+            if((kind!=0 && kind!=3) || get32(range+4)!=1 || get32(range+8) || get32(range+12) ||
+               (get32(range+16)&1) || (get32(range+20)!=0 && get32(range+20)!=0xffffffff)) return false;
+            const uint32_t bit=kind==0?2:4; if(kinds&bit) return false; kinds|=bit;
+        } else return false;
+    }
+    return kinds==7;
+}
+
 const RootLayout* root_signature_layout(const void* root_signature) {
     const auto* r = static_cast<const RootSignature*>(root_signature);
     if (r == nullptr || r->header.magic != rt::com::kObjectMagic ||

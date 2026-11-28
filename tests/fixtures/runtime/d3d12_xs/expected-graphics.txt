@@ -1,4 +1,5 @@
 graphics rejects invalid shader input observed=1 expected=1 ok
+graphics rejects mismatched SPIRV stage observed=1 expected=1 ok
 DrawIndexed bounds violation fails Close observed=1 expected=1 ok
 vertex address overflow poisons recording observed=1 expected=1 ok
 graphics recording closes observed=1 expected=1 ok

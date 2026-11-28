@@ -102,6 +102,9 @@ static unsigned expected(unsigned x, unsigned y) {
         return x < 14 ? 0xff000050 : 0xff006000;
     return x < 14 ? 0xff700000 : 0xff404040;
 }
+#ifdef GRAPHICS_STREAM
+#include "stream_fixture.h"
+#endif
 void start(void) {
     void* dll = LoadLibraryW(L"d3d12_xs.dll");
     create_fn create = dll ? (create_fn)GetProcAddress(dll, "D3D12XboxCreateDevice") : 0;
@@ -186,7 +189,15 @@ void start(void) {
     pd.depth_compare = 1;
     pd.push_bytes = 20;
     pd.textured = 1;
+#ifdef GRAPHICS_STREAM
+    object* stream_root = 0;
+    require(((int (*)(object*, unsigned, const void*, unsigned long long, const void*,
+                      void**))dev->vtable[16])(dev, 0, dxil_vs, sizeof dxil_vs, stream_root_iid,
+                                               (void**)&stream_root));
+    require(make_stream(dev, stream_root, &pd, (void**)&base_pso, 0));
+#else
     require(C(XRuntimeCreateGraphicsPipeline)(&pd, (void**)&base_pso));
+#endif
     pd.depth_write = 0;
     pd.depth_compare = 2;
     pd.blend_enable = 1;
@@ -194,14 +205,48 @@ void start(void) {
     pd.dst_blend = 7;
     pd.src_alpha = 0;
     pd.dst_alpha = 1;
+#ifdef GRAPHICS_STREAM
+    require(make_stream(dev, stream_root, &pd, (void**)&blend_pso, 0));
+    void* invalid_stream = (void*)1;
+    int stream_pass =
+        ok("stream rejects swapped shader stages",
+           make_stream(dev, stream_root, &pd, &invalid_stream, 1) < 0 && !invalid_stream);
+    invalid_stream = (void*)1;
+    stream_pass &=
+        ok("stream rejects truncated public state",
+           make_stream(dev, stream_root, &pd, &invalid_stream, 2) < 0 && !invalid_stream);
+    invalid_stream = (void*)1;
+    stream_pass &=
+        ok("stream rejects mismatched vertex semantics",
+           make_stream(dev, stream_root, &pd, &invalid_stream, 3) < 0 && !invalid_stream);
+    invalid_stream = (void*)1;
+    stream_pass &=
+        ok("stream rejects vertex texture visibility mismatch",
+           make_stream(dev, stream_root, &pd, &invalid_stream, 4) < 0 && !invalid_stream);
+    drop(stream_root); /* Both pipelines must retain it through recording/submission. */
+    /* Exercise initial PSO at both CreateCommandList and Reset through existing vtables. */
+    require(((reset_fn)list->vtable[9])(list));
+    drop(list);
+    require(((list_create_fn)dev->vtable[73])(dev, ld, al, base_pso, list_iid, (void**)&list));
+    require(((reset_fn)list->vtable[9])(list));
+    require(((list_reset_fn)list->vtable[10])(list, al, base_pso));
+#else
     require(C(XRuntimeCreateGraphicsPipeline)(&pd, (void**)&blend_pso));
+#endif
     unsigned invalid_words[5] = {0};
     XrgShader saved = pd.vertex;
     pd.vertex = (XrgShader){invalid_words, sizeof invalid_words, "main"};
     void* invalid = (void*)1;
     int pass = ok("graphics rejects invalid shader input",
                   C(XRuntimeCreateGraphicsPipeline)(&pd, &invalid) < 0 && !invalid);
+    pd.vertex = pd.fragment;
+    invalid = (void*)1;
+    pass &= ok("graphics rejects mismatched SPIRV stage",
+               C(XRuntimeCreateGraphicsPipeline)(&pd, &invalid) < 0 && !invalid);
     pd.vertex = saved;
+#ifdef GRAPHICS_STREAM
+    pass &= stream_pass;
+#endif
     XrgVertexView vb = {(unsigned long long)(bytes + 64), sizeof vertices, 16};
     XrgIndexView ib = {(unsigned long long)(bytes + 1024), sizeof indices, 57};
     XrgViewport vp = {2, 3, 24, 24, 0, 1};
@@ -247,7 +292,12 @@ void start(void) {
     require(C(XRuntimeTransitionImage)(list, decoy, 7, 5));
     require(C(XRuntimeTransitionImage)(list, color, 0, 2));
     require(C(XRuntimeTransitionImage)(list, depth, 0, 3));
+#ifdef GRAPHICS_STREAM
+    ((void (*)(object*, void*))list->vtable[25])(list, base_pso);
+    ((void (*)(object*, unsigned))list->vtable[20])(list, 4);
+#else
     require(C(XRuntimeSetGraphicsPipeline)(list, base_pso));
+#endif
 #ifdef GRAPHICS_CONTROL_TEXTURE
     require(C(XRuntimeSetTexture)(list, decoy, sampler));
 #else
@@ -257,8 +307,13 @@ void start(void) {
     require(C(XRuntimeSetIndexBuffer)(list, &ib));
     require(C(XRuntimeSetGraphicsConstants)(list, push, sizeof push));
     require(C(XRuntimeBeginRendering)(list, color, depth, clear, 1));
+#ifdef GRAPHICS_STREAM
+    ((void (*)(object*, unsigned, const void*))list->vtable[21])(list, 1, &vp);
+    ((void (*)(object*, unsigned, const void*))list->vtable[22])(list, 1, &sc);
+#else
     require(C(XRuntimeSetViewport)(list, &vp));
     require(C(XRuntimeSetScissor)(list, &sc));
+#endif
 #ifndef GRAPHICS_CONTROL_DRAW
     draw(list, 6, 1, 1, 0);
 #endif
@@ -266,10 +321,19 @@ void start(void) {
     push[4] = .75f;
     require(C(XRuntimeSetGraphicsConstants)(list, push, sizeof push));
     indexed(list, 6, 1, 1, 1, 0);
-    require(C(XRuntimeSetGraphicsPipeline)(list, blend_pso));
+#ifdef GRAPHICS_STREAM
     push[3] = .5f;
     push[4] = .25f;
     require(C(XRuntimeSetGraphicsConstants)(list, push, sizeof push));
+    ((void (*)(object*, void*))list->vtable[25])(list, blend_pso);
+#else
+    require(C(XRuntimeSetGraphicsPipeline)(list, blend_pso));
+#endif
+#ifndef GRAPHICS_STREAM
+    push[3] = .5f;
+    push[4] = .25f;
+    require(C(XRuntimeSetGraphicsConstants)(list, push, sizeof push));
+#endif
 #ifndef GRAPHICS_CONTROL_INDEXED
     indexed(list, 6, 1, 1, 1, 0);
 #endif

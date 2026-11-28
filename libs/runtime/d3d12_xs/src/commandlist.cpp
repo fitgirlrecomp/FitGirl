@@ -202,6 +202,10 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
             .emit();
         return kFail;
     }
+    if (pso && !graphics_pipeline_known(pso)) {
+        VkPipeline pipeline{}; const RootLayout* root=nullptr;
+        if(!compute_pipeline_info(pso,&pipeline,&root)) return kInvalidArg;
+    }
     const VkCommandBuffer cb = allocator_take(allocator);
     if (cb == VK_NULL_HANDLE)
         return kOutOfMemory;
@@ -214,9 +218,10 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
     l->cb = cb;
     graphics_reset(l);
     reset_compute_state(l);
+    if (!begin(l)) return kFail;
     if (pso != nullptr) // initial pipeline state (D3D12): as SetPipelineState
         list_set_pipeline_state(l, pso);
-    return begin(l) ? kOk : kFail;
+    return kOk;
 }
 
 // Console list slot 32: SetDescriptorHeaps(count, heaps) (public slot 28; the title,
@@ -404,10 +409,13 @@ void list_set_pipeline_state(CommandList* l, const void* pso) {
     static constinit uint64_t calls = 0;
     log_call(&l->meta, 25, "SetPipelineState", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(pso));
+    if (graphics_try_set_pipeline(l,pso)) {
+        l->compute_pso=nullptr; l->compute_pipeline=VK_NULL_HANDLE; return;
+    }
     VkPipeline p = VK_NULL_HANDLE;
     const RootLayout* root = nullptr;
-    l->compute_pso = pso;
     const bool known = compute_pipeline_info(pso, &p, &root);
+    l->compute_pso = known ? pso : nullptr;
     l->compute_pipeline = known ? p : VK_NULL_HANDLE;
     if (known)
         recording_hold(l->ownership, pso);
@@ -571,6 +579,10 @@ void list_setup() {
     g_vt_list[13] = reinterpret_cast<void*>(&graphics_draw_indexed);
     g_vt_list[15] = reinterpret_cast<void*>(&list_copy_buffer_region);
     g_vt_list[14] = reinterpret_cast<void*>(&list_dispatch);
+    // Public prefix call shapes, tested independently; console title compatibility remains partial.
+    g_vt_list[20] = reinterpret_cast<void*>(&graphics_topology);
+    g_vt_list[21] = reinterpret_cast<void*>(&graphics_viewports);
+    g_vt_list[22] = reinterpret_cast<void*>(&graphics_scissors);
     g_vt_list[25] = reinterpret_cast<void*>(&list_set_pipeline_state);
     g_vt_list[26] = reinterpret_cast<void*>(&list_resource_barrier);
     g_vt_list[33] = reinterpret_cast<void*>(&list_set_compute_root_signature);
@@ -607,10 +619,10 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
     }
     if (allocator == nullptr || desc == nullptr || allocator->recording_count)
         return kInvalidArg;
-    if (pso != nullptr)
-        rt::stub("d3d12_xs.dll", "ID3D12Device::CreateCommandList(initial pipeline state)", caller,
-                 reinterpret_cast<uint64_t>(desc), reinterpret_cast<uint64_t>(allocator),
-                 reinterpret_cast<uint64_t>(pso), 0);
+    if (pso && !graphics_pipeline_known(pso)) {
+        VkPipeline pipeline{}; const RootLayout* root=nullptr;
+        if(!compute_pipeline_info(pso,&pipeline,&root)) return kInvalidArg;
+    }
     const auto* d = static_cast<const uint32_t*>(desc);
     const auto& b = vkb::get();
     VkCommandBuffer cb = allocator_take(allocator);
@@ -659,6 +671,7 @@ HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void*
             .kv("desc2", d[2])
             .kv("desc3", d[3])
             .emit();
+    if(pso) list_set_pipeline_state(l,pso);
     *out = l;
     return kOk;
 }
