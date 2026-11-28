@@ -210,6 +210,11 @@ struct RootLayout {
 // The layout of one of our root signature objects; null for anything else.
 const RootLayout* root_signature_layout(const void* root_signature);
 
+// The imported VkBuffer and offset holding [va, va + bytes) (importing the live buffer resource
+// that contains it on demand); false when no import covers the range (resource.cpp). The buffer
+// lives as long as its resource (Release destroys it at once: no deferred destruction yet).
+bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset);
+
 // The compute VkPipeline (null when it cannot run) and root layout of one of our compute
 // pipeline objects; false for anything else (pipeline.cpp).
 bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);

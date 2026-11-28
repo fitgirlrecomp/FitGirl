@@ -467,6 +467,24 @@ bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device) {
     return ok;
 }
 
+bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset) {
+    AcquireSRWLockExclusive(&g_import_lock);
+    bool ok = false;
+    for (Resource* r : g_live) // import on demand, as va_to_device
+        if (r != nullptr && r->vk_buffer == VK_NULL_HANDLE && va >= r->address &&
+            va - r->address < r->desc.width)
+            import_backing(r);
+    for (Resource* r : g_live)
+        if (!ok && r != nullptr && r->vk_buffer != VK_NULL_HANDLE && r->import_bytes != 0 &&
+            va >= r->import_start && va + bytes <= r->import_start + r->import_bytes) {
+            *buffer = r->vk_buffer;
+            *offset = va - r->import_start;
+            ok = true;
+        }
+    ReleaseSRWLockExclusive(&g_import_lock);
+    return ok;
+}
+
 uint64_t va_table_device_address() {
     AcquireSRWLockExclusive(&g_import_lock);
     const uint64_t d = va_ready() ? g_va_device : 0;

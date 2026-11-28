@@ -231,6 +231,39 @@ void list_set_descriptor_heaps(CommandList* l, uint32_t count, void* const* heap
     l->descriptor_heaps[1] = bound[1];
 }
 
+// Console list slot 71 (address, value, a, b), return ignored (exe+0x144ed46a3). The title
+// passes base + frame * 72 + index * 4 of its own per-frame u32 array and a 32-bit value: a GPU
+// write of `value` to `address` when the list reaches that point (markers / breadcrumbs),
+// ASSUMED from that shape; a and b were 0 (logged when not). Recorded as a 4-byte
+// vkCmdFillBuffer on the import that holds the address, between full barriers; when no import
+// holds it, nothing is written (logged: the title would read a stale value).
+void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint64_t a, uint64_t b) {
+    static constinit uint64_t calls = 0, missed = 0;
+    log_call(&l->meta, 71, "write 32-bit value (address, value) -> vkCmdFillBuffer", &calls,
+             __builtin_return_address(0), address, value, a);
+    if (a != 0 || b != 0)
+        Line()
+            .str("d3d12_xs.dll: list slot 71: unknown arguments not zero")
+            .kv("a", a)
+            .kv("b", b)
+            .emit();
+    VkBuffer buffer = VK_NULL_HANDLE;
+    uint64_t offset = 0;
+    if (!l->recording || (address & 3) != 0 || !va_to_buffer(address, 4, &buffer, &offset)) {
+        if (rt::should_log(rt::bump(&missed), 16))
+            Line()
+                .str("d3d12_xs.dll: list slot 71: value NOT written (closed list, unaligned, or no "
+                     "import holds it)")
+                .kv("address", address)
+                .kv("value", value)
+                .emit();
+        return;
+    }
+    full_barrier(l);
+    vkb::get().cmd_fill_buffer(l->cb, buffer, offset, 4, value);
+    full_barrier(l);
+}
+
 // Console list slot 139 (allocator, a, b) -> HRESULT, asserted by the title (exe+0x142474cce),
 // called on a closed list right after the allocator got its memory callback (allocator slot 9).
 // ASSUMED: the console's Reset(allocator, initial pipeline state = a, b unknown); delegates to
@@ -445,6 +478,7 @@ void list_setup() {
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
     g_vt_list[139] = reinterpret_cast<void*>(&list_reset_x);
     g_vt_list[32] = reinterpret_cast<void*>(&list_set_descriptor_heaps);
+    g_vt_list[71] = reinterpret_cast<void*>(&list_write_value);
 }
 
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
