@@ -491,6 +491,24 @@ private:
         const uint32_t p = op1(m_.ptr(kSCPsb, m_.t_u32), OpConvertUToPtr, address);
         put(cur(), OpStore, {p, value, kAligned, 4});
     }
+    uint32_t t_u8() { // 8-bit integers in memory (Int8 + StorageBuffer8BitAccess)
+        if (u8_ == 0) {
+            u8_ = m_.id();
+            m_.put_global(OpTypeInt, u8_, {8, 0});
+        }
+        return u8_;
+    }
+    uint32_t mem_load8(uint32_t address) {
+        const uint32_t p = op1(m_.ptr(kSCPsb, t_u8()), OpConvertUToPtr, address);
+        const uint32_t r = m_.id();
+        put(cur(), OpLoad, {t_u8(), r, p, kAligned, 1});
+        return op1(m_.t_u32, OpUConvert, r);
+    }
+    void mem_store8(uint32_t address, uint32_t value) {
+        const uint32_t p = op1(m_.ptr(kSCPsb, t_u8()), OpConvertUToPtr, address);
+        put(cur(), OpStore, {p, op1(t_u8(), OpUConvert, value), kAligned, 1});
+    }
+    std::expected<void, std::string> emit_image(const Inst& in, std::string_view n);
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
         if (in.format != Format::vop3)
             return x;
@@ -583,6 +601,10 @@ private:
         for (uint32_t cap :
              {1u, 11u, 61u, 64u, 65u, 5347u}) // Shader Int64 GroupNonUniform Ballot Shuffle PSB
             put(w, OpCapability, {cap});
+        if (u8_ != 0) {
+            put(w, OpCapability, {39u});   // Int8
+            put(w, OpCapability, {4448u}); // StorageBuffer8BitAccess (core in SPIR-V 1.5)
+        }
         if (m_.glsl != 0) {
             auto t = str("GLSL.std.450");
             w.push_back((static_cast<uint32_t>(t.size() + 2) << 16) | OpExtInstImport);
@@ -630,6 +652,7 @@ private:
     std::map<uint16_t, uint32_t> s_, v_;
     std::vector<uint32_t> interface_;
     bool w64_ = false;
+    uint32_t u8_ = 0, ch_[4] = {0, 0, 0, 0};
     unsigned half_ = 0; // wave64: the half of the wave being emitted
     uint32_t local_index_ = 0;
     uint32_t local_id_ = 0, group_id_ = 0, lane_var_ = 0, push_ = 0, push_type_ = 0;
@@ -958,8 +981,8 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
         return {};
     }
     if (w64_ &&
-        (in.format == Format::global || in.format == Format::vop1 || in.format == Format::vop2 ||
-         in.format == Format::vopc || in.format == Format::vop3) &&
+        (in.format == Format::global || in.format == Format::mimg || in.format == Format::vop1 ||
+         in.format == Format::vop2 || in.format == Format::vopc || in.format == Format::vop3) &&
         n != "v_readfirstlane_b32" && n != "v_readlane_b32") {
         // wave64: the per-lane work of each half of the wave, in turn.
         for (half_ = 0; half_ < 2; ++half_) {
@@ -1006,10 +1029,133 @@ std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::str
         });
         return {};
     }
+    if (in.format == Format::mimg && (n == "image_load" || n == "image_store"))
+        return emit_image(in, n);
     if (in.format == Format::vop1 || in.format == Format::vop2 || in.format == Format::vopc ||
         in.format == Format::vop3)
         return emit_valu(in, n);
     return std::unexpected(std::string("unsupported instruction ") + in.name);
+}
+
+// image_load / image_store on linear (SW mode 0) 1D/2D images described by a T# in 8 SGPRs
+// (AMD RDNA2 ISA guide, table 45; formats of table 47: 1 8_UNORM, 20 32_UINT, 22 32_FLOAT,
+// 56 8_8_8_8_UNORM, 77 32_32_32_32_FLOAT). Texel address = base + (y * width + x) * bytes
+// (linear layout without a separate pitch: ASSUMED; the title's tiled layouts are not handled).
+// Loads: 4 channels (missing ones 0, 0, 0, 1), dst_sel, one VGPR per dmask bit; out of bounds,
+// a tiled layout or another format read 0. Stores: one VGPR per dmask bit; dropped out of bounds
+// or for an unsupported layout / format.
+std::expected<void, std::string> Translator::emit_image(const Inst& in, std::string_view n) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool, F = m_.t_f32;
+    if (in.dim > 1)
+        return std::unexpected("image dimension not supported: " + std::to_string(in.dim));
+    for (auto& c : ch_)
+        if (c == 0)
+            c = var(T);
+    const uint16_t r = static_cast<uint16_t>(in.srsrc * 4);
+    uint32_t d[4];
+    for (unsigned k = 0; k < 4; ++k)
+        d[k] = load(T, sgpr(static_cast<uint16_t>(r + k)));
+    auto bitsf = [&](uint32_t v, unsigned lo, unsigned width) {
+        return op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, v, m_.u32(lo)),
+                   m_.u32(width == 32 ? ~0u : (1u << width) - 1));
+    };
+    const uint32_t base =
+        op2(m_.t_u64, OpShiftLeftLogical, addr64(d[0], bitsf(d[1], 0, 8)), m_.u64(8));
+    const uint32_t format = bitsf(d[1], 20, 9);
+    const uint32_t width = op2(T, OpIAdd,
+                               op2(T, OpBitwiseOr, bitsf(d[1], 30, 2),
+                                   op2(T, OpShiftLeftLogical, bitsf(d[2], 0, 14), m_.u32(2))),
+                               m_.u32(1));
+    const uint32_t height = op2(T, OpIAdd, bitsf(d[2], 14, 16), m_.u32(1));
+    const uint32_t linear = op2(B, OpIEqual, bitsf(d[3], 20, 5), m_.u32(0));
+    const uint32_t x = load(T, vgpr(in.vaddr));
+    const uint32_t y = in.dim == 1 ? load(T, vgpr(static_cast<uint16_t>(in.vaddr + 1))) : m_.u32(0);
+    const uint32_t inside =
+        op2(B, OpLogicalAnd, op2(B, OpULessThan, x, width), op2(B, OpULessThan, y, height));
+    const uint32_t texel = op2(T, OpIAdd, op2(T, OpIMul, y, width), x);
+    auto is = [&](uint32_t f) {
+        return op2(B, OpIEqual, format, m_.u32(f));
+    };
+    const uint32_t bpp = select(T, is(1), m_.u32(1), select(T, is(77), m_.u32(16), m_.u32(4)));
+    const uint32_t at =
+        op2(m_.t_u64, OpIAdd, base, op1(m_.t_u64, OpUConvert, op2(T, OpIMul, texel, bpp)));
+    const uint32_t ok = op2(B, OpLogicalAnd, op2(B, OpLogicalAnd, exec_bit(), inside), linear);
+    auto byte_at = [&](unsigned k) {
+        return op2(m_.t_u64, OpIAdd, at, m_.u64(k));
+    };
+    auto word_at = [&](unsigned k) {
+        return op2(m_.t_u64, OpIAdd, at, m_.u64(4ull * k));
+    };
+    if (n == "image_load") {
+        for (unsigned k = 0; k < 4; ++k)
+            store(ch_[k], m_.u32(0));
+        auto unorm = [&](uint32_t byte) {
+            return as_u(op2(F, 136 /* OpFDiv */, op1(F, OpConvertUToF, byte),
+                            m_.f32(0x437f0000 /* 255 */)));
+        };
+        if_then(op2(B, OpLogicalAnd, ok, is(1)), [&] {
+            store(ch_[0], unorm(mem_load8(at)));
+            store(ch_[3], m_.u32(0x3f800000));
+        });
+        if_then(op2(B, OpLogicalAnd, ok, is(56)), [&] {
+            for (unsigned k = 0; k < 4; ++k)
+                store(ch_[k], unorm(mem_load8(byte_at(k))));
+        });
+        if_then(op2(B, OpLogicalAnd, ok, op2(B, OpLogicalOr, is(20), is(22))), [&] {
+            store(ch_[0], mem_load(at));
+            store(ch_[3], select(T, is(20), m_.u32(1), m_.u32(0x3f800000)));
+        });
+        if_then(op2(B, OpLogicalAnd, ok, is(77)), [&] {
+            for (unsigned k = 0; k < 4; ++k)
+                store(ch_[k], mem_load(word_at(k)));
+        });
+        // dst_sel: 0 -> 0, 1 -> 1, 4..7 -> R, G, B, A (out of bounds: all 0)
+        uint32_t chans[4];
+        for (unsigned k = 0; k < 4; ++k)
+            chans[k] = load(T, ch_[k]);
+        uint32_t out[4];
+        for (unsigned k = 0; k < 4; ++k) {
+            const uint32_t sel = bitsf(d[3], 3 * k, 3);
+            uint32_t v = m_.u32(0);
+            for (unsigned s = 4; s < 8; ++s)
+                v = select(T, op2(B, OpIEqual, sel, m_.u32(s)), chans[s - 4], v);
+            const uint32_t one = select(T, is(20), m_.u32(1), m_.u32(0x3f800000));
+            v = select(T, op2(B, OpIEqual, sel, m_.u32(1)), one, v);
+            out[k] = select(T, inside, v, m_.u32(0));
+        }
+        const uint32_t active = exec_bit();
+        unsigned dst = 0;
+        for (unsigned k = 0; k < 4; ++k)
+            if ((in.dmask >> k) & 1)
+                vwrite(static_cast<uint16_t>(in.vdata + dst++), out[k], active);
+        return {};
+    }
+    // image_store
+    uint32_t chans[4] = {m_.u32(0), m_.u32(0), m_.u32(0), m_.u32(0x3f800000)};
+    unsigned src = 0;
+    for (unsigned k = 0; k < 4; ++k)
+        if ((in.dmask >> k) & 1)
+            chans[k] = load(T, vgpr(static_cast<uint16_t>(in.vdata + src++)));
+    auto to_unorm8 = [&](uint32_t bits) {
+        // NMin(NMax(x, 0), 1): NaN -> 0, as the interpreter's fmin(fmax(x, 0), 1)
+        const uint32_t f =
+            glsl(F, kGlslFMin, {glsl(F, kGlslFMax, {as_f(bits), m_.f32(0)}), m_.f32(0x3f800000)});
+        const uint32_t scaled =
+            op2(F, OpFAdd, op2(F, OpFMul, f, m_.f32(0x437f0000)), m_.f32(0x3f000000));
+        return op1(T, OpConvertFToU, glsl(F, 8 /* Floor */, {scaled}));
+    };
+    if_then(op2(B, OpLogicalAnd, ok, is(1)), [&] { mem_store8(at, to_unorm8(chans[0])); });
+    if_then(op2(B, OpLogicalAnd, ok, is(56)), [&] {
+        for (unsigned k = 0; k < 4; ++k)
+            mem_store8(byte_at(k), to_unorm8(chans[k]));
+    });
+    if_then(op2(B, OpLogicalAnd, ok, op2(B, OpLogicalOr, is(20), is(22))),
+            [&] { mem_store(at, chans[0]); });
+    if_then(op2(B, OpLogicalAnd, ok, is(77)), [&] {
+        for (unsigned k = 0; k < 4; ++k)
+            mem_store(word_at(k), chans[k]);
+    });
+    return {};
 }
 
 std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::string_view n) {
@@ -1205,6 +1351,13 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
 std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
                                                                     const ComputeOptions& options) {
     const uint32_t threads = options.local_size[0] * options.local_size[1] * options.local_size[2];
+    // The program ends at its first s_code_end: the title's programs are followed by s_code_end
+    // padding and then data that is not code (observed on its compute and graphics programs).
+    for (size_t i = 0; i < program.size(); ++i)
+        if (program[i].name != nullptr && std::string_view(program[i].name) == "s_code_end") {
+            program = program.first(i);
+            break;
+        }
     if (options.wave_size != 32 && options.wave_size != 64)
         return std::unexpected("wave size must be 32 or 64");
     if (threads == 0 || threads % options.wave_size != 0)

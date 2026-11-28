@@ -21,3 +21,19 @@ add_test(NAME gpu_rdna_wave64_control_fails
 set_tests_properties(gpu_rdna_wave64_control_fails PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(gpu_rdna_wave64 gpu_rdna_wave64_control_fails PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
                      RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+# The title's compute ABI (decoded from its pipeline metadata) with a synthetic image kernel.
+add_test(NAME gpu_rdna_image_kernel
+         COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/image_kernel.s" --image-kernel)
+add_test(NAME gpu_rdna_image_kernel_control_fails
+         COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/image_kernel.s" --image-kernel --fault)
+set_tests_properties(gpu_rdna_image_kernel_control_fails PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(gpu_rdna_image_kernel gpu_rdna_image_kernel_control_fails PROPERTIES SKIP_RETURN_CODE 77
+                     TIMEOUT 120 RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+# A complete program of the title (RDNA2 code dumped by a boot; outside the repository), on
+# synthetic linear images: GPU == interpreter == closed form.
+if(HARNESS_RDNA_CORPUS_DIR AND EXISTS "${HARNESS_RDNA_CORPUS_DIR}/isa-code-330123ace2179b12.bin")
+    add_test(NAME gpu_rdna_title_image_kernel
+             COMMAND $<TARGET_FILE:rdna-exec> "${HARNESS_RDNA_CORPUS_DIR}/isa-code-330123ace2179b12.bin" --image-kernel)
+    set_tests_properties(gpu_rdna_title_image_kernel PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK gpu
+                         ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+endif()

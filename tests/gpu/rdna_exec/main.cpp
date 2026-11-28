@@ -1,18 +1,24 @@
 // GPU execution test of the RDNA2 -> SPIR-V translator (libs/shader/src/rdna): an RDNA2 program
-// (text, assembled by llvm-mc-19 into an object, .text extracted by llvm-objcopy-19) is decoded,
-// translated and dispatched on the GPU; the resulting buffer must equal, byte for byte, what the
-// CPU reference interpreter (interp.cpp, written independently of the translator) produces from
-// the same program and initial state.
+// is decoded, translated and dispatched on the GPU; the resulting buffer must equal, byte for
+// byte, what the CPU reference interpreter (interp.cpp, written independently of the translator)
+// produces from the same program and initial state.
 //
-//   rdna-exec PROGRAM.s [--groups N] [--fault]
+//   rdna-exec PROGRAM [--wave64] [--image-kernel] [--fault]
 //
-// Initial state: one buffer of 4 KiB with a deterministic pattern, except dwords 0-1 = the
-// address of buffer + 256; s[0:1] = the buffer address (push constants), v0 = local invocation
-// index, EXEC = all lanes; one wave per workgroup (32 invocations); with --groups N > 1 every
-// workgroup runs the same program (the programs write fixed addresses: N = 1 by default).
-// Requirements: subgroup size 32, Vulkan 1.2 buffer device addresses, subgroup ballot and
+// PROGRAM: RDNA2 text (.s, assembled by llvm-mc-19 into an object, .text extracted by
+// llvm-objcopy-19; wave64 with -mattr=+wavefrontsize64), or raw code words (.bin: a program
+// dumped from the title, outside the repository).
+//
+// Default mode: one 8 KiB buffer with a deterministic pattern, dwords 0-1 = buffer + 256;
+// s[0:1] = buffer address, v0 = lane, EXEC = all lanes, one wave in one workgroup.
+// --image-kernel: the title's compute ABI as decoded from its pipeline metadata (COMPUTE_PGM_RSRC2
+// USER_SGPR = 5, TGID_X/Y/Z_EN, TIDIG_COMP_CNT = 1; 8x8 groups; wave64; table of T# at s4):
+//   s4 = 32-bit address of a table of two T# (input, output image), s5/s6/s7 = workgroup id,
+//   v0/v1 = local x/y; two linear 32x16 8_8_8_8_UNORM images; 4 x 2 workgroups. Besides the
+//   interpreter comparison, out(x, y) must be (R, R, R, R) of in(x, y) (the kernels' shape).
+// Requirements: subgroup size 32, buffer device addresses, 8-bit storage, subgroup ballot and
 // shuffle in compute. --fault perturbs one byte of the reference: the comparison must fail.
-// Exit: 0 equal, 1 different or failure, 77 skip (no tools, no GPU, subgroup size not 32).
+// Exit: 0 equal, 1 different or failure, 77 skip (no tools, no GPU, unsuitable device).
 #include <harness/process.hpp>
 
 #include <volk.h>
@@ -57,8 +63,20 @@ VKAPI_ATTR VkBool32 VKAPI_CALL on_message(VkDebugUtilsMessageSeverityFlagBitsEXT
     return VK_FALSE;
 }
 
+std::vector<uint32_t> read_words(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        die(77, "program not found: " + path);
+    std::vector<char> b((std::istreambuf_iterator<char>(f)), {});
+    std::vector<uint32_t> w(b.size() / 4);
+    std::memcpy(w.data(), b.data(), w.size() * 4);
+    return w;
+}
+
 std::vector<uint32_t> assemble(const std::string& path, bool wave64) {
     namespace fs = std::filesystem;
+    if (path.ends_with(".bin"))
+        return read_words(path);
     const std::string stem =
         (fs::temp_directory_path() / ("rdna-exec-" + std::to_string(::getpid()))).string();
     std::vector<std::string> as{
@@ -75,31 +93,40 @@ std::vector<uint32_t> assemble(const std::string& path, bool wave64) {
     auto c = harness::process::run_capture(cp, std::chrono::seconds(60));
     if (!c || c->exit_code != 0)
         die(77, "llvm-objcopy-19 failed");
-    std::ifstream f(stem + ".bin", std::ios::binary);
-    std::vector<char> b((std::istreambuf_iterator<char>(f)), {});
+    auto w = read_words(stem + ".bin");
     fs::remove(stem + ".o");
     fs::remove(stem + ".bin");
-    std::vector<uint32_t> w(b.size() / 4);
-    std::memcpy(w.data(), b.data(), w.size() * 4);
     return w;
 }
 
-constexpr VkDeviceSize kBytes = 4096;
+constexpr VkDeviceSize kBytes = 8192;
+// Image kernel layout (bytes from the buffer start).
+constexpr uint32_t kTable = 512, kIn = 1024, kOut = 4096, kW = 32, kH = 16;
+constexpr uint32_t kGroupsX = kW / 8, kGroupsY = kH / 8;
+
+// T# of a linear 2D 8_8_8_8_UNORM image (AMD RDNA2 ISA guide, table 45), dst_sel RGBA.
+void image_descriptor(uint32_t* d, uint64_t base, uint32_t width, uint32_t height) {
+    std::memset(d, 0, 32);
+    const uint64_t b = base >> 8;
+    d[0] = static_cast<uint32_t>(b);
+    d[1] = static_cast<uint32_t>((b >> 32) & 0xff) | (56u << 20) | (((width - 1) & 3) << 30);
+    d[2] = ((width - 1) >> 2) | ((height - 1) << 14);
+    d[3] = 4u | (5u << 3) | (6u << 6) | (7u << 9) | (9u << 28); // dst_sel R G B A, linear, type 2D
+}
 
 } // namespace
 
 int main(int argc, char** argv) {
     std::string path;
-    uint32_t groups = 1;
-    bool fault = false, wave64 = false;
+    bool fault = false, wave64 = false, image_kernel = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--groups" && i + 1 < argc)
-            groups = static_cast<uint32_t>(std::atoi(argv[++i]));
-        else if (a == "--fault")
+        if (a == "--fault")
             fault = true;
         else if (a == "--wave64")
             wave64 = true;
+        else if (a == "--image-kernel")
+            image_kernel = wave64 = true;
         else
             path = a;
     }
@@ -107,18 +134,28 @@ int main(int argc, char** argv) {
     auto program = shader::rdna::decode(words);
     if (!program)
         die(1, "decode failed: " + program.error().message);
-    shader::rdna::ComputeOptions options;
-    options.user_sgprs = 2;
     const unsigned lanes = wave64 ? 64 : 32;
+    shader::rdna::ComputeOptions options;
     options.wave_size = lanes;
-    options.local_size[0] = lanes; // one wave per workgroup
+    if (image_kernel) {
+        options.user_sgprs = 5;
+        options.tgid_sgpr[0] = 5;
+        options.tgid_sgpr[1] = 6;
+        options.tgid_sgpr[2] = 7;
+        options.local_size[0] = 8;
+        options.local_size[1] = 8;
+        options.local_id_vgprs = 2;
+    } else {
+        options.user_sgprs = 2;
+        options.local_size[0] = lanes;
+    }
     auto spirv = shader::rdna::translate_compute(*program, options);
     if (!spirv)
         die(1, "translation failed: " + spirv.error());
     std::printf("program %s: %zu instructions, SPIR-V %zu words\n", path.c_str(), program->size(),
                 spirv->size());
 
-    // Vulkan device with buffer device addresses.
+    // Vulkan device: buffer device addresses, 8-bit storage, 64-bit integers.
     if (volkInitialize() != VK_SUCCESS)
         die(77, "no Vulkan loader");
     auto app = vk<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
@@ -162,12 +199,23 @@ int main(int argc, char** argv) {
     if (sub.subgroupSize != 32 || (sub.supportedOperations & need) != need ||
         !(sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT))
         die(77, "needs subgroup size 32 with ballot and shuffle in compute");
-    std::printf("device %s, subgroup size %u\n", p2.properties.deviceName, sub.subgroupSize);
+    auto have12 =
+        vk<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    auto havef =
+        vk<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have12);
+    vkGetPhysicalDeviceFeatures2(phys, &havef);
+    if (!have12.bufferDeviceAddress || !have12.storageBuffer8BitAccess || !have12.shaderInt8 ||
+        !havef.features.shaderInt64)
+        die(77, "needs bufferDeviceAddress, 8-bit storage, shaderInt8 and shaderInt64");
+    std::printf("device %s, subgroup size %u, wave %u\n", p2.properties.deviceName,
+                sub.subgroupSize, lanes);
     VkPhysicalDeviceMemoryProperties mem{};
     vkGetPhysicalDeviceMemoryProperties(phys, &mem);
     auto f12 =
         vk<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
     f12.bufferDeviceAddress = VK_TRUE;
+    f12.storageBuffer8BitAccess = VK_TRUE;
+    f12.shaderInt8 = VK_TRUE;
     auto f2 = vk<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12);
     f2.features.shaderInt64 = VK_TRUE;
     const float prio = 1.0f;
@@ -214,20 +262,32 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> init(kBytes / 4);
     for (size_t i = 0; i < init.size(); ++i)
         init[i] = static_cast<uint32_t>(i * 2654435761u) ^ 0x5a5a5a5au;
-    const uint64_t data = address + 256;
-    init[0] = static_cast<uint32_t>(data);
-    init[1] = static_cast<uint32_t>(data >> 32);
-    for (size_t i = 64; i < 96; ++i) // the loads program's input: small integers
-        init[i] = static_cast<uint32_t>(2 * (i - 64));
+    std::vector<uint32_t> push;
+    if (image_kernel) {
+        if (((address + kTable) >> 32) != 0 || (address & 0xff) != 0)
+            die(77, "the table must lie below 4 GiB and the buffer be 256-byte aligned (s4 is 32 "
+                    "bits)");
+        image_descriptor(&init[kTable / 4], address + kIn, kW, kH);
+        image_descriptor(&init[kTable / 4 + 8], address + kOut, kW, kH);
+        push = {0, 0, 0, 0, static_cast<uint32_t>(address + kTable)};
+    } else {
+        const uint64_t data = address + 256;
+        init[0] = static_cast<uint32_t>(data);
+        init[1] = static_cast<uint32_t>(data >> 32);
+        for (size_t i = 64; i < 96; ++i) // the loads program's input: small integers
+            init[i] = static_cast<uint32_t>(2 * (i - 64));
+        push = {static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
+    }
     std::memcpy(map, init.data(), kBytes);
 
-    // Pipeline: push constants s0, s1.
+    // Pipeline: push constants = the user SGPRs.
     auto smci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
     smci.codeSize = spirv->size() * 4;
     smci.pCode = spirv->data();
     VkShaderModule module{};
     check(vkCreateShaderModule(device, &smci, nullptr, &module), "vkCreateShaderModule");
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                              static_cast<uint32_t>(push.size() * 4)};
     auto plci = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &range;
@@ -255,9 +315,9 @@ int main(int argc, char** argv) {
     auto cbbi = vk<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     check(vkBeginCommandBuffer(cb, &cbbi), "vkBeginCommandBuffer");
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    const uint32_t pc[2] = {static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
-    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pc);
-    vkCmdDispatch(cb, groups, 1, 1);
+    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, range.size, push.data());
+    const uint32_t gx = image_kernel ? kGroupsX : 1, gy = image_kernel ? kGroupsY : 1;
+    vkCmdDispatch(cb, gx, gy, 1);
     auto mb = vk<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -272,7 +332,7 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> gpu(kBytes / 4);
     std::memcpy(gpu.data(), map, kBytes);
 
-    // Reference: the interpreter, one wave per workgroup, on the same initial memory.
+    // Reference: the interpreter, one wave per workgroup (image kernel: 64 threads = one wave64).
     std::vector<uint32_t> cpu = init;
     shader::rdna::Memory cpu_mem{
         [&](uint64_t a, void* out, uint32_t b) {
@@ -287,22 +347,32 @@ int main(int argc, char** argv) {
             std::memcpy(reinterpret_cast<uint8_t*>(cpu.data()) + (a - address), in, b);
             return true;
         }};
-    for (uint32_t g = 0; g < groups; ++g) {
-        shader::rdna::Wave w;
-        w.lanes = lanes;
-        w.s[0] = pc[0];
-        w.s[1] = pc[1];
-        w.s[shader::rdna::op::kExecLo] = 0xffffffffu;
-        if (wave64)
-            w.s[shader::rdna::op::kExecHi] = 0xffffffffu;
-        for (unsigned l = 0; l < lanes; ++l)
-            w.v[0][l] = l;
-        auto r = shader::rdna::run(*program, w, cpu_mem);
-        if (!r)
-            die(1, "interpreter: " + r.error().message);
-    }
+    for (uint32_t y = 0; y < gy; ++y)
+        for (uint32_t x = 0; x < gx; ++x) {
+            shader::rdna::Wave w;
+            w.lanes = lanes;
+            for (size_t i = 0; i < push.size(); ++i)
+                w.s[i] = push[i];
+            w.s[shader::rdna::op::kExecLo] = 0xffffffffu;
+            if (wave64)
+                w.s[shader::rdna::op::kExecHi] = 0xffffffffu;
+            for (unsigned l = 0; l < lanes; ++l)
+                w.v[0][l] = l;
+            if (image_kernel) {
+                w.s[5] = x;
+                w.s[6] = y;
+                w.s[7] = 0;
+                for (unsigned l = 0; l < lanes; ++l) {
+                    w.v[0][l] = l % 8;
+                    w.v[1][l] = l / 8;
+                }
+            }
+            auto r = shader::rdna::run(*program, w, cpu_mem);
+            if (!r)
+                die(1, "interpreter: " + r.error().message);
+        }
     if (fault)
-        cpu[40] ^= 1u;
+        cpu[image_kernel ? kOut / 4 + 5 : 40] ^= 1u;
 
     size_t differ = 0;
     for (size_t i = 0; i < gpu.size(); ++i)
@@ -310,11 +380,19 @@ int main(int argc, char** argv) {
             if (differ++ < 8)
                 std::printf("dword %zu: GPU 0x%08x, interpreter 0x%08x\n", i, gpu[i], cpu[i]);
         }
+    bool closed_form = true;
+    if (image_kernel) // out(x, y) = (R, R, R, R) of in(x, y)
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const uint32_t r = init[kIn / 4 + i] & 0xff;
+            closed_form &= gpu[kOut / 4 + i] == r * 0x01010101u;
+        }
     const bool modified = gpu != init;
-    std::printf("GPU wrote the buffer: %s; dwords differing from the interpreter: %zu; validation "
-                "messages: %u\n",
-                modified ? "yes" : "NO", differ, g_messages);
-    const bool pass = differ == 0 && modified && g_messages == 0;
+    std::printf(
+        "GPU wrote the buffer: %s; dwords differing from the interpreter: %zu; closed form: %s; "
+        "validation messages: %u\n",
+        modified ? "yes" : "NO", differ, image_kernel ? (closed_form ? "yes" : "NO") : "n/a",
+        g_messages);
+    const bool pass = differ == 0 && modified && closed_form && g_messages == 0;
     std::printf("result %s\n", pass ? "PASS" : "FAIL");
     vkDestroyPipeline(device, pipeline, nullptr);
     vkDestroyPipelineLayout(device, layout, nullptr);
