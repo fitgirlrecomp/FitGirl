@@ -202,6 +202,52 @@ HRESULT list_reset(CommandList* l, CommandAllocator* allocator, void* pso) {
     return begin(l) ? kOk : kFail;
 }
 
+// Console list slot 32: SetDescriptorHeaps(count, heaps) (public slot 28; the title,
+// exe+0x144e4cac2, passes 2 and an array of its CBV/SRV/UAV and sampler heaps). Keeps the bound
+// shader-visible heaps for descriptor tables. Refused (logged, nothing bound) for anything that is
+// not one of our shader-visible heaps, two heaps of one type, or more than two heaps (D3D12 rules).
+void list_set_descriptor_heaps(CommandList* l, uint32_t count, void* const* heaps) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 32, "SetDescriptorHeaps", &calls, __builtin_return_address(0), count,
+             reinterpret_cast<uint64_t>(heaps));
+    const void* bound[2] = {nullptr, nullptr};
+    const char* bad = count > 2 || (count != 0 && heaps == nullptr) ? "count" : nullptr;
+    for (uint32_t i = 0; bad == nullptr && i < count; ++i) {
+        uint32_t type = 0, n = 0, flags = 0;
+        if (!heap_info(heaps[i], &type, &n, &flags))
+            bad = "not one of our descriptor heaps";
+        else if (type > 1 || (flags & 1) == 0)
+            bad = "not a shader-visible CBV/SRV/UAV or sampler heap";
+        else if (bound[type] != nullptr)
+            bad = "two heaps of the same type";
+        else
+            bound[type] = heaps[i];
+    }
+    if (bad != nullptr) {
+        Line().str("d3d12_xs.dll: SetDescriptorHeaps refused: ").str(bad).kv("count", count).emit();
+        return;
+    }
+    l->descriptor_heaps[0] = bound[0];
+    l->descriptor_heaps[1] = bound[1];
+}
+
+// Console list slot 139 (allocator, a, b) -> HRESULT, asserted by the title (exe+0x142474cce),
+// called on a closed list right after the allocator got its memory callback (allocator slot 9).
+// ASSUMED: the console's Reset(allocator, initial pipeline state = a, b unknown); delegates to
+// Reset (slot 10) and logs b when it is not zero.
+HRESULT list_reset_x(CommandList* l, CommandAllocator* allocator, void* pso, uint64_t b) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 139, "console Reset (allocator, pso, b) -> Reset", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(allocator),
+             reinterpret_cast<uint64_t>(pso), b);
+    if (b != 0)
+        Line()
+            .str("d3d12_xs.dll: list slot 139: unknown third argument not zero")
+            .kv("b", b)
+            .emit();
+    return list_reset(l, allocator, pso);
+}
+
 void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, void* src,
                              uint64_t src_offset, uint64_t bytes) {
     static constinit uint64_t calls = 0;
@@ -225,6 +271,7 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
 // title calls them) ---------------------------------------------------------------------------
 
 void reset_compute_state(CommandList* l) {
+    l->descriptor_heaps[0] = l->descriptor_heaps[1] = nullptr;
     l->compute_root = nullptr;
     l->compute_pso = nullptr;
     l->compute_pipeline = VK_NULL_HANDLE;
@@ -396,6 +443,8 @@ void list_setup() {
     g_vt_list[41] = reinterpret_cast<void*>(&list_set_compute_root_uav);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
+    g_vt_list[139] = reinterpret_cast<void*>(&list_reset_x);
+    g_vt_list[32] = reinterpret_cast<void*>(&list_set_descriptor_heaps);
 }
 
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,

@@ -283,6 +283,25 @@ void start(void) {
                    ((int (*)(object*, unsigned long long*))c.q->vtable[18])(c.q, &hz) == 0 && hz >= 1000000);
     }
     if (!setup || !c.pso || !c.rs) finish(1, 0);
+    { /* c3c: console allocator slot 9 (memory callback, recorded), list slot 139 (Reset), list
+         slot 32 (SetDescriptorHeaps with a shader-visible CBV/SRV/UAV and sampler heap). */
+        static const unsigned char heap_iid[16] = {0x1d, 0x47, 0xfb, 0x8e, 0x6c, 0x61, 0x49, 0x4f,
+                                                   0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51};
+        typedef int (*heap_fn)(object*, const unsigned*, const void*, void**);
+        unsigned h0d[8] = {0, 64, 1, 1, 0, 0, 0, 0}, h1d[8] = {1, 16, 1, 1, 0, 0, 0, 0};
+        object *h0 = 0, *h1 = 0;
+        const int heaps = ((heap_fn)dev->vtable[14])(dev, h0d, heap_iid, (void**)&h0) == 0 &&
+                          ((heap_fn)dev->vtable[14])(dev, h1d, heap_iid, (void**)&h1) == 0;
+        ((void (*)(object*, void*, void*))c.al->vtable[9])(c.al, (void*)0x1234, (void*)0x5678);
+        typedef int (*reset_x_fn)(object*, object*, void*, unsigned long long);
+        const int busy = ((reset_x_fn)c.l->vtable[139])(c.l, c.al, 0, 0) < 0; /* still recording */
+        const int closed = ((int (*)(object*))c.l->vtable[9])(c.l) == 0;
+        const int reset = ((reset_x_fn)c.l->vtable[139])(c.l, c.al, 0, 0) == 0;
+        object* bound[2] = {h0, h1};
+        if (heaps) ((void (*)(object*, unsigned, object**))c.l->vtable[32])(c.l, 2, bound);
+        pass &= ok("c3c allocator slot 9; list slot 139 Reset (refused while recording); slot 32 heaps",
+                   heaps && busy && closed && reset);
+    }
     pass &= is_va ? va(&c, control) : prefix(&c, control);
     ((refcount_fn)c.l->vtable[2])(c.l);
     ((refcount_fn)c.al->vtable[2])(c.al);
