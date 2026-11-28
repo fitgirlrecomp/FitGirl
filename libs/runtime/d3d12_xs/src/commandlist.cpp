@@ -276,6 +276,45 @@ void list_write_timestamp(CommandList* l, uint64_t address, uint64_t a, uint64_t
             .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
 }
 
+// Console list slot 52 = ClearRenderTargetView(rtv handle, float color[4], rect count, rects):
+// the console list is the public one shifted by four after slot 28 (see the slot table below),
+// and public 48 is ClearRenderTargetView. The title's first call passes a CPU descriptor
+// handle in an RTV heap, a color pointer and 0 rects (checked against the shape; the slot
+// itself follows from the shift). Clears every mip and layer of the view's resource image with
+// vkCmdClearColorImage. NOT implemented, and refused loudly: rects, views of a null resource,
+// resources without an image, and views that select a sub-range (the view desc is not applied).
+void list_clear_rtv(CommandList* l, uint64_t handle, const float* color, uint32_t rect_count,
+                    const void* rects) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 52, "ClearRenderTargetView -> vkCmdClearColorImage", &calls,
+             __builtin_return_address(0), handle, reinterpret_cast<uint64_t>(color), rect_count);
+    void* caller = __builtin_return_address(0);
+    HeapSlot slot{};
+    if (!heap_locate(handle, &slot) || slot.canonical == nullptr ||
+        slot.canonical->kind != DescriptorKind::rtv || color == nullptr || rect_count != 0 ||
+        rects != nullptr) {
+        rt::stub("d3d12_xs.dll", "console-command-list::ClearRenderTargetView(unsupported form)",
+                 caller, handle, reinterpret_cast<uint64_t>(color), rect_count,
+                 slot.canonical != nullptr ? static_cast<uint64_t>(slot.canonical->kind) : 99);
+    }
+    ImageRef img{};
+    if (!resource_image(slot.canonical->resource, &img))
+        rt::stub("d3d12_xs.dll", "console-command-list::ClearRenderTargetView(no image backing)",
+                 caller, handle, reinterpret_cast<uint64_t>(slot.canonical->resource), 0, 0);
+    if (!l->recording)
+        return;
+    VkClearColorValue value{};
+    for (unsigned i = 0; i < 4; ++i)
+        value.float32[i] = color[i];
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                  VK_REMAINING_ARRAY_LAYERS};
+    full_barrier(l);
+    vkb::get().cmd_clear_color_image(l->cb, img.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1,
+                                     &range);
+    full_barrier(l);
+    stats::add(stats::kClears);
+}
+
 // Console list slot 74 (address, 7, 1, flag 0/1), return ignored (exe+0x142484b0c and
 // exe+0x14248ff7c; two title wrappers that differ only in the stack flag). `address` is a GPU
 // address in the title's per-frame block that slot 71 writes 32-bit values into (0x125d00008 and
@@ -574,6 +613,7 @@ void list_setup() {
     g_vt_list[71] = reinterpret_cast<void*>(&list_write_value);
     g_vt_list[72] = reinterpret_cast<void*>(&list_write_timestamp);
     g_vt_list[146] = reinterpret_cast<void*>(&list_barrier);
+    g_vt_list[52] = reinterpret_cast<void*>(&list_clear_rtv);
     g_vt_list[74] = reinterpret_cast<void*>(&list_unresolved_74);
 }
 

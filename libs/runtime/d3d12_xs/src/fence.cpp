@@ -43,6 +43,12 @@ struct Fence {
     VkSemaphore semaphore;
     uint32_t flags;
     uint32_t refs;
+    // Console slot 12: the title polls the fence through memory (it reads a 64-bit value with
+    // monitorx/mwaitx loops), so the value lives in host memory. `mirror` is kept equal to the
+    // timeline semaphore's counter by the pump thread below (and by CPU Signal); it never goes
+    // backwards. UINT64_MAX would mean "device lost" to the title and is never written.
+    alignas(8) volatile uint64_t mirror;
+    bool mirrored; // registered with the pump (which then holds a reference)
 };
 
 uint32_t fence_add_ref(Fence* f) {
@@ -57,6 +63,72 @@ uint32_t fence_release(Fence* f) {
         HeapFree(GetProcessHeap(), 0, f);
     }
     return left;
+}
+
+// ---- Value mirror (console slot 12) -------------------------------------------------------------
+//
+// Slot 12 returns the address of the fence's value. The GPU signals the semaphore, nothing writes
+// host memory, so a pump thread copies the counters of the fences that were asked for their
+// address (about every millisecond: the polling latency this adds is that, the title waits with
+// mwaitx). The pump holds a reference to each registered fence and never releases it: fences the
+// title asked slot 12 of live for the rest of the process.
+constexpr uint32_t kMaxMirrored = 256;
+constinit Fence* g_mirrored[kMaxMirrored] = {};
+constinit uint32_t g_mirrored_count = 0;
+constinit uint32_t g_pump_started = 0;
+constinit void* g_mirror_lock = nullptr;
+extern "C" __declspec(dllimport) void Sleep(rt::DWORD);
+extern "C" __declspec(dllimport) void AcquireSRWLockExclusive(void*);
+extern "C" __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+
+void mirror_update(Fence* f) {
+    const auto& b = vkb::get();
+    uint64_t v = 0;
+    if (b.get_semaphore_counter(b.device, f->semaphore, &v) != VK_SUCCESS || v == ~uint64_t{0})
+        return;
+    if (v > f->mirror)
+        f->mirror = v;
+}
+
+rt::DWORD __stdcall mirror_pump(void*) {
+    for (;;) {
+        AcquireSRWLockExclusive(&g_mirror_lock);
+        const uint32_t n = g_mirrored_count;
+        for (uint32_t i = 0; i < n; ++i)
+            mirror_update(g_mirrored[i]);
+        ReleaseSRWLockExclusive(&g_mirror_lock);
+        Sleep(1);
+    }
+}
+
+// Slot 12: the address of the fence's 64-bit value.
+volatile uint64_t* fence_value_address(Fence* f) {
+    static constinit uint64_t calls = 0;
+    log_call(&f->header, 12, "value address (polled by the title)", &calls,
+             __builtin_return_address(0));
+    AcquireSRWLockExclusive(&g_mirror_lock);
+    if (!f->mirrored) {
+        if (g_mirrored_count == kMaxMirrored) {
+            ReleaseSRWLockExclusive(&g_mirror_lock);
+            rt::stub("d3d12_xs.dll", "ID3D12Fence::slot 12 (more than 256 polled fences)",
+                     __builtin_return_address(0), 0, 0, 0, 0);
+        }
+        f->mirrored = true;
+        __atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
+        g_mirrored[g_mirrored_count++] = f;
+    }
+    mirror_update(f);
+    ReleaseSRWLockExclusive(&g_mirror_lock);
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&g_pump_started, &expected, 1, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+        void* t = CreateThread(nullptr, 0, &mirror_pump, nullptr, 0, nullptr);
+        if (t == nullptr)
+            rt::stub("d3d12_xs.dll", "ID3D12Fence::slot 12 (pump thread)",
+                     __builtin_return_address(0), 0, 0, 0, 0);
+        CloseHandle(t);
+    }
+    return &f->mirror;
 }
 
 HRESULT get_device(Fence*, const void* riid, void** out) {
@@ -152,6 +224,8 @@ HRESULT signal(Fence* f, uint64_t value) {
     si.semaphore = f->semaphore;
     si.value = value;
     const VkResult r = b.signal_semaphore(b.device, &si);
+    if (r == VK_SUCCESS && f->mirrored)
+        mirror_update(f);
     return r == VK_SUCCESS ? kOk : kFail;
 }
 
@@ -173,6 +247,7 @@ void fence_setup() {
     g_vt_fence[8] = reinterpret_cast<void*>(&completed_value);
     g_vt_fence[9] = reinterpret_cast<void*>(&set_event_on_completion);
     g_vt_fence[10] = reinterpret_cast<void*>(&signal);
+    g_vt_fence[12] = reinterpret_cast<void*>(&fence_value_address);
 }
 
 HRESULT create_fence(uint64_t initial_value, uint32_t flags, const void* riid, void** out) {
@@ -207,7 +282,7 @@ HRESULT create_fence(uint64_t initial_value, uint32_t flags, const void* riid, v
         b.destroy_semaphore(b.device, sem, nullptr);
         return kOutOfMemory;
     }
-    *f = Fence{{g_vt_fence, "d3d12_xs.dll", "ID3D12Fence", &kFenceIid}, sem, flags, 1};
+    *f = Fence{{g_vt_fence, "d3d12_xs.dll", "ID3D12Fence", &kFenceIid}, sem, flags, 1, initial_value, false};
     static constinit uint64_t created = 0;
     if (rt::should_log(rt::bump(&created), 32))
         Line()

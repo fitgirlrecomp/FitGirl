@@ -292,6 +292,20 @@ bool create() {
     LOAD(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
     LOAD(buffer_device_address_of, PFN_vkGetBufferDeviceAddress, "vkGetBufferDeviceAddress");
     LOAD(destroy_query_pool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
+    LOAD(create_image, PFN_vkCreateImage, "vkCreateImage");
+    LOAD(destroy_image, PFN_vkDestroyImage, "vkDestroyImage");
+    LOAD(image_memory_requirements, PFN_vkGetImageMemoryRequirements,
+         "vkGetImageMemoryRequirements");
+    LOAD(bind_image_memory, PFN_vkBindImageMemory, "vkBindImageMemory");
+    LOAD(cmd_clear_color_image, PFN_vkCmdClearColorImage, "vkCmdClearColorImage");
+    LOAD(cmd_copy_image_to_buffer, PFN_vkCmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
+    LOAD(queue_wait_idle, PFN_vkQueueWaitIdle, "vkQueueWaitIdle");
+    LOAD(unmap_memory, PFN_vkUnmapMemory, "vkUnmapMemory");
+    LOAD(invalidate_mapped_memory, PFN_vkInvalidateMappedMemoryRanges,
+         "vkInvalidateMappedMemoryRanges");
+    b.images = b.create_image && b.destroy_image && b.image_memory_requirements &&
+               b.bind_image_memory && b.cmd_clear_color_image && b.cmd_copy_image_to_buffer &&
+               b.queue_wait_idle && b.unmap_memory && b.invalidate_mapped_memory;
     if (b.external_memory_host)
         LOAD(host_pointer_properties, PFN_vkGetMemoryHostPointerPropertiesEXT,
              "vkGetMemoryHostPointerPropertiesEXT");
@@ -339,6 +353,15 @@ const Backend& get() {
 VkResult submit(const VkSubmitInfo2* infos, uint32_t count) {
     AcquireSRWLockExclusive(&g_backend.queue_lock);
     const VkResult r = g_backend.queue_submit2(g_backend.queue, count, infos, VK_NULL_HANDLE);
+    ReleaseSRWLockExclusive(&g_backend.queue_lock);
+    return r;
+}
+
+VkResult submit_and_wait(const VkSubmitInfo2* infos, uint32_t count) {
+    AcquireSRWLockExclusive(&g_backend.queue_lock);
+    VkResult r = g_backend.queue_submit2(g_backend.queue, count, infos, VK_NULL_HANDLE);
+    if (r == VK_SUCCESS)
+        r = g_backend.queue_wait_idle(g_backend.queue);
     ReleaseSRWLockExclusive(&g_backend.queue_lock);
     return r;
 }

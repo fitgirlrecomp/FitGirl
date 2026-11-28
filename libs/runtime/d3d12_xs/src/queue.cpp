@@ -170,6 +170,13 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
         }
         l.kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
     }
+    // Frame output: the first presents are read back and written as PPM files (the GPU work
+    // submitted so far is waited for), so a frame is observable without a window.
+    if (n <= 3 && entries != nullptr && count != 0) {
+        const auto* plane = reinterpret_cast<const uint64_t*>(entries[2]);
+        if (plane != nullptr)
+            resource_dump_ppm(reinterpret_cast<const void*>(plane[0]), "frame");
+    }
     (void)self;
     return kOk;
 }
