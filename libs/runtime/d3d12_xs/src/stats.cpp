@@ -28,6 +28,8 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "shader_translate_us",
                                         "unresolved_list_ops",
                                         "texture_layout_transitions",
+                                        "final_pipelines",
+                                        "clears",
                                         "presents",
                                         "frame_event_waits"};
 } // namespace

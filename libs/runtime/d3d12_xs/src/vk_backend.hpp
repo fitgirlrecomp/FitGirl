@@ -71,6 +71,17 @@ struct Backend {
     float timestamp_period = 0;      // ... ::timestampPeriod (ns per tick; 0: none)
     uint32_t timestamp_valid_bits = 0; // of the queue family used
     PFN_vkDestroyQueryPool destroy_query_pool = nullptr;
+    // Images (render targets and textures backed by device memory); optional.
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetImageMemoryRequirements image_memory_requirements = nullptr;
+    PFN_vkBindImageMemory bind_image_memory = nullptr;
+    PFN_vkCmdClearColorImage cmd_clear_color_image = nullptr;
+    PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
+    PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
+    PFN_vkUnmapMemory unmap_memory = nullptr;
+    PFN_vkInvalidateMappedMemoryRanges invalidate_mapped_memory = nullptr;
+    bool images = false; // all of the above loaded
 };
 
 // Creates the instance and the device once; later calls return the same result. Logs each step
@@ -81,5 +92,9 @@ const Backend& get();
 
 // Submits under the queue lock. Returns the VkResult.
 VkResult submit(const VkSubmitInfo2* infos, uint32_t count);
+
+// Submits and waits for the queue to go idle (everything submitted so far finishes). For
+// one-off work such as an image's first layout transition or a frame read-back.
+VkResult submit_and_wait(const VkSubmitInfo2* infos, uint32_t count);
 
 } // namespace vkb

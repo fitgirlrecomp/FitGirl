@@ -68,6 +68,11 @@ struct Resource {
     bool title_heap;    // ... and came from the title's XMem allocation hook
     uint64_t import_start, import_bytes, import_device; // the imported guest range
     bool in_table;                                      // ... entered in g_va (64 KiB pages)
+    // Device image backing of a texture (images section below); null until first requested.
+    VkImage vk_image;
+    VkDeviceMemory vk_image_memory;
+    VkFormat vk_format;
+    uint8_t image_state; // 0 not tried, 1 ready, 2 unsupported
 };
 
 // ---- Guest GPU virtual addresses (rt/va_table.hpp) ----------------------------------------
@@ -387,6 +392,12 @@ uint32_t resource_release(Resource* r) {
             remap_overlapping(r->import_start, r->import_start + r->import_bytes);
         }
         ReleaseSRWLockExclusive(&g_import_lock);
+        if (r->vk_image != VK_NULL_HANDLE) {
+            // ASSUMPTION: the title does not release a render target while the GPU still uses
+            // it (D3D12 requires the same); deferred destruction is not implemented yet.
+            b.destroy_image(b.device, r->vk_image, nullptr);
+            b.free_memory(b.device, r->vk_image_memory, nullptr);
+        }
         if (r->vk_buffer != VK_NULL_HANDLE) {
             b.destroy_buffer(b.device, r->vk_buffer, nullptr);
             b.free_memory(b.device, r->vk_memory, nullptr); // the title memory stays the title's
@@ -502,6 +513,399 @@ bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc) 
     return true;
 }
 
+// ---- Images ------------------------------------------------------------------------------------
+
+namespace {
+
+constinit void* g_image_lock = nullptr;
+constinit VkCommandPool g_oneshot_pool = VK_NULL_HANDLE;
+
+VkFormat vk_format_of(uint32_t dxgi) {
+    switch (dxgi) {
+    case 2:  return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case 10: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case 16: return VK_FORMAT_R32G32_SFLOAT;
+    case 24: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case 26: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case 27:
+    case 28: return VK_FORMAT_R8G8B8A8_UNORM;
+    case 29: return VK_FORMAT_R8G8B8A8_SRGB;
+    case 41: return VK_FORMAT_R32_SFLOAT;
+    case 54: return VK_FORMAT_R16_SFLOAT;
+    case 61: return VK_FORMAT_R8_UNORM;
+    case 87: return VK_FORMAT_B8G8R8A8_UNORM;
+    case 91: return VK_FORMAT_B8G8R8A8_SRGB;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+// Records `record` into a one-time command buffer, submits it and waits for the queue to go
+// idle. Caller holds g_image_lock.
+template <class F>
+VkResult one_shot(F record) {
+    const auto& b = vkb::get();
+    if (g_oneshot_pool == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo pi{};
+        pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pi.queueFamilyIndex = b.queue_family;
+        const VkResult r = b.create_command_pool(b.device, &pi, nullptr, &g_oneshot_pool);
+        if (r != VK_SUCCESS)
+            return r;
+    }
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = g_oneshot_pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkResult r = b.allocate_command_buffers(b.device, &ai, &cb);
+    if (r != VK_SUCCESS)
+        return r;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    r = b.begin_command_buffer(cb, &bi);
+    if (r == VK_SUCCESS) {
+        record(cb);
+        r = b.end_command_buffer(cb);
+    }
+    if (r == VK_SUCCESS) {
+        VkCommandBufferSubmitInfo cbs{};
+        cbs.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cbs.commandBuffer = cb;
+        VkSubmitInfo2 si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cbs;
+        r = vkb::submit_and_wait(&si, 1);
+    }
+    b.free_command_buffers(b.device, g_oneshot_pool, 1, &cb);
+    return r;
+}
+
+void barrier_to_general(VkCommandBuffer cb, VkImage image) {
+    VkImageMemoryBarrier2 ib{};
+    ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    ib.srcAccessMask = 0;
+    ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = image;
+    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                           VK_REMAINING_ARRAY_LAYERS};
+    VkDependencyInfo di{};
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &ib;
+    vkb::get().cmd_pipeline_barrier2(cb, &di);
+}
+
+void image_refuse(Resource* r, const char* why) {
+    r->image_state = 2;
+    Line()
+        .str("d3d12_xs.dll: texture has no image backing: ")
+        .str(why)
+        .kv("dim", r->desc.dimension)
+        .kv("format", r->desc.format)
+        .kv("width", r->desc.width)
+        .kv("height", r->desc.height)
+        .kv("samples", r->desc.sample_count)
+        .kv("flags", r->desc.flags)
+        .emit();
+}
+
+// Creates the image and its device-local memory, and moves it to GENERAL. Caller holds
+// g_image_lock.
+void create_image_backing(Resource* r) {
+    const auto& b = vkb::get();
+    if (!b.images || r->desc.dimension != 3 || r->desc.width == 0 || r->desc.height == 0 ||
+        r->desc.width > 16384 || r->desc.height > 16384) {
+        image_refuse(r, "not a supported 2D texture");
+        return;
+    }
+    const VkFormat format = vk_format_of(r->desc.format);
+    if (format == VK_FORMAT_UNDEFINED) {
+        image_refuse(r, "DXGI format has no Vulkan mapping yet");
+        return;
+    }
+    if (r->desc.sample_count > 1) {
+        image_refuse(r, "multisampled textures are not supported yet");
+        return;
+    }
+    VkImageCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = format;
+    ci.extent = {static_cast<uint32_t>(r->desc.width), r->desc.height, 1};
+    ci.mipLevels = r->desc.mip_levels != 0 ? r->desc.mip_levels : 1;
+    ci.arrayLayers = r->desc.depth_or_array_size != 0 ? r->desc.depth_or_array_size : 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT;
+    if ((r->desc.flags & 0x1) != 0) // ALLOW_RENDER_TARGET
+        ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if ((r->desc.flags & 0x4) != 0) // ALLOW_UNORDERED_ACCESS
+        ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage image = VK_NULL_HANDLE;
+    VkResult vr = b.create_image(b.device, &ci, nullptr, &image);
+    if (vr != VK_SUCCESS) {
+        Line().str("d3d12_xs.dll: vkCreateImage failed").kv("VkResult", static_cast<uint32_t>(vr)).emit();
+        r->image_state = 2;
+        return;
+    }
+    VkMemoryRequirements req{};
+    b.image_memory_requirements(b.device, image, &req);
+    uint32_t type = ~0u;
+    for (uint32_t i = 0; i < b.memory.memoryTypeCount; ++i)
+        if ((req.memoryTypeBits & (1u << i)) != 0 &&
+            (b.memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            type = i;
+            break;
+        }
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    if (type != ~0u) {
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        vr = b.allocate_memory(b.device, &mai, nullptr, &memory);
+    } else {
+        vr = VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (vr == VK_SUCCESS)
+        vr = b.bind_image_memory(b.device, image, memory, 0);
+    if (vr == VK_SUCCESS)
+        vr = one_shot([&](VkCommandBuffer cb) { barrier_to_general(cb, image); });
+    if (vr != VK_SUCCESS) {
+        Line().str("d3d12_xs.dll: image backing failed").kv("VkResult", static_cast<uint32_t>(vr)).emit();
+        if (memory != VK_NULL_HANDLE)
+            b.free_memory(b.device, memory, nullptr);
+        b.destroy_image(b.device, image, nullptr);
+        r->image_state = 2;
+        return;
+    }
+    r->vk_image = image;
+    r->vk_image_memory = memory;
+    r->vk_format = format;
+    r->image_state = 1;
+    static constinit uint64_t made = 0;
+    if (rt::should_log(rt::bump(&made), 32))
+        Line()
+            .str("d3d12_xs.dll: texture image created")
+            .kv("width", r->desc.width)
+            .kv("height", r->desc.height)
+            .kv("mips", ci.mipLevels)
+            .kv("layers", ci.arrayLayers)
+            .kv("dxgi_format", r->desc.format)
+            .kv("vk_format", static_cast<uint32_t>(format))
+            .kv("bytes", req.size)
+            .emit();
+}
+
+} // namespace
+
+bool resource_image(const void* resource, ImageRef* out) {
+    auto* r = const_cast<Resource*>(static_cast<const Resource*>(resource));
+    if (r == nullptr || r->header.magic != rt::com::kObjectMagic ||
+        r->header.vtable != g_vt_resource)
+        return false;
+    AcquireSRWLockExclusive(&g_image_lock);
+    if (r->image_state == 0)
+        create_image_backing(r);
+    const bool ok = r->image_state == 1;
+    if (ok)
+        *out = ImageRef{r->vk_image, r->vk_format, static_cast<uint32_t>(r->desc.width),
+                        r->desc.height, r->desc.mip_levels != 0 ? r->desc.mip_levels : 1u,
+                        r->desc.depth_or_array_size != 0 ? r->desc.depth_or_array_size : 1u};
+    ReleaseSRWLockExclusive(&g_image_lock);
+    return ok;
+}
+
+namespace {
+
+float half_to_float(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    float v;
+    if (e == 0)
+        v = static_cast<float>(m) * (1.0f / 16777216.0f); // subnormal: m * 2^-24
+    else if (e == 31)
+        v = m != 0 ? 0.0f : 65504.0f;
+    else {
+        uint32_t bits = ((e + 112) << 23) | (m << 13);
+        __builtin_memcpy(&v, &bits, 4);
+    }
+    return s != 0 ? -v : v;
+}
+uint8_t to_u8(float v) {
+    if (!(v > 0.0f))
+        return 0;
+    if (v >= 1.0f)
+        return 255;
+    return static_cast<uint8_t>(v * 255.0f + 0.5f);
+}
+
+} // namespace
+
+bool resource_dump_ppm(const void* resource, const char* kind) {
+    ImageRef img{};
+    if (!resource_image(resource, &img))
+        return false;
+    const auto& b = vkb::get();
+    uint32_t bpp = 0;
+    switch (img.format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        bpp = 4;
+        break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        bpp = 8;
+        break;
+    default:
+        Line().str("d3d12_xs.dll: frame dump: format not handled").kv("vk_format", static_cast<uint32_t>(img.format)).emit();
+        return false;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(img.width) * img.height * bpp;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkResult vr = b.create_buffer(b.device, &bci, nullptr, &buf);
+    if (vr != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req{};
+    b.buffer_memory_requirements(b.device, buf, &req);
+    uint32_t type = ~0u;
+    constexpr VkMemoryPropertyFlags kWant =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < b.memory.memoryTypeCount; ++i)
+        if ((req.memoryTypeBits & (1u << i)) != 0 &&
+            (b.memory.memoryTypes[i].propertyFlags & kWant) == kWant) {
+            type = i;
+            break;
+        }
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    bool ok = false;
+    if (type != ~0u) {
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        vr = b.allocate_memory(b.device, &mai, nullptr, &mem);
+        if (vr == VK_SUCCESS)
+            vr = b.bind_buffer_memory(b.device, buf, mem, 0);
+        if (vr == VK_SUCCESS) {
+            AcquireSRWLockExclusive(&g_image_lock);
+            vr = one_shot([&](VkCommandBuffer cb) {
+                VkBufferImageCopy c{};
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.imageExtent = {img.width, img.height, 1};
+                // Make everything written so far visible to the copy.
+                VkMemoryBarrier mb{};
+                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+                b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr,
+                                       0, nullptr);
+                b.cmd_copy_image_to_buffer(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &c);
+            });
+            ReleaseSRWLockExclusive(&g_image_lock);
+        }
+        if (vr == VK_SUCCESS)
+            vr = b.map_memory(b.device, mem, 0, VK_WHOLE_SIZE, 0, &mapped);
+        if (vr == VK_SUCCESS && mapped != nullptr) {
+            char head[48];
+            uint32_t hn = 0;
+            const char* p = "P6\n";
+            for (; *p != 0; ++p)
+                head[hn++] = *p;
+            auto put = [&](uint32_t v) {
+                char t[12];
+                uint32_t n = 0;
+                do {
+                    t[n++] = static_cast<char>('0' + v % 10);
+                    v /= 10;
+                } while (v != 0);
+                while (n != 0)
+                    head[hn++] = t[--n];
+            };
+            put(img.width);
+            head[hn++] = ' ';
+            put(img.height);
+            head[hn++] = '\n';
+            for (const char* q = "255\n"; *q != 0; ++q)
+                head[hn++] = *q;
+            const uint64_t total = hn + static_cast<uint64_t>(img.width) * img.height * 3;
+            auto* ppm = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, total));
+            if (ppm != nullptr) {
+                __builtin_memcpy(ppm, head, hn);
+                uint8_t* o = ppm + hn;
+                const auto* src = static_cast<const uint8_t*>(mapped);
+                const uint64_t px = static_cast<uint64_t>(img.width) * img.height;
+                uint64_t nonzero = 0;
+                for (uint64_t i = 0; i < px; ++i, o += 3, src += bpp) {
+                    switch (img.format) {
+                    case VK_FORMAT_B8G8R8A8_UNORM:
+                    case VK_FORMAT_B8G8R8A8_SRGB:
+                        o[0] = src[2], o[1] = src[1], o[2] = src[0];
+                        break;
+                    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
+                        uint32_t v;
+                        __builtin_memcpy(&v, src, 4);
+                        o[0] = static_cast<uint8_t>((v & 0x3ff) >> 2);
+                        o[1] = static_cast<uint8_t>(((v >> 10) & 0x3ff) >> 2);
+                        o[2] = static_cast<uint8_t>(((v >> 20) & 0x3ff) >> 2);
+                        break;
+                    }
+                    case VK_FORMAT_R16G16B16A16_SFLOAT: {
+                        uint16_t h[3];
+                        __builtin_memcpy(h, src, 6);
+                        o[0] = to_u8(half_to_float(h[0]));
+                        o[1] = to_u8(half_to_float(h[1]));
+                        o[2] = to_u8(half_to_float(h[2]));
+                        break;
+                    }
+                    default:
+                        o[0] = src[0], o[1] = src[1], o[2] = src[2];
+                    }
+                    nonzero += (o[0] | o[1] | o[2]) != 0;
+                }
+                const uint64_t hash = dump_blob(kind, ppm, total);
+                Line()
+                    .str("d3d12_xs.dll: frame dump")
+                    .kv("width", img.width)
+                    .kv("height", img.height)
+                    .kv("vk_format", static_cast<uint32_t>(img.format))
+                    .kv("nonblack_pixels", nonzero)
+                    .kv("hash", hash)
+                    .emit();
+                HeapFree(GetProcessHeap(), 0, ppm);
+                ok = true;
+            }
+            b.unmap_memory(b.device, mem);
+        }
+    }
+    if (!ok)
+        Line().str("d3d12_xs.dll: frame dump failed").kv("VkResult", static_cast<uint32_t>(vr)).emit();
+    if (mem != VK_NULL_HANDLE)
+        b.free_memory(b.device, mem, nullptr);
+    b.destroy_buffer(b.device, buf, nullptr);
+    return ok;
+}
+
 void resource_setup() {
     init_vtable(g_vt_resource, "ID3D12Resource");
     g_vt_resource[6] = reinterpret_cast<void*>(&object_set_name);
@@ -550,7 +954,11 @@ HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                   0,
                   0,
                   0,
-                  false};
+                  false,
+                  VK_NULL_HANDLE,
+                  VK_NULL_HANDLE,
+                  VK_FORMAT_UNDEFINED,
+                  0};
     AcquireSRWLockExclusive(&g_import_lock);
     live_add(r);
     // Buffers are imported at creation: shaders may reach them through raw addresses, which

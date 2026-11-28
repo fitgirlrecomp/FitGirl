@@ -97,6 +97,23 @@ uint64_t va_table_device_address();
 // The title address and desc of one of our resources; false for anything else.
 bool resource_info(const void* resource, uint64_t* address, ResourceDesc* desc);
 void resource_setup();
+
+// Texture resources backed by a device-local VkImage (resource.cpp). The image is created on
+// first request, stays in VK_IMAGE_LAYOUT_GENERAL for its whole life (one layout, so the
+// guest's layout transitions need no translation yet; correct but not optimal), and holds NO
+// copy of the title's memory: the guest's linear layout (xg_xs.dll) and this image are
+// separate storage until a resource's contents are exchanged explicitly.
+struct ImageRef {
+    VkImage image;
+    VkFormat format;
+    uint32_t width, height, mips, layers;
+};
+// False when `resource` is not one of our 2D textures, or its format/sample count has no
+// mapping yet (logged once per resource).
+bool resource_image(const void* resource, ImageRef* out);
+// Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and
+// writes it as a binary PPM through dump_blob(kind, ...). False when it cannot (logged).
+bool resource_dump_ppm(const void* resource, const char* kind);
 HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                                   uint32_t initial_state, const void* clear_value, const void* riid,
                                   void** out);
@@ -182,6 +199,11 @@ HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, vo
 // CreateCommandSignature (command_signature.cpp).
 HRESULT create_command_signature(const void* desc, const void* root_signature, const void* riid,
                                  void** out, void* caller);
+
+// Console slot 55 (pipeline.cpp): final graphics pipeline from an ISA graphics pipeline plus a
+// state block (recorded; not executable).
+HRESULT create_final_pipeline(const void* base, uint64_t count, const void* state, const void* riid,
+                              void** out, void* caller);
 
 // Console slot 86 (pipeline.cpp): pipeline from a D3D12_PIPELINE_STATE_STREAM_DESC.
 HRESULT create_pipeline_from_stream(const void* desc, const void* riid, void** out, void* caller);

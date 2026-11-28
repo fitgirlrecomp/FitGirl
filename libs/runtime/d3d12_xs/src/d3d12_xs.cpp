@@ -529,6 +529,13 @@ bool readable(uint64_t address, uint64_t bytes) {
              reinterpret_cast<uint64_t>(out));
 }
 
+// Console slot 55: final graphics pipeline (base pipeline, count, state block, riid, out)
+// (pipeline.cpp).
+HRESULT device_final_pipeline(const Object*, const void* base, uint64_t count, const void* state,
+                              const void* riid, void** out) {
+    return d3d::create_final_pipeline(base, count, state, riid, out, __builtin_return_address(0));
+}
+
 // Console slot 57: graphics pipeline from precompiled RDNA2 code (desc, riid, out) (pipeline.cpp).
 HRESULT device_isa_graphics_pipeline(const Object*, const void* desc, const void* riid,
                                      void** out) {
@@ -626,6 +633,7 @@ void setup() {
     g_vt_device[86] = reinterpret_cast<void*>(&device_pipeline_from_stream);
     g_vt_device[67] = reinterpret_cast<void*>(&device_isa_pipeline);
     g_vt_device[57] = reinterpret_cast<void*>(&device_isa_graphics_pipeline);
+    g_vt_device[55] = reinterpret_cast<void*>(&device_final_pipeline);
     d3d::heap_setup();
     d3d::resource_setup();
     g_vt_device[78] = reinterpret_cast<void*>(&set_frame_interval);

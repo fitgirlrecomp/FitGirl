@@ -633,6 +633,83 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
     return kOk;
 }
 
+// ---- Console slot 55: the final graphics pipeline ----------------------------------------------
+//
+// Slot 55 (a, count, state, riid, out): `a` is an ISA graphics pipeline from slot 57 (checked:
+// it must be one of ours), `count` was 1, `state` points at a block the title builds on its
+// stack (0x140 bytes read here: the call site fills 8 entries of 0x28 bytes, the first with
+// {2, 0, 0, 1, 0, 5, 6, 1, ...} and the rest with a repeating 10-dword group ending in the
+// mask 0xf, the shape of a per-render-target blend description; that reading is a HYPOTHESIS)
+// and riid is a console interface {765a30f3-f624-4c6f-a828-ace948622445}. The object records
+// all of it and keeps its base pipeline alive. It is NOT executable: no VkPipeline is built.
+constexpr rt::Guid kFinalPipelineIid = rt::guid("765a30f3-f624-4c6f-a828-ace948622445");
+constexpr uint32_t kFinalStateBytes = 0x140;
+struct FinalPipeline {
+    Object header;
+    uint32_t refs;
+    uint32_t count;
+    IsaPipeline* base;
+    uint8_t state[kFinalStateBytes];
+};
+constinit void* g_vt_final_pipeline[rt::com::kSlots] = {};
+uint32_t final_pipeline_add_ref(FinalPipeline* p) {
+    return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
+}
+uint32_t final_pipeline_release(FinalPipeline* p) {
+    const uint32_t left = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
+    if (left == 0) {
+        isa_pipeline_release(p->base);
+        HeapFree(GetProcessHeap(), 0, p);
+    }
+    return left;
+}
+
+HRESULT create_final_pipeline(const void* base, uint64_t count, const void* state,
+                              const void* riid, void** out, void* caller) {
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    const auto* b = static_cast<const IsaPipeline*>(base);
+    if (b == nullptr || b->header.magic != rt::com::kObjectMagic ||
+        b->header.vtable != g_vt_isa_pipeline || !b->graphics || riid == nullptr ||
+        !rt::same(riid, kFinalPipelineIid) || state == nullptr)
+        rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 55 (unexpected arguments)", caller,
+                 reinterpret_cast<uint64_t>(base), count, reinterpret_cast<uint64_t>(state),
+                 riid != nullptr && rt::same(riid, kFinalPipelineIid));
+    auto* p = static_cast<FinalPipeline*>(
+        HeapAlloc(GetProcessHeap(), 0x8 /* zero */, sizeof(FinalPipeline)));
+    if (p == nullptr)
+        return kOutOfMemory;
+    static constinit uint32_t once = 0;
+    init_vtable_once(g_vt_final_pipeline, &once, [](void**) {
+        g_vt_final_pipeline[1] = reinterpret_cast<void*>(&final_pipeline_add_ref);
+        g_vt_final_pipeline[2] = reinterpret_cast<void*>(&final_pipeline_release);
+        g_vt_final_pipeline[6] = reinterpret_cast<void*>(&object_set_name);
+        g_vt_final_pipeline[7] = reinterpret_cast<void*>(&pipeline_get_device);
+    });
+    p->header = Object{g_vt_final_pipeline, "d3d12_xs.dll",
+                       "ID3D12PipelineState(final graphics, not executable)", &kFinalPipelineIid};
+    p->refs = 1;
+    p->count = static_cast<uint32_t>(count);
+    p->base = const_cast<IsaPipeline*>(b);
+    isa_pipeline_add_ref(p->base);
+    __builtin_memcpy(p->state, state, kFinalStateBytes);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    stats::add(stats::kFinalPipelines);
+    if (rt::should_log(n, 32))
+        Line()
+            .str("d3d12_xs.dll: final graphics pipeline #")
+            .dec(n)
+            .kv("base", reinterpret_cast<uint64_t>(base))
+            .kv("count", count)
+            .kv("caller", reinterpret_cast<uint64_t>(caller))
+            .str(" (recorded, no VkPipeline)")
+            .emit();
+    *out = p;
+    return kOk;
+}
+
 uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
     const uint64_t hash = fnv1a64(p, bytes);
