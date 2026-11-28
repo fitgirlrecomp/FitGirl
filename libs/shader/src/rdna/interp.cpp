@@ -1324,7 +1324,9 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 addr = wave.s[in.sbase] | (uint64_t{wave.s[in.sbase + 1]} << 32);
             } else { // V#: base address 47:0, num_records in dword 2 (bytes when stride is 0)
                 addr = wave.s[in.sbase] | (uint64_t{wave.s[in.sbase + 1] & 0xffff} << 32);
-                limit_bytes = wave.s[in.sbase + 2];
+                const uint64_t stride = (wave.s[in.sbase + 1] >> 16) & 0x3fff;
+                // bytes when the stride is 0, else elements of `stride` bytes (see the translator)
+                limit_bytes = stride != 0 ? stride * wave.s[in.sbase + 2] : wave.s[in.sbase + 2];
             }
             uint64_t off = static_cast<uint64_t>(static_cast<int64_t>(in.mem_offset));
             if (in.soffset != op::kNull)

@@ -1174,10 +1174,18 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
             suffix.empty() ? 1 : static_cast<unsigned>(std::stoul(std::string(suffix.substr(1))));
         const uint32_t lo = load(T, sgpr(in.sbase));
         uint32_t hi = load(T, sgpr(static_cast<uint16_t>(in.sbase + 1)));
-        uint32_t limit = 0;
+        uint32_t limit = 0; // bytes, 64-bit
         if (buffer) {
+            const uint32_t d1 = hi;
             hi = op2(T, OpBitwiseAnd, hi, m_.u32(0xffff));
-            limit = load(T, sgpr(static_cast<uint16_t>(in.sbase + 2)));
+            const uint32_t records = op1(m_.t_u64, OpUConvert, load(T, sgpr(static_cast<uint16_t>(in.sbase + 2))));
+            const uint32_t stride = op1(m_.t_u64, OpUConvert,
+                op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, d1, m_.u32(16)), m_.u32(0x3fff)));
+            // num_records counts bytes when the stride is 0, else elements of `stride` bytes (the
+            // title's own constant buffer V# has stride 16 and 6 records for 96 bytes and its shaders
+            // read well past byte 6: bytes-only would make every such read out of range).
+            limit = select(m_.t_u64, op2(m_.t_bool, OpINotEqual, stride, m_.u64(0)),
+                           op2(m_.t_u64, OpIMul, stride, records), records);
         }
         const uint32_t base = addr64(lo, hi);
         uint32_t off = m_.u32(static_cast<uint32_t>(in.mem_offset));
@@ -1192,7 +1200,8 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
             }
             // V# bounds: dwords past num_records (bytes, stride 0) read 0
             store(tmp_, m_.u32(0));
-            const uint32_t inside = op2(B, OpULessThanEqual, op2(T, OpIAdd, o, m_.u32(4)), limit);
+            const uint32_t inside = op2(B, OpULessThanEqual,
+                                        op1(m_.t_u64, OpUConvert, op2(T, OpIAdd, o, m_.u32(4))), limit);
             if_then(inside, [&] { store(tmp_, mem_load(a)); });
             swrite(static_cast<uint16_t>(in.sdata + i), load(T, tmp_));
         }

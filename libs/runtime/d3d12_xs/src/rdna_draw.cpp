@@ -448,3 +448,9 @@ void rdna_setup(void** vt) {
 }
 
 } // namespace d3d
+
+// Test hook (exported): reads `count` (x, y) RGBA8 pixels of a title render-target resource into
+// `rgba`. Waits for the queue to go idle. Returns 0 on success.
+extern "C" int32_t XRuntimeProbeTexture(void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba) {
+    return d3d::resource_probe_pixels(resource, xy, count, rgba) ? 0 : static_cast<int32_t>(0x80004005);
+}

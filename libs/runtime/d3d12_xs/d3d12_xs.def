@@ -21,3 +21,4 @@ EXPORTS
     XRuntimeSetScissor
     XRuntimeGetBufferAllocation
     XRuntimeAttachAllocationOwner
+    XRuntimeProbeTexture
