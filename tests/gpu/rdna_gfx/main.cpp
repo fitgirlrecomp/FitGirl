@@ -6,7 +6,7 @@
 // finds the covered pixels, and the interpreter runs the PS on them with barycentrics I, J and
 // the vertices' parameters.
 //
-//   rdna-gfx VS PS [--interp] [--fault]
+//   rdna-gfx VS PS [--interp] [--fault] [--reference-ps PS2]
 //
 // VS / PS: RDNA2 text (.s, assembled wave64 with llvm-mc-19) or raw code (.bin, from the
 // title; outside the repository). Both use the title's VS ABI (decoded from its code and
@@ -16,7 +16,8 @@
 // interpolated inputs). Push constants: s0..s9 for both stages.
 // Comparison: exact, or with --interp at most 1 per 8-bit channel (the GPU rasterizer and the
 // CPU compute the interpolation with different arithmetic; justified tolerance, stated).
-// --fault perturbs one reference pixel: the comparison must fail.
+// --fault perturbs one reference pixel; --reference-ps runs another PS in the reference (a
+// negative control on the program itself): either way the comparison must fail.
 // Exit: 0 equal, 1 different / failure, 77 skip.
 #include <harness/process.hpp>
 
@@ -128,18 +129,22 @@ constexpr uint32_t kVerts = 256, kMatrix = 512; // byte offsets in the buffer (t
 int main(int argc, char** argv) {
     std::vector<std::string> paths;
     bool fault = false, interp = false;
+    std::string reference_ps;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--fault")
             fault = true;
         else if (a == "--interp")
             interp = true;
+        else if (a == "--reference-ps" && i + 1 < argc)
+            reference_ps = argv[++i];
         else
             paths.push_back(a);
     }
     if (paths.size() != 2)
         die(1, "usage: rdna-gfx VS PS [--interp] [--fault]");
     const auto vs = program_of(paths[0]), ps = program_of(paths[1]);
+    const auto ref_ps = reference_ps.empty() ? ps : program_of(reference_ps);
     shader::rdna::ComputeOptions vo, fo;
     vo.stage = shader::rdna::Stage::vertex;
     fo.stage = shader::rdna::Stage::fragment;
@@ -569,7 +574,7 @@ int main(int argc, char** argv) {
             if (done && vm && !exec)
                 killed[lane] = true;
         };
-        auto r = shader::rdna::run(ps, w, m);
+        auto r = shader::rdna::run(ref_ps, w, m);
         if (!r)
             die(1, "PS interpreter: " + r.error().message);
         for (unsigned l = 0; l < count; ++l)
