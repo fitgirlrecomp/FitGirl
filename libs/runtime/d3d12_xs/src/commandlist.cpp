@@ -300,8 +300,20 @@ void list_copy_buffer_region(CommandList* l, void* dst, uint64_t dst_offset, voi
     vkb::get().cmd_copy_buffer(l->cb, vs, vd, 1, &c);
 }
 
-// ---- Compute (public ID3D12GraphicsCommandList slots; ASSUMED for the console list until the
-// title calls them) ---------------------------------------------------------------------------
+// ---- Compute ---------------------------------------------------------------------------------
+//
+// Console list slot order, from the package's XboxBvhBuilder.dll (its compute recording; every
+// command reaches the vtable because the inline packet path at list+0x18 never has room) and the
+// title: public order up to slot 26, then public + 4 from public 28 on, up to the end of the
+// public ID3D12GraphicsCommandList (59 -> 63); higher slots are console-specific.
+//   14 Dispatch(0x200, 1, 1)                  25 SetPipelineState(pso)
+//   26 ResourceBarrier(1, {UAV, null})        32 SetDescriptorHeaps(2, heaps)       (public 28)
+//   33 SetComputeRootSignature(rs)  (29)      37 SetComputeRoot32BitConstant(2, 0x4000, 0) (33)
+//   39 SetComputeRoot32BitConstants(0, n, data, 0) (35)
+//   43 root SRV (index, VA) (39)              45 root UAV (index, VA), 77 calls (41)
+//   41 root CBV (37): by the same shift, not yet seen in a call.
+//   80 console dispatch (x, 1, 1, flags 0x20 / 0x8020)
+// Argument shapes match each public method; the console-only meaning of 80's flags is unknown.
 
 void reset_compute_state(CommandList* l) {
     l->descriptor_heaps[0] = l->descriptor_heaps[1] = nullptr;
@@ -312,10 +324,10 @@ void reset_compute_state(CommandList* l) {
     __builtin_memset(l->push, 0, sizeof l->push);
 }
 
-// 29 SetComputeRootSignature: binds the layout; root arguments become undefined (D3D12).
+// 33 SetComputeRootSignature (public 29): binds the layout; root arguments become undefined (D3D12).
 void list_set_compute_root_signature(CommandList* l, const void* rs) {
     static constinit uint64_t calls = 0;
-    log_call(&l->meta, 29, "SetComputeRootSignature", &calls, __builtin_return_address(0),
+    log_call(&l->meta, 33, "SetComputeRootSignature", &calls, __builtin_return_address(0),
              reinterpret_cast<uint64_t>(rs));
     l->compute_root = root_signature_layout(rs);
     l->root_valid = 0;
@@ -354,11 +366,11 @@ const RootParam* root_param(CommandList* l, uint32_t index, uint32_t want_type, 
     return p;
 }
 
-// 35 SetComputeRoot32BitConstants(param, count, data, offset in words); 33 sets one.
+// 39 SetComputeRoot32BitConstants (public 35)(param, count, data, offset in words); 37 sets one.
 void list_set_compute_root_constants(CommandList* l, uint32_t index, uint32_t count,
                                      const void* data, uint32_t offset) {
     static constinit uint64_t calls = 0;
-    log_call(&l->meta, 35, "SetComputeRoot32BitConstants", &calls, __builtin_return_address(0),
+    log_call(&l->meta, 39, "SetComputeRoot32BitConstants", &calls, __builtin_return_address(0),
              index, count, offset);
     const RootParam* p = root_param(l, index, 1, "SetComputeRoot32BitConstants");
     if (p == nullptr || data == nullptr || offset + count > p->words)
@@ -371,7 +383,7 @@ void list_set_compute_root_constant(CommandList* l, uint32_t index, uint32_t val
     list_set_compute_root_constants(l, index, 1, &value, offset);
 }
 
-// 37/39/41 SetComputeRoot{ConstantBuffer,ShaderResource,UnorderedAccess}View(param, guest VA).
+// 41/43/45 SetComputeRoot{ConstantBuffer,ShaderResource,UnorderedAccess}View (public 37/39/41)(param, guest VA).
 void set_root_descriptor(CommandList* l, uint32_t index, uint64_t va, uint32_t type,
                          const char* what) {
     const RootParam* p = root_param(l, index, type, what);
@@ -444,6 +456,15 @@ void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     stats::add(stats::kDispatches);
 }
 
+// Console slot 80 (x, y, z, flags): dispatch with console flags (XboxBvhBuilder passes 0x20 and
+// 0x8020); the flags' meaning is unknown and logged; the dispatch itself is slot 14's.
+void list_dispatch_x(CommandList* l, uint32_t x, uint32_t y, uint32_t z, uint32_t flags) {
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 16))
+        Line().str("d3d12_xs.dll: console dispatch (slot 80)").kv("flags", flags).emit();
+    list_dispatch(l, x, y, z);
+}
+
 // 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
 void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
     static constinit uint64_t calls = 0;
@@ -468,12 +489,13 @@ void list_setup() {
     g_vt_list[14] = reinterpret_cast<void*>(&list_dispatch);
     g_vt_list[25] = reinterpret_cast<void*>(&list_set_pipeline_state);
     g_vt_list[26] = reinterpret_cast<void*>(&list_resource_barrier);
-    g_vt_list[29] = reinterpret_cast<void*>(&list_set_compute_root_signature);
-    g_vt_list[33] = reinterpret_cast<void*>(&list_set_compute_root_constant);
-    g_vt_list[35] = reinterpret_cast<void*>(&list_set_compute_root_constants);
-    g_vt_list[37] = reinterpret_cast<void*>(&list_set_compute_root_cbv);
-    g_vt_list[39] = reinterpret_cast<void*>(&list_set_compute_root_srv);
-    g_vt_list[41] = reinterpret_cast<void*>(&list_set_compute_root_uav);
+    g_vt_list[33] = reinterpret_cast<void*>(&list_set_compute_root_signature);
+    g_vt_list[37] = reinterpret_cast<void*>(&list_set_compute_root_constant);
+    g_vt_list[39] = reinterpret_cast<void*>(&list_set_compute_root_constants);
+    g_vt_list[41] = reinterpret_cast<void*>(&list_set_compute_root_cbv);
+    g_vt_list[43] = reinterpret_cast<void*>(&list_set_compute_root_srv);
+    g_vt_list[45] = reinterpret_cast<void*>(&list_set_compute_root_uav);
+    g_vt_list[80] = reinterpret_cast<void*>(&list_dispatch_x);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
     g_vt_list[139] = reinterpret_cast<void*>(&list_reset_x);
