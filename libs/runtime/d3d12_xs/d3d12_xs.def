@@ -4,3 +4,18 @@ EXPORTS
     D3D12SerializeVersionedRootSignature
     D3D12XboxCreateDevice
     XRuntimePresentBuffer
+    XRuntimeCreateGraphicsPipeline
+    XRuntimeCreateImage
+    XRuntimeCreateSampler
+    XRuntimeTransitionImage
+    XRuntimeUploadImage
+    XRuntimeReadImage
+    XRuntimeSetGraphicsPipeline
+    XRuntimeSetTexture
+    XRuntimeSetVertexBuffer
+    XRuntimeSetIndexBuffer
+    XRuntimeSetGraphicsConstants
+    XRuntimeBeginRendering
+    XRuntimeEndRendering
+    XRuntimeSetViewport
+    XRuntimeSetScissor

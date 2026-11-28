@@ -17,6 +17,8 @@ struct Backend {
     VkDevice device = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     VkQueue queue = VK_NULL_HANDLE; // graphics + compute; D3D12 queues share it for now
+    bool graphics = false;
+    VkPhysicalDeviceLimits limits{};
     bool timeline_semaphore = false;
     bool pipeline_statistics = false; // VkPhysicalDeviceFeatures::pipelineStatisticsQuery enabled
     bool buffer_device_address = false;
@@ -34,6 +36,25 @@ struct Backend {
     PFN_vkGetDeviceProcAddr get_device_proc = nullptr;
 
     // Device entry points used by the D3D12 objects (loaded once the device exists).
+    PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetImageMemoryRequirements image_requirements = nullptr;
+    PFN_vkBindImageMemory bind_image = nullptr;
+    PFN_vkCreateImageView create_image_view = nullptr;
+    PFN_vkDestroyImageView destroy_image_view = nullptr;
+    PFN_vkCreateSampler create_sampler = nullptr;
+    PFN_vkDestroySampler destroy_sampler = nullptr;
+    PFN_vkCmdBeginRendering cmd_begin_rendering = nullptr;
+    PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
+    PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
+    PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
+    PFN_vkCmdBindVertexBuffers2 cmd_bind_vertex_buffers2 = nullptr;
+    PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
+    PFN_vkCmdDraw cmd_draw = nullptr;
+    PFN_vkCmdDrawIndexed cmd_draw_indexed = nullptr;
+    PFN_vkCmdCopyBufferToImage cmd_copy_buffer_to_image = nullptr;
+    PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
     PFN_vkCreateSemaphore create_semaphore = nullptr;
     PFN_vkDestroySemaphore destroy_semaphore = nullptr;
     PFN_vkGetSemaphoreCounterValue get_semaphore_counter = nullptr;
