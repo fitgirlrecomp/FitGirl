@@ -12,20 +12,27 @@ namespace {
 
 const RootBinding* find_root(const Options* o, RootKind kind, const dxil_spv_d3d_binding* d) {
     for (const auto& r : o->root)
-        if (r.kind == kind && r.space == d->register_space && r.reg == d->register_index &&
+        if ((r.kind == kind || (kind == RootKind::srv && r.kind == RootKind::table_srv) ||
+             (kind == RootKind::uav && r.kind == RootKind::table_uav)) && r.space == d->register_space && r.reg == d->register_index &&
             d->range_size == 1)
             return &r;
     return nullptr;
 }
 
 void root_descriptor(dxil_spv_vulkan_binding& b, const RootBinding& r) {
-    b.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
-    b.root_constant_index = r.index;
+    if (r.kind == RootKind::table_srv || r.kind == RootKind::table_uav) {
+        b.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
+        b.set = 0;
+        b.binding = r.index;
+    } else {
+        b.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
+        b.root_constant_index = r.index;
+    }
 }
 
 dxil_spv_bool root_srv(void* o, const dxil_spv_d3d_binding* d, dxil_spv_srv_vulkan_binding* v) {
     const RootBinding* r = find_root(static_cast<const Options*>(o), RootKind::srv, d);
-    if (r == nullptr)
+    if (r == nullptr || (r->kind == RootKind::table_srv && d->alignment == 0))
         return DXIL_SPV_FALSE;
     root_descriptor(v->buffer_binding, *r);
     return DXIL_SPV_TRUE;
@@ -33,7 +40,8 @@ dxil_spv_bool root_srv(void* o, const dxil_spv_d3d_binding* d, dxil_spv_srv_vulk
 dxil_spv_bool root_uav(void* o, const dxil_spv_uav_d3d_binding* d, dxil_spv_uav_vulkan_binding* v) {
     const RootBinding* r =
         find_root(static_cast<const Options*>(o), RootKind::uav, &d->d3d_binding);
-    if (r == nullptr || d->has_counter)
+    if (r == nullptr || d->has_counter ||
+        (r->kind == RootKind::table_uav && d->d3d_binding.alignment == 0))
         return DXIL_SPV_FALSE;
     root_descriptor(v->buffer_binding, *r);
     return DXIL_SPV_TRUE;

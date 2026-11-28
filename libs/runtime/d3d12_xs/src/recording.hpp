@@ -11,6 +11,7 @@ struct Recording {
     uint64_t generation;
     uint32_t pending;
     bool valid;
+    bool indirect_addresses;
     RetainedObject* objects;
 };
 bool allocator_busy(CommandAllocator* allocator);
@@ -20,5 +21,6 @@ void recording_release(Recording* recording);
 bool recording_hold(Recording* recording, const void* object);
 // Submits one batch and owns recordings/fence until the internal timeline reaches its serial.
 VkResult submit_recordings(const VkSubmitInfo2& info, Recording* const* recordings, uint32_t count,
-                           void* fence = nullptr);
+                           void* fence = nullptr, uint64_t* serial = nullptr);
+void wait_for_retirement(uint64_t serial);
 } // namespace d3d

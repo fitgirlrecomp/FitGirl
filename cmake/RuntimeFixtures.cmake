@@ -622,3 +622,45 @@ if(HARNESS_PE_WINE)
     set_tests_properties(wine_d3d12_xs_allocation wine_d3d12_xs_allocation_validation PROPERTIES
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+
+find_program(HARNESS_DXC dxc)
+if(HARNESS_DXC AND HARNESS_HAVE_XSHADER_DLL)
+    set(_table_out "${_rt_out}/d3d12_xs-table")
+    add_custom_command(
+        OUTPUT "${_table_out}/table_shader.h"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_table_out}"
+        COMMAND "${HARNESS_DXC}" -T cs_6_0 -E main -Fh "${_table_out}/table_shader.h" -Vn table_cs
+                "${_rt_src}/d3d12_xs/table.hlsl"
+        DEPENDS "${_rt_src}/d3d12_xs/table.hlsl" VERBATIM)
+    foreach(variant test control)
+        set(flags)
+        if(variant STREQUAL "control")
+            set(flags -DTABLE_CONTROL_WRONG_SLOT)
+        endif()
+        add_custom_command(
+            OUTPUT "${_table_out}/table_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_table_out}/d3d12_xs.dll"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_table_out}/xshader.dll"
+            COMMAND ${_rt_cc} ${flags} -I "${_table_out}" -o "${_table_out}/table_${variant}.exe"
+                    "${_rt_src}/d3d12_xs/table_test.c" "${_rt_out}/kernel32.lib"
+                    -Wl,/entry:start -Wl,/subsystem:console
+            DEPENDS "${_rt_src}/d3d12_xs/table_test.c" "${_rt_src}/tls/common.h"
+                    "${_table_out}/table_shader.h" "${_rt_out}/kernel32.lib" "${_d3_dll}"
+                    "${HARNESS_XSHADER_DLL}" xshader_pe VERBATIM)
+    endforeach()
+    add_custom_target(d3d12_xs_table_fixture ALL DEPENDS "${_table_out}/table_test.exe" "${_table_out}/table_control.exe")
+    add_dependencies(d3d12_xs_table_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_table
+             COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/d3d12_xs/expected-table.txt"
+                     "${_table_out}/table_test.exe")
+    add_test(NAME wine_d3d12_xs_table_control
+             COMMAND "${_run_wine}" "${_wine_prefix}" fail-verdict - "${_table_out}/table_control.exe")
+    add_test(NAME wine_d3d12_xs_table_validation
+             COMMAND "${_vkval}" "${_wine_prefix}" clean "${_table_out}/table_test.exe")
+    set_tests_properties(wine_d3d12_xs_table wine_d3d12_xs_table_control wine_d3d12_xs_table_validation
+                         PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 120)
+    if(HARNESS_PE_WINE)
+        set_tests_properties(wine_d3d12_xs_table wine_d3d12_xs_table_control wine_d3d12_xs_table_validation
+                             PROPERTIES ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endif()
+endif()

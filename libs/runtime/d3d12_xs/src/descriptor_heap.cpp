@@ -11,7 +11,8 @@
 // slot (objects.hpp), filled by the view-creation calls (views.cpp), and live heaps are
 // registered so a CPU handle can be mapped back to its heap and slot (heap_locate). The table is
 // committed virtual memory: the host only backs the pages a write touches. Host (Vulkan)
-// descriptors are not built yet; nothing on the GPU reads these heaps yet.
+// buffer descriptors are snapshotted into Vulkan descriptor sets at Dispatch. Guest AMD
+// descriptor bytes written directly by a title still need an independently validated decoder.
 //
 // Slots (public; IUnknown 0-2, ID3D12Object 3-6, ID3D12DeviceChild 7):
 //    7 GetDevice   8 GetDesc -> D3D12_DESCRIPTOR_HEAP_DESC by value (16 bytes: return buffer in
@@ -149,6 +150,23 @@ bool heap_locate(uint64_t cpu_handle, HeapSlot* out) {
         *out = HeapSlot{h->memory + offset, h->canonical + index, index, h->desc.type,
                         h->increment};
         found = true;
+        break;
+    }
+    ReleaseSRWLockShared(&g_heaps_lock);
+    return found;
+}
+
+bool heap_snapshot(const void* heap, uint64_t handle, CanonicalDescriptor* out) {
+    bool found = false;
+    AcquireSRWLockShared(&g_heaps_lock);
+    for (DescriptorHeap* h : g_heaps) {
+        if (h != heap || !h || h->desc.type != 0 || !(h->desc.flags & 1))
+            continue;
+        const uint64_t start = reinterpret_cast<uint64_t>(h->memory);
+        if (handle >= start && handle - start < h->bytes && (handle - start) % h->increment == 0) {
+            *out = h->canonical[(handle - start) / h->increment];
+            found = true;
+        }
         break;
     }
     ReleaseSRWLockShared(&g_heaps_lock);

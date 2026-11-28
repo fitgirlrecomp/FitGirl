@@ -140,6 +140,8 @@ bool create() {
         VkPhysicalDeviceProperties p{};
         get_props(b.physical, &p);
         b.max_push_constants = p.limits.maxPushConstantsSize;
+        b.storage_buffer_alignment = p.limits.minStorageBufferOffsetAlignment;
+        b.max_storage_buffer_range = p.limits.maxStorageBufferRange;
         b.timestamp_period = p.limits.timestampPeriod;
     }
 
@@ -191,6 +193,8 @@ bool create() {
     enable2.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
     enable2.features.shaderInt64 = f2.features.shaderInt64;
     enable2.features.shaderInt16 = f2.features.shaderInt16;
+    b.robust_buffers = f2.features.robustBufferAccess == VK_TRUE;
+    enable2.features.robustBufferAccess = f2.features.robustBufferAccess;
 
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =
@@ -291,6 +295,13 @@ bool create() {
     LOAD(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
     LOAD(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
     LOAD(buffer_device_address_of, PFN_vkGetBufferDeviceAddress, "vkGetBufferDeviceAddress");
+    LOAD(create_descriptor_set_layout, PFN_vkCreateDescriptorSetLayout, "vkCreateDescriptorSetLayout");
+    LOAD(destroy_descriptor_set_layout, PFN_vkDestroyDescriptorSetLayout, "vkDestroyDescriptorSetLayout");
+    LOAD(create_descriptor_pool, PFN_vkCreateDescriptorPool, "vkCreateDescriptorPool");
+    LOAD(destroy_descriptor_pool, PFN_vkDestroyDescriptorPool, "vkDestroyDescriptorPool");
+    LOAD(allocate_descriptor_sets, PFN_vkAllocateDescriptorSets, "vkAllocateDescriptorSets");
+    LOAD(update_descriptor_sets, PFN_vkUpdateDescriptorSets, "vkUpdateDescriptorSets");
+    LOAD(cmd_bind_descriptor_sets, PFN_vkCmdBindDescriptorSets, "vkCmdBindDescriptorSets");
     LOAD(destroy_query_pool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
     if (b.external_memory_host)
         LOAD(host_pointer_properties, PFN_vkGetMemoryHostPointerPropertiesEXT,
@@ -306,6 +317,10 @@ bool create() {
         rt::Line().str("d3d12_xs.dll: vulkan: submission or buffer entry points missing").emit();
         return false;
     }
+    if (!b.create_descriptor_set_layout || !b.destroy_descriptor_set_layout ||
+        !b.create_descriptor_pool || !b.destroy_descriptor_pool || !b.allocate_descriptor_sets ||
+        !b.update_descriptor_sets || !b.cmd_bind_descriptor_sets)
+        return false;
     if (!b.allocate_command_buffers || !b.free_command_buffers || !b.begin_command_buffer ||
         !b.end_command_buffer || !b.reset_command_buffer || !b.cmd_pipeline_barrier) {
         rt::Line().str("d3d12_xs.dll: vulkan: command buffer entry points missing").emit();

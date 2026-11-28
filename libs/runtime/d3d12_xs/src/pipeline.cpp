@@ -27,6 +27,8 @@
 #include "vk_backend.hpp"
 
 extern "C" {
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
@@ -92,6 +94,8 @@ constexpr uint32_t kVaTableSpecId = 100;
 // Loaded once; null when xshader.dll is absent or of another ABI version.
 const Xshader* xshader() {
     static constinit Xshader api{};
+    static constinit void* lock = nullptr;
+    AcquireSRWLockExclusive(&lock);
     static constinit int state = 0; // 0 unknown, 1 loaded, 2 absent
     if (state == 0) {
         void* dll = LoadLibraryA("xshader.dll");
@@ -109,11 +113,13 @@ const Xshader* xshader() {
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? "xshader.dll (ABI 2) loaded"
+            .str(ok ? "xshader.dll (ABI >= 2) loaded"
                     : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
             .emit();
     }
-    return state == 1 ? &api : nullptr;
+    const Xshader* loaded = state == 1 ? &api : nullptr;
+    ReleaseSRWLockExclusive(&lock);
+    return loaded;
 }
 
 struct Translation {
@@ -142,6 +148,14 @@ Translation translate_shader(const uint8_t* code, uint64_t bytes, uint64_t hash,
     const Xshader* x = xshader();
     if (x == nullptr)
         return t;
+    if (options && x->abi_version() < 3) {
+        for (uint32_t i = 0; i < options->binding_count; ++i)
+            if (options->bindings[i].kind >= 5) {
+                t.status = 3;
+                Line().str("d3d12_xs.dll: buffer tables require xshader ABI 3").emit();
+                return t;
+            }
+    }
     int64_t t0 = 0, t1 = 0, freq = 1;
     QueryPerformanceCounter(&t0);
     XshResult* r = x->translate_with(code, bytes, options);
@@ -237,6 +251,11 @@ uint32_t pipeline_release(Pipeline* p) {
         if (p->vk != VK_NULL_HANDLE) {
             const auto& b = vkb::get();
             b.destroy_pipeline(b.device, p->vk, nullptr);
+        }
+        if (p->root) {
+            using Release = uint32_t (*)(void*);
+            auto* root = static_cast<Object*>(p->desc.root_signature);
+            reinterpret_cast<Release>(root->vtable[2])(root);
         }
         HeapFree(GetProcessHeap(), 0, p);
     }
@@ -361,11 +380,16 @@ HRESULT create_compute_pipeline_x(const void* desc_in, uint64_t arg2, uint64_t a
     // a compute VkPipeline is built; otherwise it is only translated with the evaluation model.
     p->root = root_signature_layout(d.root_signature);
     p->vk = VK_NULL_HANDLE;
+    if (p->root) {
+        using AddRef = uint32_t (*)(void*);
+        auto* root = static_cast<Object*>(d.root_signature);
+        reinterpret_cast<AddRef>(root->vtable[1])(root);
+    }
     if (p->root != nullptr && p->root->supported) {
         XshRootBinding bindings[kMaxRootParams];
         for (uint32_t i = 0; i < p->root->param_count; ++i) {
             const RootParam& rp = p->root->params[i];
-            bindings[i] = XshRootBinding{rp.type, rp.space, rp.reg, rp.index, rp.words};
+            bindings[i] = XshRootBinding{rp.type == 0 ? rp.table_kind : rp.type, rp.space, rp.reg, rp.index, rp.words};
         }
         const XshOptions options{sizeof(XshOptions),      kVaTableSpecId, p->root->descriptors,
                                  p->root->constant_words, bindings,       p->root->param_count};

@@ -14,10 +14,13 @@
 #include <rt/guid.hpp>
 
 #include "objects.hpp"
+#include "recording.hpp"
 #include "stats.hpp"
 #include "vk_backend.hpp"
 
 extern "C" {
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
@@ -43,6 +46,8 @@ struct Fence {
     VkSemaphore semaphore;
     uint32_t flags;
     uint32_t refs;
+    void* tracking_lock;
+    uint64_t gpu_value, retirement_serial;
 };
 
 uint32_t fence_add_ref(Fence* f) {
@@ -79,6 +84,13 @@ uint64_t completed_value(Fence* f) {
     return v;
 }
 
+uint64_t retirement_ticket(Fence* f, uint64_t value) {
+    AcquireSRWLockExclusive(&f->tracking_lock);
+    const uint64_t ticket = f->gpu_value == value ? f->retirement_serial : 0;
+    ReleaseSRWLockExclusive(&f->tracking_lock);
+    return ticket;
+}
+
 bool wait_value(Fence* f, uint64_t value) {
     const auto& b = vkb::get();
     VkSemaphoreWaitInfo wi{};
@@ -86,7 +98,10 @@ bool wait_value(Fence* f, uint64_t value) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &f->semaphore;
     wi.pValues = &value;
-    return b.wait_semaphores(b.device, &wi, ~uint64_t{0}) == VK_SUCCESS;
+    const bool complete = b.wait_semaphores(b.device, &wi, ~uint64_t{0}) == VK_SUCCESS;
+    if (complete)
+        wait_for_retirement(retirement_ticket(f, value));
+    return complete;
 }
 
 struct Waiter {
@@ -112,6 +127,7 @@ HRESULT set_event_on_completion(Fence* f, uint64_t value, void* event) {
     log_call(&f->header, 9, "SetEventOnCompletion", &calls, __builtin_return_address(0), value,
              reinterpret_cast<uint64_t>(event));
     if (completed_value(f) >= value) {
+        wait_for_retirement(retirement_ticket(f, value));
         if (event != nullptr)
             SetEvent(event);
         return kOk;
@@ -137,6 +153,10 @@ HRESULT set_event_on_completion(Fence* f, uint64_t value, void* event) {
 }
 
 HRESULT signal(Fence* f, uint64_t value) {
+    // A CPU signal does not certify completion of a GPU submission with the same value.
+    AcquireSRWLockExclusive(&f->tracking_lock);
+    f->retirement_serial = 0;
+    ReleaseSRWLockExclusive(&f->tracking_lock);
     static constinit uint64_t calls = 0;
     stats::add(stats::kFenceSignalsCpu);
     log_call(&f->header, 10, "Signal", &calls, __builtin_return_address(0), value);
@@ -162,6 +182,16 @@ VkSemaphore fence_semaphore(void* fence) {
     if (f == nullptr || f->header.magic != rt::com::kObjectMagic || f->header.vtable != g_vt_fence)
         return VK_NULL_HANDLE;
     return f->semaphore;
+}
+
+void fence_track_submission(void* object, uint64_t value, uint64_t serial) {
+    auto* f = static_cast<Fence*>(object);
+    AcquireSRWLockExclusive(&f->tracking_lock);
+    if (serial > f->retirement_serial) {
+        f->gpu_value = value;
+        f->retirement_serial = serial;
+    }
+    ReleaseSRWLockExclusive(&f->tracking_lock);
 }
 
 void fence_setup() {
@@ -207,7 +237,7 @@ HRESULT create_fence(uint64_t initial_value, uint32_t flags, const void* riid, v
         b.destroy_semaphore(b.device, sem, nullptr);
         return kOutOfMemory;
     }
-    *f = Fence{{g_vt_fence, "d3d12_xs.dll", "ID3D12Fence", &kFenceIid}, sem, flags, 1};
+    *f = Fence{{g_vt_fence, "d3d12_xs.dll", "ID3D12Fence", &kFenceIid}, sem, flags, 1, nullptr, 0, 0};
     static constinit uint64_t created = 0;
     if (rt::should_log(rt::bump(&created), 32))
         Line()

@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 2u /* 2: xsh_translate_with; version 1 functions unchanged */
+#define XSH_ABI_VERSION 3u /* 3: bounded table SRV/UAV bindings; ABI 1/2 functions remain compatible */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -49,11 +49,11 @@ XSH_API xsh_result* xsh_translate(const void* blob, size_t size);
 XSH_API void xsh_result_free(xsh_result* result);
 
 /* ABI 2: translation with the backend's root-signature layout (shader::RootBinding). */
-enum xsh_root_kind { XSH_ROOT_CONSTANTS = 1, XSH_ROOT_CBV = 2, XSH_ROOT_SRV = 3, XSH_ROOT_UAV = 4 };
+enum xsh_root_kind { XSH_ROOT_CONSTANTS = 1, XSH_ROOT_CBV = 2, XSH_ROOT_SRV = 3, XSH_ROOT_UAV = 4, XSH_TABLE_SRV = 5, XSH_TABLE_UAV = 6 };
 typedef struct xsh_root_binding {
     uint32_t kind; /* enum xsh_root_kind */
     uint32_t space, reg;
-    uint32_t index; /* root descriptor index, or root-constant word offset */
+    uint32_t index; /* root descriptor index, root-constant word offset, or set-0 table binding */
     uint32_t words; /* root constants only */
 } xsh_root_binding;
 typedef struct xsh_options {

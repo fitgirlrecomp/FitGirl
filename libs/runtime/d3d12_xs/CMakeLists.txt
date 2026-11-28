@@ -1,6 +1,6 @@
 # d3d12_xs.dll, the console's Direct3D 12 (see src/d3d12_xs.cpp).   runtime/d3d12_xs/d3d12_xs.dll
 set(_d3_args
-                    SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12_xs.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.cpp"
+                    SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/bindings.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12_xs.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/fence.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/allocator.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/commandlist.cpp"
