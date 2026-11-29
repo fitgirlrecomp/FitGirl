@@ -8,6 +8,8 @@
 
 __declspec(dllimport) void* LoadLibraryW(const unsigned short*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
+__declspec(dllimport) unsigned GetCurrentThreadId(void);
+__declspec(dllimport) void Sleep(unsigned);
 
 typedef unsigned long long u64;
 typedef int (*init2_fn)(u64, u64, u64, const void*);
@@ -73,6 +75,44 @@ static int streq(const char* a, const char* b) { while (*a && *a == *b) a++, b++
 
 static int ok(const char* label, int condition) { return check(label, condition != 0, 1); }
 
+/* XAsync (public XAsync.h / XAsyncProvider.h). */
+typedef struct async_block { void* queue; void* context; void (*callback)(struct async_block*); void* internal[4]; } async_block;
+typedef struct { async_block* async; unsigned long long size; void* buffer; void* context; } provider_data;
+typedef int (*provider_fn)(unsigned op, const provider_data* d);
+typedef int (*get_status_fn)(object*, async_block*, unsigned char);
+typedef int (*get_result_size_fn)(object*, async_block*, unsigned long long*);
+typedef void (*cancel_fn)(object*, async_block*);
+typedef int (*run_fn)(object*, async_block*, int (*)(async_block*));
+typedef int (*begin_fn)(object*, async_block*, void*, const void*, const char*, provider_fn);
+typedef int (*schedule_fn)(object*, async_block*, unsigned);
+typedef void (*complete_fn)(object*, async_block*, int, unsigned long long);
+typedef int (*get_result_fn)(object*, async_block*, const void*, unsigned long long, void*, unsigned long long*);
+typedef unsigned char (*dispatch_fn)(object*, void*, unsigned, unsigned);
+typedef int (*submit_fn)(object*, void*, unsigned, void*, void (*)(void*, unsigned char));
+#define E_PENDING ((int)0x8000000A)
+static object* g_tq;
+static volatile int g_callbacks, g_work_runs, g_cleanups, g_dowork_calls;
+static volatile unsigned g_work_thread;
+static void on_complete(async_block* b) { (void)b; ++g_callbacks; }
+static int work_ok(async_block* b) { (void)b; ++g_work_runs; g_work_thread = GetCurrentThreadId(); return 0; }
+static int g_identity;
+/* Pends on its first DoWork, then completes with a 4-byte result 0xC0FFEE. */
+static int test_provider(unsigned op, const provider_data* d) {
+    if (op == 0) return ((schedule_fn)g_tq->vtable[9])(g_tq, d->async, 0);
+    if (op == 1) {
+        if (++g_dowork_calls == 1) { ((schedule_fn)g_tq->vtable[9])(g_tq, d->async, 0); return E_PENDING; }
+        ((complete_fn)g_tq->vtable[10])(g_tq, d->async, 0, 4);
+        return E_PENDING;
+    }
+    if (op == 2) { *(unsigned*)d->buffer = 0xC0FFEE; return 0; }
+    if (op == 4) ++g_cleanups;
+    return 0;
+}
+static int failing_begin(unsigned op, const provider_data* d) { (void)d; if (op == 4) ++g_cleanups; return op == 0 ? (int)0x80004005 : 0; }
+static int pending_forever(unsigned op, const provider_data* d) { (void)d; if (op == 4) ++g_cleanups; return op == 1 ? E_PENDING : 0; }
+static volatile int g_order[80], g_order_n;
+static void serial_cb(void* ctx, unsigned char canceled) { (void)canceled; int n = g_order_n; Sleep(0); g_order[n] = (int)(long long)ctx; g_order_n = n + 1; }
+
 void start(void) {
     static const unsigned short name[] = {'x', 'g', 'a', 'm', 'e', 'r', 'u', 'n', 't', 'i',
                                           'm', 'e', '.', 'd', 'l', 'l', 0};
@@ -122,6 +162,83 @@ void start(void) {
     ((close_fn)tq->vtable[17])(tq, q);  /* the creation reference: the composite still holds it */
     pass &= ok("t8 a queue a composite holds survives its handles' close", ((get_port_fn)tq->vtable[14])(tq, q, 1, &completion) == 0);
     ((close_fn)tq->vtable[17])(tq, comp);
+    g_tq = tq;
+    {
+        void* mq = 0;
+        ((create_fn)tq->vtable[12])(tq, 0, 0, &mq); /* Manual, Manual */
+        async_block b = {mq, 0, on_complete, {0}};
+        pass &= ok("x1 XAsyncRun on a manual queue: pending until dispatched",
+                   ((run_fn)tq->vtable[6])(tq, &b, work_ok) == 0 && ((get_status_fn)tq->vtable[3])(tq, &b, 0) == E_PENDING && g_work_runs == 0);
+        pass &= ok("x1 dispatching the completion port first runs nothing", !((dispatch_fn)tq->vtable[16])(tq, mq, 1, 0));
+        pass &= ok("x1 work dispatched: done, callback queued not run",
+                   ((dispatch_fn)tq->vtable[16])(tq, mq, 0, 0) && g_work_runs == 1 && ((get_status_fn)tq->vtable[3])(tq, &b, 0) == 0 && g_callbacks == 0);
+        pass &= ok("x1 completion dispatched: callback runs once",
+                   ((dispatch_fn)tq->vtable[16])(tq, mq, 1, 0) && g_callbacks == 1 && !((dispatch_fn)tq->vtable[16])(tq, mq, 1, 0));
+        async_block p = {mq, 0, on_complete, {0}};
+        unsigned value = 0; unsigned long long size = 0, used = 0;
+        pass &= ok("x2 provider pends on its first DoWork", ((begin_fn)tq->vtable[7])(tq, &p, 0, &g_identity, "fixture", test_provider) == 0 &&
+                   ((dispatch_fn)tq->vtable[16])(tq, mq, 0, 0) && ((get_status_fn)tq->vtable[3])(tq, &p, 0) == E_PENDING);
+        pass &= ok("x2 second DoWork completes with a 4-byte result", ((dispatch_fn)tq->vtable[16])(tq, mq, 0, 0) &&
+                   ((get_status_fn)tq->vtable[3])(tq, &p, 0) == 0 && ((get_result_size_fn)tq->vtable[4])(tq, &p, &size) == 0 && size == 4 && g_cleanups == 0);
+        pass &= ok("x2 small buffer: E_NOT_SUFFICIENT_BUFFER", ((get_result_fn)tq->vtable[11])(tq, &p, &g_identity, 2, &value, &used) == (int)0x8007007A);
+        pass &= ok("x2 wrong identity: E_INVALIDARG", ((get_result_fn)tq->vtable[11])(tq, &p, &pass, 4, &value, &used) == (int)0x80070057);
+        pass &= ok("x2 result read, then cleaned up once", ((get_result_fn)tq->vtable[11])(tq, &p, &g_identity, 4, &value, &used) == 0 &&
+                   value == 0xC0FFEE && used == 4 && g_cleanups == 1);
+        ((dispatch_fn)tq->vtable[16])(tq, mq, 1, 0);
+        pass &= ok("x2 status still readable after cleanup", ((get_status_fn)tq->vtable[3])(tq, &p, 0) == 0 && g_callbacks == 2);
+        async_block f = {mq, 0, on_complete, {0}};
+        pass &= ok("x3 failed Begin: returned, cleaned up, no callback queued",
+                   ((begin_fn)tq->vtable[7])(tq, &f, 0, &g_identity, "fail", failing_begin) == (int)0x80004005 && g_cleanups == 2 &&
+                   !((dispatch_fn)tq->vtable[16])(tq, mq, 1, 0));
+        async_block c = {mq, 0, on_complete, {0}};
+        ((begin_fn)tq->vtable[7])(tq, &c, 0, &g_identity, "pending", pending_forever);
+        ((cancel_fn)tq->vtable[5])(tq, &c);
+        pass &= ok("x4 cancel: E_ABORT, cleaned up, callback still delivered", ((get_status_fn)tq->vtable[3])(tq, &c, 0) == (int)0x80004004 &&
+                   g_cleanups == 3 && ((dispatch_fn)tq->vtable[16])(tq, mq, 1, 0) && g_callbacks == 3);
+        ((close_fn)tq->vtable[17])(tq, mq);
+        void* pool = 0;
+        ((create_fn)tq->vtable[12])(tq, 1, 1, &pool); /* ThreadPool */
+        async_block w = {pool, 0, 0, {0}};
+        g_work_thread = 0;
+        pass &= ok("x5 thread pool: XAsyncGetStatus(wait) returns after the work ran on another thread",
+                   ((run_fn)tq->vtable[6])(tq, &w, work_ok) == 0 && ((get_status_fn)tq->vtable[3])(tq, &w, 1) == 0 &&
+                   g_work_thread != 0 && g_work_thread != GetCurrentThreadId());
+        pass &= ok("x5 dispatch on a thread-pool port is refused", !((dispatch_fn)tq->vtable[16])(tq, pool, 0, 0));
+        ((close_fn)tq->vtable[17])(tq, pool);
+        void* serial = 0;
+        ((create_fn)tq->vtable[12])(tq, 2, 2, &serial); /* SerializedThreadPool */
+        for (long long i = 0; i < 64; ++i) ((submit_fn)tq->vtable[18])(tq, serial, 0, (void*)i, serial_cb);
+        for (int i = 0; i < 400 && g_order_n < 64; ++i) Sleep(5);
+        int in_order = g_order_n == 64;
+        for (int i = 0; in_order && i < 64; ++i) in_order &= g_order[i] == i;
+        pass &= ok("x6 serialized port: 64 callbacks one at a time, in order", in_order);
+        ((close_fn)tq->vtable[17])(tq, serial);
+        void* imm = 0;
+        ((create_fn)tq->vtable[12])(tq, 3, 3, &imm); /* Immediate */
+        const int before = g_order_n;
+        pass &= ok("x7 immediate port: the callback runs inside submit", ((submit_fn)tq->vtable[18])(tq, imm, 0, (void*)99, serial_cb) == 0 &&
+                   g_order_n == before + 1);
+        ((close_fn)tq->vtable[17])(tq, imm);
+        static const unsigned char user_provider[16] = {0x77, 0xd1, 0xac, 0x01, 0xf9, 0x91, 0x63, 0x47,
+                                                        0xa3, 0x8e, 0xcc, 0xbb, 0x55, 0xce, 0x32, 0xe0};
+        object* user = 0;
+        void* uq = 0;
+        ((create_fn)tq->vtable[12])(tq, 0, 0, &uq);
+        async_block ub = {uq, 0, on_complete, {0}};
+        void* handle = 0;
+        typedef int (*user_add_fn)(object*, unsigned, async_block*);
+        typedef int (*user_result_fn)(object*, async_block*, void**);
+        pass &= ok("u1 user provider served", query(user_provider, user_provider, (void**)&user) == 0 && user != 0);
+        if (user) {
+            pass &= ok("u1 XUserAddAsync(AddDefaultUserSilently) completes at once", ((user_add_fn)user->vtable[7])(user, 1, &ub) == 0 &&
+                       ((get_status_fn)tq->vtable[3])(tq, &ub, 0) == 0);
+            pass &= ok("u1 XUserAddResult gives the local user", ((user_result_fn)user->vtable[8])(user, &ub, &handle) == 0 && handle != 0);
+            pass &= ok("u1 completion callback queued on the completion port", ((dispatch_fn)tq->vtable[16])(tq, uq, 1, 0) && g_callbacks == 4);
+            async_block nb = {0};
+            pass &= ok("u2 XUserAddResult on a block never begun: E_INVALIDARG", ((user_result_fn)user->vtable[8])(user, &nb, &handle) == (int)0x80070057 && handle == 0);
+        }
+        ((close_fn)tq->vtable[17])(tq, uq);
+    }
     object* title = 0;
     unsigned id = 0;
     pass &= ok("p1 title id read from MicrosoftGame.Config", query(title_provider, title_iid, (void**)&title) == 0 && title &&
@@ -177,7 +294,7 @@ void start(void) {
 #ifdef XGR_CALL_SLOT
     put("calling an unimplemented slot\n");
     flush();
-    ((slot13_fn)tq->vtable[16])(tq, (void*)0x1111, (void*)0x2222, (void*)0x3333);
+    ((slot13_fn)tq->vtable[20])(tq, (void*)0x1111, (void*)0x2222, (void*)0x3333);
     put("slot returned\n");
     finish(1, 0);
 #endif

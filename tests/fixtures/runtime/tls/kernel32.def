@@ -28,3 +28,4 @@ EXPORTS
     QueryPerformanceCounter
     QueryPerformanceFrequency
     SetEnvironmentVariableA
+    GetCurrentThreadId
