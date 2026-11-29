@@ -346,6 +346,35 @@ void list_clear_rtv(CommandList* l, uint64_t handle, const float* color, uint32_
     stats::add(stats::kClears);
 }
 
+// Console list slot 51 = ClearDepthStencilView(dsv handle, flags, depth, stencil, rect count,
+// rects): public 47 + 4, the shift of every list slot from public 28 on (ASSUMED for this slot:
+// the title has not been seen calling it). Depth only; a stencil clear is ignored (no stencil
+// formats yet); rects and a view without an image are refused.
+void list_clear_dsv(CommandList* l, uint64_t handle, uint32_t flags, float depth, uint32_t stencil,
+                    uint32_t rect_count, const void* rects) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 51, "ClearDepthStencilView", &calls, __builtin_return_address(0), handle, flags,
+             rect_count);
+    (void)stencil;
+    void* caller = __builtin_return_address(0);
+    HeapSlot slot{};
+    ImageRef img{};
+    if (!heap_locate(handle, &slot) || slot.canonical == nullptr ||
+        slot.canonical->kind != DescriptorKind::dsv || rect_count != 0 || rects != nullptr ||
+        !resource_image(slot.canonical->resource, &img) || img.format != VK_FORMAT_D32_SFLOAT)
+        rt::stub("d3d12_xs.dll", "console-command-list::ClearDepthStencilView(unsupported form)",
+                 caller, handle, flags, rect_count, 0);
+    if (!l->recording || (flags & 1) == 0) // D3D12_CLEAR_FLAG_DEPTH
+        return;
+    recording_hold(l->ownership, slot.canonical->resource);
+    const VkClearDepthStencilValue value{depth, 0};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                        VK_REMAINING_ARRAY_LAYERS};
+    full_barrier(l);
+    vkb::get().cmd_clear_depth_image(l->cb, img.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+    full_barrier(l);
+}
+
 // Console list slot 74 (address, 7, 1, flag 0/1), return ignored (exe+0x142484b0c and
 // exe+0x14248ff7c; two title wrappers that differ only in the stack flag). `address` is a GPU
 // address in the title's per-frame block that slot 71 writes 32-bit values into (0x125d00008 and
@@ -699,6 +728,7 @@ void list_setup() {
     g_vt_list[71] = reinterpret_cast<void*>(&list_write_value);
     g_vt_list[72] = reinterpret_cast<void*>(&list_write_timestamp);
     g_vt_list[146] = reinterpret_cast<void*>(&list_barrier);
+    g_vt_list[51] = reinterpret_cast<void*>(&list_clear_dsv);
     g_vt_list[52] = reinterpret_cast<void*>(&list_clear_rtv);
     g_vt_list[74] = reinterpret_cast<void*>(&list_unresolved_74);
 }

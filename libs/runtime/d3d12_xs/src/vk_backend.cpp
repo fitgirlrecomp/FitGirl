@@ -396,6 +396,7 @@ bool create() {
          "vkGetImageMemoryRequirements");
     LOAD(bind_image_memory, PFN_vkBindImageMemory, "vkBindImageMemory");
     LOAD(cmd_clear_color_image, PFN_vkCmdClearColorImage, "vkCmdClearColorImage");
+    LOAD(cmd_clear_depth_image, PFN_vkCmdClearDepthStencilImage, "vkCmdClearDepthStencilImage");
     LOAD(queue_wait_idle, PFN_vkQueueWaitIdle, "vkQueueWaitIdle");
     LOAD(unmap_memory, PFN_vkUnmapMemory, "vkUnmapMemory");
     LOAD(invalidate_mapped_memory, PFN_vkInvalidateMappedMemoryRanges,

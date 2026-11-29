@@ -62,6 +62,19 @@ sampler min LOD 3 forces level 3 observed=1 expected=1 ok
 a T# with one level samples level 0 observed=1 expected=1 ok
 impossible mip range: list executes observed=1 expected=1 ok
 impossible mip range: draw refused observed=1 expected=1 ok
+depth texture observed=1 expected=1 ok
+DSV heap observed=1 expected=1 ok
+depth pipelines observed=1 expected=1 ok
+depth states attach observed=1 expected=1 ok
+stencil state refused observed=1 expected=1 ok
+LESS passes against a far depth observed=1 expected=1 ok
+LESS fails against a near depth observed=1 expected=1 ok
+GREATER passes against that depth observed=1 expected=1 ok
+write: first draw at z 0.3 observed=1 expected=1 ok
+write: a farther draw is rejected in a later list observed=1 expected=1 ok
+no write: draw at z 0.3 passes observed=1 expected=1 ok
+no write: a farther draw still passes observed=1 expected=1 ok
+a pipeline without depth state ignores the view observed=1 expected=1 ok
 tiled T#: list executes observed=1 expected=1 ok
 tiled T#: draw refused observed=1 expected=1 ok
 uncommitted texels: list executes observed=1 expected=1 ok

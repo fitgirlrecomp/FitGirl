@@ -906,6 +906,7 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     p->rdna = true;
     p->rect_list = d.rect_list;
     p->desc.color_format = d.format;
+    p->desc.depth_format = d.depth_image ? VK_FORMAT_D32_SFLOAT : 0;
     p->desc.push_bytes = 128;
     VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
     VkPipelineLayoutCreateInfo layout{};
@@ -988,6 +989,11 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depth{};
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    if (d.depth_image) {
+        depth.depthTestEnable = VK_TRUE;
+        depth.depthWriteEnable = d.depth.write;
+        depth.depthCompareOp = static_cast<VkCompareOp>(d.depth.compare);
+    }
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.blendEnable = d.blend.enable;
     attachment.srcColorBlendFactor = static_cast<VkBlendFactor>(d.blend.src);
@@ -1012,6 +1018,8 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachmentFormats = &color;
+    if (d.depth_image)
+        rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
     VkGraphicsPipelineCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     ci.pNext = &rendering;
@@ -1285,7 +1293,7 @@ VkCommandBuffer graphics_prologue(CommandList* l) {
 }
 
 static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const RdnaDraw& d,
-                             VkDescriptorSet set) {
+                             VkDescriptorSet set, VkImageView depth_view = VK_NULL_HANDLE) {
     const auto& b = vkb::get();
     VkRenderingAttachmentInfo ca{};
     ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -1299,6 +1307,15 @@ static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const
     info.layerCount = 1;
     info.colorAttachmentCount = 1;
     info.pColorAttachments = &ca;
+    VkRenderingAttachmentInfo da{};
+    da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    if (d.depth_image) {
+        da.imageView = depth_view;
+        da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        info.pDepthAttachment = &da;
+    }
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -1331,7 +1348,8 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
     if (!l || !l->recording || !l->ownership->valid)
         return false;
     Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
-    if (cached && cached->desc.color_format != d.format) {
+    if (cached && (cached->desc.color_format != d.format ||
+                   (cached->desc.depth_format != 0) != (d.depth_image != 0))) {
         release(cached);
         cached = nullptr;
     }
@@ -1357,7 +1375,31 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
         if (d.set_out)
             *d.set_out = set;
     }
-    record_rdna_draw(l->cb, cached, target, d, set);
+    VkImageView depth_view = VK_NULL_HANDLE;
+    if (d.depth_image) {
+        // A view of the borrowed depth image, held (with the resource) by the recording.
+        Gpu* z = make(image_kind);
+        if (!z)
+            return false;
+        z->borrowed = true;
+        z->image = reinterpret_cast<VkImage>(d.depth_image);
+        auto* o = static_cast<Object*>(d.depth_owner);
+        reinterpret_cast<uint32_t (*)(Object*)>(o->vtable[1])(o);
+        z->root = o;
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = z->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_D32_SFLOAT;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        const bool ok = vkb::get().create_image_view(vkb::get().device, &vi, nullptr, &z->view) == VK_SUCCESS &&
+                        hold(l, z);
+        depth_view = z->view;
+        release(z);
+        if (!ok)
+            return false;
+    }
+    record_rdna_draw(l->cb, cached, target, d, set, depth_view);
     return true;
 }
 // Diagnostic (D3D12XS_RDNA_IMMEDIATE=1): executes the same draw at once in a private command buffer
@@ -1365,10 +1407,11 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
 // is submitted. The recorded draw of the title's list is unaffected.
 bool graphics_rdna_draw_immediate(const RdnaDraw& d, uint32_t mode) {
     const auto& b = vkb::get();
-    if (d.ps_textures) // the diagnostic path has no recording to hold texture objects
+    if (d.ps_textures || d.depth_image) // the diagnostic path has no recording to hold these
         return false;
     Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
-    if (cached && cached->desc.color_format != d.format) {
+    if (cached && (cached->desc.color_format != d.format ||
+                   (cached->desc.depth_format != 0) != (d.depth_image != 0))) {
         release(cached);
         cached = nullptr;
     }
