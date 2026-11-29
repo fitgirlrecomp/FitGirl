@@ -273,6 +273,86 @@ HRESULT user_add_result(const Object* self, AsyncBlock* block, User** user) {
                             user, nullptr);
 }
 
+bool is_user(const User* u) {
+    return u != nullptr && u->magic == kUserMagic;
+}
+
+// [11] XUserGetId(XUserHandle, uint64_t* userId): (our handle, out pointer) at the call site (boot
+// s13). This machine has no Xbox account: the layer defines the local user's id, 0x0009000000000001
+// (the 0x0009 prefix of retail user ids, then 1), or XGR_USER_XUID (hex) when set. Stable across runs.
+uint64_t user_xuid() {
+    static constinit uint64_t xuid = 0;
+    if (xuid == 0) {
+        char v[24] = {};
+        const rt::DWORD n = GetEnvironmentVariableA("XGR_USER_XUID", v, sizeof v);
+        uint64_t x = 0;
+        bool ok = n > 0 && n <= 16;
+        for (rt::DWORD i = 0; ok && i < n; ++i) {
+            const char c = v[i];
+            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            ok = d >= 0;
+            x = x << 4 | static_cast<uint64_t>(d < 0 ? 0 : d);
+        }
+        xuid = ok && x != 0 ? x : 0x0009000000000001ull;
+    }
+    return xuid;
+}
+
+HRESULT user_get_id(const Object* self, const User* user, uint64_t* id) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 11, "XUserGetId", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(id));
+    if (id == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *id = user_xuid();
+    return kOk;
+}
+
+// [9] XUserGetLocalId(XUserHandle, XUserLocalId*): same shape at the call site (boot s13). The
+// local id is opaque to the title; the one local user is 1.
+constexpr uint64_t kLocalUserId = 1;
+HRESULT user_get_local_id(const Object* self, const User* user, uint64_t* id) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 9, "XUserGetLocalId", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(id));
+    if (id == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *id = kLocalUserId;
+    return kOk;
+}
+
+// [3] XUserDuplicateHandle(XUserHandle, XUserHandle*): (our handle, out pointer) at the call site
+// (boot s13). The one user object is static; references are counted for the log only.
+HRESULT user_duplicate(const Object* self, User* user, User** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 3, "XUserDuplicateHandle", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(out));
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    if (!is_user(user))
+        return kInvalidArg;
+    __atomic_add_fetch(&user->refs, 1, __ATOMIC_RELAXED);
+    *out = user;
+    return kOk;
+}
+
+// [4] XUserCloseHandle(XUserHandle): one argument (boot s13; r8 is not an argument). A handle
+// that is not ours stops with a diagnostic.
+void user_close(const Object* self, User* user) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 4, "XUserCloseHandle", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user));
+    if (!is_user(user))
+        rt::stub("xgameruntime.dll", "XUserCloseHandle (not a user handle)",
+                 __builtin_return_address(0), reinterpret_cast<uint64_t>(user), 0, 0, 0);
+    __atomic_sub_fetch(&user->refs, 1, __ATOMIC_RELAXED);
+}
+
 HRESULT user_register_change(const Object* self, void* queue, void* context, void* callback,
                              uint64_t* token) {
     static constinit uint64_t calls = 0;
@@ -810,6 +890,10 @@ void setup_providers() {
     g_vt_user[33] = reinterpret_cast<void*>(&user_register_change);
     g_vt_user[7] = reinterpret_cast<void*>(&user_add_async);
     g_vt_user[8] = reinterpret_cast<void*>(&user_add_result);
+    g_vt_user[11] = reinterpret_cast<void*>(&user_get_id);
+    g_vt_user[9] = reinterpret_cast<void*>(&user_get_local_id);
+    g_vt_user[3] = reinterpret_cast<void*>(&user_duplicate);
+    g_vt_user[4] = reinterpret_cast<void*>(&user_close);
     g_vt_title[3] = reinterpret_cast<void*>(&title_id);
     g_vt_system[3] = reinterpret_cast<void*>(&console_id);
     g_vt_analytics[3] = reinterpret_cast<void*>(&analytics_info);
