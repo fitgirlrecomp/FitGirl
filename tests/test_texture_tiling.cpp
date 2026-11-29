@@ -62,3 +62,13 @@ TEST_CASE("texture tiling: arrays repeat the per-slice tiles; a small 1D texture
     CHECK((r.packed.standard_mips == 0 && r.packed.packed_mips == 1 && r.packed.tiles_for_packed_mips == 1));
     CHECK(r.total_tiles == 1);
 }
+
+TEST_CASE("dxgi formats: Xbox extensions 116-120 have sizes, 118 is depth-stencil") {
+    CHECK(format_info(116).bytes == 4);
+    CHECK(format_info(117).bytes == 4);
+    CHECK((format_info(118).bytes == 4 && format_info(118).depth_stencil));
+    CHECK((format_info(119).bytes == 4 && !format_info(119).depth_stencil));
+    CHECK(format_info(120).bytes == 4);
+    CHECK(format_info(121).bytes == 0); // not described: still refused
+    CHECK(format_info(114).bytes == 0);
+}
