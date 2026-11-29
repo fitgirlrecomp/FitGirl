@@ -100,6 +100,7 @@ struct ExprNode {
 struct TextureRef {
     int32_t image[8];
     int32_t sampler[4];
+    uint32_t arrayed; // sampled as a 2D array (xshader ABI 9)
 };
 constexpr uint32_t kMaxTextures = 8;
 // Reads one guest dword for the evaluator; non-zero on success.
@@ -114,6 +115,7 @@ struct TextureView {
     uint32_t format, texel_bytes, width, height;
     uint32_t swizzle[4];
     uint32_t levels;
+    uint32_t layers, arrayed; // xshader ABI 9
 };
 struct SamplerState {
     uint32_t mag_filter, min_filter, mipmap_mode;
@@ -131,7 +133,11 @@ inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) 
     case VK_FORMAT_R32G32B32A32_SFLOAT: dxgi = 2; break;
     default: return false;
     }
-    *out = {3 /* TEXTURE2D */, view.width, view.height, 1, static_cast<uint16_t>(view.levels), dxgi};
+    if (view.layers == 0 || view.layers > 0xffff)
+        return false;
+    // Subresource i = layer * levels + level (D3D12 order), each at the next 512-byte multiple.
+    *out = {3 /* TEXTURE2D */, view.width, view.height, static_cast<uint16_t>(view.layers),
+            static_cast<uint16_t>(view.levels), dxgi};
     return true;
 }
 // The translator's decoders; false with the refused field in `message`.

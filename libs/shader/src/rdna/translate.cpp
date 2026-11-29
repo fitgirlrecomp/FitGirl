@@ -3,6 +3,7 @@
 // independently of the CPU interpreter (interp.cpp), against which tests compare GPU results.
 #include "translate.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <map>
@@ -131,7 +132,7 @@ public:
     uint32_t id() { return next_++; }
     std::vector<uint32_t> head, decorations, globals, entry_vars, body;
 
-    uint32_t t_vec4f = 0, t_vec2f = 0; // created when used
+    uint32_t t_vec4f = 0, t_vec2f = 0, t_vec3f = 0; // created when used
     uint32_t t_void = 0, t_bool = 0, t_u32 = 0, t_f32 = 0, t_u64 = 0, t_uvec3 = 0, t_uvec4 = 0,
              glsl = 0;
     void init() {
@@ -679,8 +680,9 @@ private:
     }
     std::expected<void, std::string> emit_image(const Inst& in, std::string_view n);
     std::expected<void, std::string> emit_sample(const Inst& in, std::string_view n);
-    uint32_t t_image_ = 0, t_sampled_ = 0, t_sampler_ = 0;
+    uint32_t t_image_ = 0, t_sampled_ = 0, t_sampler_ = 0, t_image_array_ = 0, t_sampled_array_ = 0;
     uint32_t image_var_[kMaxTextureBindings] = {}, sampler_var_[kMaxTextureBindings] = {};
+    bool image_arrayed_[kMaxTextureBindings] = {};
     uint32_t m31_(uint32_t v) { return op2(m_.t_u32, OpBitwiseAnd, v, m_.u32(31)); }
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
         if (in.format != Format::vop3 && !in.sdwa)
@@ -1400,7 +1402,7 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     const uint32_t height = op2(T, OpIAdd, bitsf(d[2], 14, 16), m_.u32(1));
     const uint32_t linear = op2(B, OpIEqual, bitsf(d[3], 20, 5), m_.u32(0));
     const uint32_t x = load(T, vgpr(in.vaddr));
-    const uint32_t y = in.dim == 1 ? load(T, vgpr(static_cast<uint16_t>(in.vaddr + 1))) : m_.u32(0);
+    const uint32_t y = in.dim == 1 ? load(T, vgpr(mimg_address(in, 1))) : m_.u32(0);
     const uint32_t inside =
         op2(B, OpLogicalAnd, op2(B, OpULessThan, x, width), op2(B, OpULessThan, y, height));
     const uint32_t texel = op2(T, OpIAdd, op2(T, OpIMul, y, width), x);
@@ -1499,8 +1501,10 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
 std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::string_view n) {
     const uint32_t F = m_.t_f32;
     const bool lz = n == "image_sample_lz";
-    if (in.dim != 1)
-        return std::unexpected(std::string(n) + ": only 2D (dim " + std::to_string(in.dim) + ")");
+    const bool arrayed = in.dim == 5;
+    if (in.dim != 1 && !arrayed)
+        return std::unexpected(std::string(n) + ": only 2D and 2D array (dim " +
+                               std::to_string(in.dim) + ")");
     if (!lz && stage_ != Stage::fragment)
         return std::unexpected("image_sample (implicit LOD) outside a pixel shader");
     if (in.dmask == 0)
@@ -1525,8 +1529,23 @@ std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::st
         t_sampled_ = m_.id();
         m_.put_global(27 /* OpTypeSampledImage */, t_sampled_, {t_image_});
     }
+    if (arrayed && t_image_array_ == 0) {
+        if (m_.t_vec3f == 0) {
+            m_.t_vec3f = m_.id();
+            m_.put_global(OpTypeVector, m_.t_vec3f, {F, 3});
+        }
+        t_image_array_ = m_.id();
+        m_.put_global(25 /* OpTypeImage */, t_image_array_,
+                      {F, 1 /* 2D */, 0, 1 /* arrayed */, 0, 1 /* sampled */, 0});
+        t_sampled_array_ = m_.id();
+        m_.put_global(27 /* OpTypeSampledImage */, t_sampled_array_, {t_image_array_});
+    }
+    const uint32_t image_type = arrayed ? t_image_array_ : t_image_;
+    if (image_var_[pair] != 0 && image_arrayed_[pair] != arrayed)
+        return std::unexpected(std::string(n) + ": one texture pair sampled as 2D and 2D array");
     if (image_var_[pair] == 0) {
-        image_var_[pair] = m_.global_var(0 /* UniformConstant */, t_image_);
+        image_var_[pair] = m_.global_var(0 /* UniformConstant */, image_type);
+        image_arrayed_[pair] = arrayed;
         sampler_var_[pair] = m_.global_var(0, t_sampler_);
         put(m_.decorations, OpDecorate, {image_var_[pair], 34 /* DescriptorSet */, 0});
         put(m_.decorations, OpDecorate, {image_var_[pair], 33 /* Binding */, 2 * pair});
@@ -1535,13 +1554,20 @@ std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::st
         interface_.push_back(image_var_[pair]);
         interface_.push_back(sampler_var_[pair]);
     }
-    const uint32_t img = load(t_image_, image_var_[pair]), smp = load(t_sampler_, sampler_var_[pair]);
+    const uint32_t img = load(image_type, image_var_[pair]), smp = load(t_sampler_, sampler_var_[pair]);
     const uint32_t si = m_.id();
-    put(cur(), 86 /* OpSampledImage */, {t_sampled_, si, img, smp});
+    put(cur(), 86 /* OpSampledImage */, {arrayed ? t_sampled_array_ : t_sampled_, si, img, smp});
+    // 2D array: the slice is the third address VGPR, a float; Vulkan and D3D both take the layer
+    // as clamp(round to nearest even(slice), 0, layers - 1).
     const uint32_t coord = m_.id();
-    put(cur(), 80 /* OpCompositeConstruct */,
-        {m_.t_vec2f, coord, as_f(load(m_.t_u32, vgpr(in.vaddr))),
-         as_f(load(m_.t_u32, vgpr(static_cast<uint16_t>(in.vaddr + 1))))});
+    auto address = [&](unsigned k) {
+        return as_f(load(m_.t_u32, vgpr(mimg_address(in, k))));
+    };
+    const uint32_t u = address(0), v = address(1);
+    if (arrayed)
+        put(cur(), 80 /* OpCompositeConstruct */, {m_.t_vec3f, coord, u, v, address(2)});
+    else
+        put(cur(), 80 /* OpCompositeConstruct */, {m_.t_vec2f, coord, u, v});
     const uint32_t texel = m_.id();
     if (lz)
         put(cur(), 88 /* OpImageSampleExplicitLod */,
@@ -1734,7 +1760,9 @@ std::expected<void, std::string> Translator::check_interpolation() {
     auto uses = [](const Inst& in, uint16_t vgpr) {
         const uint16_t code = static_cast<uint16_t>(256 + vgpr);
         return in.src[0] == code || in.src[1] == code || in.src[2] == code || in.dst == code ||
-               (in.format != Format::vintrp && (in.vaddr == vgpr || in.vdata == vgpr));
+               (in.format != Format::vintrp && (in.vaddr == vgpr || in.vdata == vgpr)) ||
+               (in.format == Format::mimg && in.nsa_dwords != 0 &&
+                std::find(in.nsa, in.nsa + 4 * in.nsa_dwords, vgpr) != in.nsa + 4 * in.nsa_dwords);
     };
     for (size_t i = 0; i < prog_.size(); ++i) {
         const Inst& p1 = prog_[i];
