@@ -1,0 +1,10 @@
+u0 xapu.dll and chad.dll loaded observed=1 expected=1 ok
+u0 exports resolve observed=1 expected=1 ok
+u1 XApuConnect null out pointers: E_POINTER observed=1 expected=1 ok
+u1 XApuConnect: shared region and connection observed=1 expected=1 ok
+u1 the region the title indexes (0x104000 bytes) is zeroed and writable observed=1 expected=1 ok
+u2 no command executed: no result observed=1 expected=1 ok
+u3 XDspConnect with a null out pointer: E_POINTER observed=1 expected=1 ok
+u3 XDspConnect with no memory: E_INVALIDARG observed=1 expected=1 ok
+u3 XDspConnect with the title's arguments: S_OK observed=1 expected=1 ok
+result PASS
