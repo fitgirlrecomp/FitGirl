@@ -982,7 +982,10 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_NONE;
+    // Rect lists are not culled (whether the hardware culls RECTLIST primitives is not
+    // established; the emulation's strip also reverses the input winding).
+    raster.cullMode = d.rect_list ? VK_CULL_MODE_NONE : d.cull_mode;
+    raster.frontFace = static_cast<VkFrontFace>(d.front_face);
     raster.lineWidth = 1;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;

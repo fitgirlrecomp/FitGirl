@@ -29,6 +29,10 @@ chunks returned at retirement (visible again) observed=1 expected=1 ok
 full arena recorded and never submitted observed=1 expected=1 ok
 after releasing the unsubmitted list: executes observed=1 expected=1 ok
 chunks of an unsubmitted list returned (visible) observed=1 expected=1 ok
+null constant-buffer V#: list executes observed=1 expected=1 ok
+null constant-buffer V#: the draw reads zeros observed=1 expected=1 ok
+control: with the V# the draw executes observed=1 expected=1 ok
+control: with the V# the color is not zero observed=1 expected=1 ok
 textured pipeline observed=1 expected=1 ok
 textured draw executes observed=1 expected=1 ok
 point sampling matches the oracle observed=1 expected=1 ok
@@ -89,6 +93,23 @@ write: a farther draw is rejected in a later list observed=1 expected=1 ok
 no write: draw at z 0.3 passes observed=1 expected=1 ok
 no write: a farther draw still passes observed=1 expected=1 ok
 a pipeline without depth state ignores the view observed=1 expected=1 ok
+tag 0 pipeline observed=1 expected=1 ok
+tag 0 pipeline with stencil observed=1 expected=1 ok
+tag 0 LESS passes against a far depth observed=1 expected=1 ok
+tag 0 LESS fails against a near depth observed=1 expected=1 ok
+tag 0 with stencil: draw refused observed=1 expected=1 ok
+tag 1 pipeline observed=1 expected=1 ok
+cull none: drawn observed=1 expected=1 ok
+tag 1 pipeline observed=1 expected=1 ok
+cull back, front counter-clockwise: front face drawn observed=1 expected=1 ok
+tag 1 pipeline observed=1 expected=1 ok
+cull back, front clockwise: back face culled observed=1 expected=1 ok
+tag 1 pipeline observed=1 expected=1 ok
+cull front, front counter-clockwise: culled observed=1 expected=1 ok
+tag 1 pipeline observed=1 expected=1 ok
+rect list with cull back, front clockwise: not culled observed=1 expected=1 ok
+tag 1 wireframe pipeline observed=1 expected=1 ok
+tag 1 wireframe: draw refused observed=1 expected=1 ok
 placed buffers over the texels and their new contents observed=1 expected=1 ok
 copy then draw in one list executes observed=1 expected=1 ok
 the draw samples the texels the copy wrote observed=1 expected=1 ok

@@ -433,8 +433,12 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         !read_guest(table_va, vsharp, sizeof vsharp))
         return refuse("guest memory of the vertex buffer or the table is not importable", s->vb[0].address, table_va);
     const uint64_t cb_base = vsharp[0] | (uint64_t{vsharp[1] & 0xffff} << 32);
-    const uint64_t cb_bytes = uint64_t{(vsharp[1] >> 16) & 0x3fff} * (vsharp[2] != 0 ? vsharp[2] : 1);
-    if (cb_bytes == 0 || !va_import_guest(cb_base, cb_bytes, l->ownership))
+    // num_records counts elements of `stride` bytes, or bytes when the stride is 0 (as the
+    // translator's range check). A V# with no records is never dereferenced (every read is out of
+    // range and returns 0), so it needs no memory: the title binds such tables (boot s11).
+    const uint64_t cb_stride = (vsharp[1] >> 16) & 0x3fff;
+    const uint64_t cb_bytes = cb_stride != 0 ? cb_stride * vsharp[2] : vsharp[2];
+    if (cb_bytes != 0 && !va_import_guest(cb_base, cb_bytes, l->ownership))
         return refuse("constant buffer of the table's first V# is not importable", cb_base, cb_bytes);
     {
         static constinit uint64_t shown = 0;
@@ -466,6 +470,8 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     d.ps_bytes = st.ps_bytes;
     d.ps_textures = st.ps_textures;
     d.rect_list = rect;
+    d.cull_mode = st.cull_mode;
+    d.front_face = st.front_face;
     if (s->dsv != 0 && st.depth.set && st.depth.test) {
         HeapSlot ds{};
         ImageRef depth{};
@@ -479,7 +485,7 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         d.depth_owner = const_cast<void*>(ds.canonical->resource);
     }
     if (!st.blend_ok)
-        return refuse("blend state not supported");
+        return refuse(st.state_refusal != nullptr ? st.state_refusal : "pipeline state not supported");
     d.blend = st.blend;
     for (unsigned i = 0; i < 4; ++i)
         d.blend_constants[i] = s->blend_factor_set ? s->blend_factor[i] : 1.0f;
