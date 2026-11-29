@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 7u /* 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
+#define XSH_ABI_VERSION 8u /* 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -154,6 +154,7 @@ typedef struct xsh_texture_view {
     uint64_t address; /* texel data of mip 0: linear rows of `width` texels */
     uint32_t format, texel_bytes, width, height;
     uint32_t swizzle[4]; /* VkComponentSwizzle for R, G, B, A */
+    uint32_t levels;     /* mip levels from 0 */
 } xsh_texture_view;
 typedef struct xsh_sampler_state {
     uint32_t mag_filter, min_filter, mipmap_mode;

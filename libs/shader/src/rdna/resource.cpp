@@ -35,9 +35,8 @@ std::expected<TextureView, std::string> describe_texture(std::span<const uint32_
     if (sw != 0)
         return refuse("T# SW mode (tiled layouts need detiling; only 0 = linear)", sw);
     const uint32_t base_level = field(t, 108, 4), last_level = field(t, 112, 4);
-    if (base_level != 0 || last_level != 0)
-        return refuse("T# mip range (base_level << 4 | last_level; only one level)",
-                      base_level << 4 | last_level);
+    if (base_level != 0)
+        return refuse("T# base level (only 0)", base_level);
     switch (format) { // table 47
     case 1:
         v.format = vkenum::kFormatR8Unorm, v.texel_bytes = 1;
@@ -57,6 +56,13 @@ std::expected<TextureView, std::string> describe_texture(std::span<const uint32_
     v.address = (uint64_t{field(t, 32, 8)} << 32 | t[0]) << 8;
     v.width = field(t, 62, 16) + 1;
     v.height = field(t, 78, 16) + 1;
+    // Levels base .. last; no more than the full chain of the base size.
+    uint32_t chain = 1;
+    for (uint32_t m = v.width > v.height ? v.width : v.height; m > 1; m >>= 1)
+        ++chain;
+    v.levels = last_level + 1;
+    if (v.levels > chain)
+        return refuse("T# mip range (more levels than the size allows)", v.levels);
     for (unsigned c = 0; c < 4; ++c) {
         const uint32_t sel = field(t, 96 + 3 * c, 3);
         if (sel == 2 || sel == 3)

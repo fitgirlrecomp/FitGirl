@@ -489,6 +489,52 @@ void start(void) {
         d[6] = sizeof rdna_tex_ps;
     }
 
+    /* Mipmaps. A mipmapped texture in the layer's linear layout (each level starts at the next
+     * multiple of 512 bytes, rows packed): every level a solid color, so the output names the
+     * level that was sampled. 64x64 over a 16x16 rectangle: 4 texels per pixel, level 2. */
+    {
+        const unsigned level_color[7] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xff00ffffu,
+                                         0xffff00ffu, 0xffffff00u, 0xffffffffu};
+        unsigned char* base = VirtualAlloc(0, 0x10000, 0x3000, 4);
+        pass &= check("mip memory", base != 0, 1);
+        if (!base) finish(0, 0);
+        unsigned at = 0;
+        for (unsigned level = 0; level < 7; ++level) {
+            const unsigned side = 64u >> level;
+            at = (at + 511) & ~511u;
+            for (unsigned k = 0; k < side * side; ++k)
+                ((unsigned*)(base + at))[k] = level_color[level];
+            at += side * side * 4;
+        }
+        struct mip_case { const char* name; unsigned last_level, min_lod, max_lod, expect; } cases[] = {
+            {"derivatives select mip level 2", 6, 0, 15 * 256, 2},
+            {"sampler max LOD 0 keeps level 0", 6, 0, 0, 0},
+            {"sampler min LOD 3 forces level 3", 6, 3 * 256, 15 * 256, 3},
+            {"a T# with one level samples level 0", 0, 0, 15 * 256, 0},
+        };
+        for (unsigned i = 0; i < 4; ++i) {
+            t_sharp(table + 8, (unsigned long long)base, 64, 64, SEL_RGBA);
+            table[8 + 3] |= cases[i].last_level << 16;
+            s_sharp(table + 16, 0);
+            table[16 + 1] = cases[i].min_lod | (cases[i].max_lod << 12);
+            table[16 + 2] = 1u << 26; /* mip filter: point */
+            job m = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 0, 1}};
+            const int ran = run(&m, tex) && probe(rt, xy, 8, px) == 0;
+            float c[4];
+            channels(level_color[cases[i].expect], c, 0);
+            if (!(ran && near_(px[6], shade(c)))) { put("mip got "); put_int((long)px[6]); put(" want "); put_int((long)shade(c)); put("\n"); }
+            pass &= check(cases[i].name, ran && near_(px[6], shade(c)), 1);
+        }
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        table[8 + 3] |= 3u << 16; /* four levels of a 4x4 image: more than its chain */
+        job m = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
+        pass &= check("impossible mip range: list executes", run(&m, tex), 1);
+        probe(rt, xy, 8, px);
+        pass &= check("impossible mip range: draw refused", near_(px[6], 0xff00ff00), 1);
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
+    }
+
     /* Refusals: the draw is dropped and the clear color stays. */
     job bad = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
     table[8 + 3] |= 9u << 20; /* a tiled SW mode */

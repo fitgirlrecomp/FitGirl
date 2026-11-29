@@ -42,8 +42,10 @@ struct TextureView {
     uint32_t texel_bytes = 0;
     uint32_t width = 0, height = 0;
     uint32_t swizzle[4] = {}; // VkComponentSwizzle for R, G, B, A (the T#'s dst_sel)
+    uint32_t levels = 1;      // mip levels 0 .. levels - 1
 };
-// 2D, linear (SW mode 0), one mip level, data formats 8_UNORM, 32_FLOAT, 8_8_8_8_UNORM,
+// 2D, linear (SW mode 0), base level 0 (where levels beyond 0 lie is the memory layout's business,
+// not the descriptor's), data formats 8_UNORM, 32_FLOAT, 8_8_8_8_UNORM,
 // 32_32_32_32_FLOAT. Linear rows are assumed to be `width` texels apart (the assumption the
 // image_load path shares; the T# has no full pitch field for this case in table 45).
 std::expected<TextureView, std::string> describe_texture(std::span<const uint32_t, 8> t);

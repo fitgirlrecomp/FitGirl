@@ -65,6 +65,12 @@ TEST_CASE("rdna resource: T# to a Vulkan view") {
     CHECK(cube.error().find("type") != std::string::npos);
     auto mips = tsharp(56, 8, 8);
     mips[3] |= 3u << 16; // last_level 3
+    auto m = describe_texture(mips);
+    REQUIRE(m.has_value());
+    CHECK(m->levels == 4); // 8x8: the full chain
+    mips[3] = (mips[3] & ~(15u << 16)) | (4u << 16); // five levels of an 8x8 image
+    CHECK_FALSE(describe_texture(mips).has_value());
+    mips[3] = (mips[3] & ~(15u << 16)) | (1u << 12); // base_level 1
     CHECK_FALSE(describe_texture(mips).has_value());
 }
 
