@@ -78,6 +78,13 @@ void rdna_reset(CommandList* list);
 void rdna_destroy(CommandList* list);
 void rdna_pipeline_bound(CommandList* list, const void* final_pipeline);
 bool graphics_bridge_pipeline_bound(const CommandList* list);
+// Blend state of render target 0, as Vulkan values.
+struct BlendState {
+    uint32_t enable, src, dst, op, src_alpha, dst_alpha, alpha_op, write_mask;
+};
+// RT0 of a public D3D12_BLEND_DESC; false when a value is outside the supported subset (logic
+// ops, alpha to coverage, dual-source factors, unknown enums).
+bool blend_from_d3d12(const uint32_t* desc, BlendState* out);
 // Where a stage reads a descriptor from (xsh_rdna_source, ABI 5): kind 0 the user SGPRs, 1 a table
 // whose 32-bit address is in an SGPR, 2 a 64-bit table address in an SGPR pair, 3 literal dwords.
 struct DescriptorRef {
@@ -112,6 +119,8 @@ struct RdnaDraw {
     uint32_t ps_textures;
     bool rect_list;
     uint32_t gs_params; // rect list: count of vertex outputs (locations 0..n-1), 1..8
+    BlendState blend;
+    float blend_constants[4];
     uint64_t image; // VkImage handle of the borrowed render target
     uint32_t format, width, height;
     void* owner;    // the resource that owns the image
@@ -139,6 +148,8 @@ struct FinalStages {
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
     TextureRef ps_texture; // valid when ps_textures == 1
+    BlendState blend;
+    bool blend_ok; // false: the pipeline's blend state is not supported
     void** cache; // two pipeline slots owned by the final pipeline
 };
 // The translated stages of a final graphics pipeline (translating them on first use); false when

@@ -974,15 +974,23 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     VkPipelineDepthStencilStateCreateInfo depth{};
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     VkPipelineColorBlendAttachmentState attachment{};
-    attachment.colorWriteMask = 15;
+    attachment.blendEnable = d.blend.enable;
+    attachment.srcColorBlendFactor = static_cast<VkBlendFactor>(d.blend.src);
+    attachment.dstColorBlendFactor = static_cast<VkBlendFactor>(d.blend.dst);
+    attachment.colorBlendOp = static_cast<VkBlendOp>(d.blend.op);
+    attachment.srcAlphaBlendFactor = static_cast<VkBlendFactor>(d.blend.src_alpha);
+    attachment.dstAlphaBlendFactor = static_cast<VkBlendFactor>(d.blend.dst_alpha);
+    attachment.alphaBlendOp = static_cast<VkBlendOp>(d.blend.alpha_op);
+    attachment.colorWriteMask = d.blend.write_mask;
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blend.attachmentCount = 1;
     blend.pAttachments = &attachment;
-    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                       VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     VkPipelineDynamicStateCreateInfo dynamic{};
     dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = 2;
+    dynamic.dynamicStateCount = 3;
     dynamic.pDynamicStates = dynamic_states;
     const auto color = static_cast<VkFormat>(d.format);
     VkPipelineRenderingCreateInfo rendering{};
@@ -1244,6 +1252,7 @@ static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const
                   {static_cast<uint32_t>(d.scissor[2] - d.scissor[0]),
                    static_cast<uint32_t>(d.scissor[3] - d.scissor[1])}};
     b.cmd_set_scissor(cb, 0, 1, &rect);
+    b.cmd_set_blend_constants(cb, d.blend_constants);
     b.cmd_push_constants(cb, cached->layout,
                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, d.push);
     b.cmd_draw(cb, d.vertex_count, d.instances, d.first_vertex, d.first_instance);

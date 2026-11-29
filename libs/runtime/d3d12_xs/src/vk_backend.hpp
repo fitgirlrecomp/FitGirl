@@ -50,6 +50,7 @@ struct Backend {
     PFN_vkCmdEndRendering cmd_end_rendering = nullptr;
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
+    PFN_vkCmdSetBlendConstants cmd_set_blend_constants = nullptr;
     PFN_vkCmdBindVertexBuffers2 cmd_bind_vertex_buffers2 = nullptr;
     PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;
