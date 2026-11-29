@@ -250,6 +250,26 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
                             VkImage target, RdnaDraw::Texture& out, void** held, char* why,
                             uint32_t why_bytes) {
     out = {};
+    // An all-zero T# is a null descriptor: the title binds one where a texture is unused (boot
+    // s11). Sampled as 0 in every channel (D3D12's null SRV; that AMD hardware returns 0 for an
+    // all-zero T# is a HYPOTHESIS). The S# must still be one we support.
+    bool null_t = true;
+    for (unsigned k = 0; k < 8; ++k)
+        null_t &= words.t[k] == 0;
+    if (null_t) {
+        if (!describe_sampler(words.s, &out.sampler, why, why_bytes))
+            return why[0] != 0 ? why : "S# refused";
+        out.null_texture = true;
+        out.view.format = VK_FORMAT_R8G8B8A8_UNORM;
+        out.view.texel_bytes = 4;
+        out.view.width = out.view.height = 1;
+        out.view.levels = out.view.layers = 1;
+        out.view.arrayed = arrayed ? 1 : 0;
+        for (unsigned c = 0; c < 4; ++c)
+            out.view.swizzle[c] = VK_COMPONENT_SWIZZLE_ZERO;
+        stats::add(stats::kNullTextures);
+        return nullptr;
+    }
     if (!describe_texture(words.t, &out.view, why, why_bytes))
         return why[0] != 0 ? why : "T# refused";
     // The instruction's dim and the T# type agree (what the hardware does otherwise is not

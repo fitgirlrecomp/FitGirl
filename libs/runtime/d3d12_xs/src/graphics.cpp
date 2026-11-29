@@ -1190,14 +1190,14 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 1, &ib);
         // One copy per (layer, level), batched; subresource layer * levels + level of the guest
-        // layout (rt/texture_layout.hpp).
+        // layout (rt/texture_layout.hpp). A null texture has no texels: its swizzle reads zero.
         rt::TextureShape shape{};
-        if (t.view.levels > 16 || !guest_texture_shape(t.view, &shape))
+        if (!t.null_texture && (t.view.levels > 16 || !guest_texture_shape(t.view, &shape)))
             return nullptr;
         constexpr uint32_t kBatch = 64;
         VkBufferImageCopy copies[kBatch]{};
         uint32_t n = 0;
-        for (uint32_t layer = 0; layer < t.view.layers; ++layer)
+        for (uint32_t layer = 0; layer < (t.null_texture ? 0u : t.view.layers); ++layer)
             for (uint32_t level = 0; level < t.view.levels; ++level) {
                 rt::SubresourceLayout at{};
                 if (!rt::subresource_layout(shape, layer * t.view.levels + level, &at))
