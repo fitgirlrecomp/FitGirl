@@ -234,6 +234,17 @@ void start(void) {
                        ((get_status_fn)tq->vtable[3])(tq, &ub, 0) == 0);
             pass &= ok("u1 XUserAddResult gives the local user", ((user_result_fn)user->vtable[8])(user, &ub, &handle) == 0 && handle != 0);
             pass &= ok("u1 completion callback queued on the completion port", ((dispatch_fn)tq->vtable[16])(tq, uq, 1, 0) && g_callbacks == 4);
+            typedef int (*user_u64_fn)(object*, void*, unsigned long long*);
+            typedef int (*user_dup_fn)(object*, void*, void**);
+            typedef void (*user_close_fn)(object*, void*);
+            unsigned long long xuid = 0, local = 0;
+            void* dup = 0;
+            pass &= ok("u3 XUserGetId: the layer's default id", ((user_u64_fn)user->vtable[11])(user, handle, &xuid) == 0 && xuid == 0x0009000000000001ull);
+            pass &= ok("u3 XUserGetLocalId: 1", ((user_u64_fn)user->vtable[9])(user, handle, &local) == 0 && local == 1);
+            pass &= ok("u3 a foreign handle is E_INVALIDARG", ((user_u64_fn)user->vtable[11])(user, &pass, &xuid) == (int)0x80070057);
+            pass &= ok("u4 XUserDuplicateHandle gives the same user", ((user_dup_fn)user->vtable[3])(user, handle, &dup) == 0 && dup == handle);
+            ((user_close_fn)user->vtable[4])(user, dup);
+            ((user_close_fn)user->vtable[4])(user, handle);
             async_block nb = {0};
             pass &= ok("u2 XUserAddResult on a block never begun: E_INVALIDARG", ((user_result_fn)user->vtable[8])(user, &nb, &handle) == (int)0x80070057 && handle == 0);
         }
