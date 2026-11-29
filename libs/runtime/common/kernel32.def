@@ -52,3 +52,6 @@ EXPORTS
     RtlLookupFunctionEntry
     RtlVirtualUnwind
     GetModuleHandleExW
+    TlsAlloc
+    TlsGetValue
+    TlsSetValue
