@@ -83,10 +83,20 @@ struct Inst {
     //   offen, idxen; MIMG: vdata, vaddr, srsrc, ssamp, dmask, dim.
     uint16_t sdata = 0, sbase = 0, soffset = 0, vdata = 0, vaddr = 0, saddr = 0, srsrc = 0,
              ssamp = 0;
+    // MIMG NSA (word 0 bits 2:1 extra dwords): address VGPR k >= 1 is byte k - 1 of those dwords
+    // instead of vaddr + k (use mimg_address).
+    uint8_t nsa_dwords = 0;
+    uint8_t nsa[12] = {};
     int32_t mem_offset = 0;
     bool glc = false, slc = false, dlc = false, offen = false, idxen = false;
     uint8_t dmask = 0, dim = 0;
 };
+// Address VGPR k (0-based, without the 256 operand offset) of a MIMG instruction.
+inline uint16_t mimg_address(const Inst& in, unsigned k) {
+    return k == 0 || in.nsa_dwords == 0 ? static_cast<uint16_t>(in.vaddr + k)
+                                        : static_cast<uint16_t>(in.nsa[k - 1]);
+}
+
 
 struct DecodeError {
     uint32_t offset;

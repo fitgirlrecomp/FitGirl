@@ -316,6 +316,13 @@ std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> w
             }
         }
         unsigned length = base;
+        if (in.format == Format::mimg && base > 2) {
+            if (at + base > words.size())
+                return fail("MIMG NSA dwords past the end");
+            in.nsa_dwords = static_cast<uint8_t>(base - 2);
+            for (unsigned k = 0; k < 4u * in.nsa_dwords; ++k)
+                in.nsa[k] = static_cast<uint8_t>(words[at + 2 + k / 4] >> (8 * (k % 4)));
+        }
         if (in.dpp || in.sdwa) {
             if (at + length >= words.size())
                 return fail("DPP / SDWA dword past the end");

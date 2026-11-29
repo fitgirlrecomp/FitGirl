@@ -1130,11 +1130,12 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         ci.format = static_cast<VkFormat>(t.view.format);
         ci.extent = {t.view.width, t.view.height, 1};
         ci.mipLevels = t.view.levels;
-        ci.arrayLayers = 1;
+        ci.arrayLayers = t.view.layers;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.usage = image->image_desc.usage;
-        r = t.view.width <= b.max_image_dimension_2d && t.view.height <= b.max_image_dimension_2d
+        r = t.view.width <= b.max_image_dimension_2d && t.view.height <= b.max_image_dimension_2d &&
+                    t.view.layers >= 1 && t.view.layers <= b.max_image_array_layers
                 ? b.create_image(b.device, &ci, nullptr, &image->image)
                 : VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (r == VK_SUCCESS) {
@@ -1153,7 +1154,7 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         VkImageViewCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = image->image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.viewType = t.view.arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         vi.format = static_cast<VkFormat>(t.view.format);
         vi.components = {static_cast<VkComponentSwizzle>(t.view.swizzle[0]),
                          static_cast<VkComponentSwizzle>(t.view.swizzle[1]),
@@ -1162,7 +1163,8 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         // AMD mip filter "none" samples the base level only, whatever the LOD clamp says: the view
         // then exposes level 0 alone (the sampler's LOD range still picks the mag or min filter).
         const uint32_t view_levels = t.image || t.sampler.base_level_only ? 1 : t.view.levels;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, view_levels, 0, 1};
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, view_levels, 0,
+                               t.image ? 1 : t.view.layers};
         r = b.create_image_view(b.device, &vi, nullptr, &image->view);
     }
     const bool held = r == VK_SUCCESS && hold(l, image);
@@ -1177,28 +1179,37 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         ib.image = image->image;
-        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.view.levels, 0, 1};
+        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.view.levels, 0, t.view.layers};
         VkMemoryBarrier mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 1, &ib);
+        // One copy per (layer, level), batched; subresource layer * levels + level of the guest
+        // layout (rt/texture_layout.hpp).
         rt::TextureShape shape{};
-        VkBufferImageCopy copies[16]{};
         if (t.view.levels > 16 || !guest_texture_shape(t.view, &shape))
             return nullptr;
-        for (uint32_t level = 0; level < t.view.levels; ++level) {
-            rt::SubresourceLayout at{};
-            if (!rt::subresource_layout(shape, level, &at))
-                return nullptr;
-            const uint32_t w = t.view.width >> level, h = t.view.height >> level;
-            copies[level].bufferOffset = t.offset + at.offset;
-            copies[level].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
-            copies[level].imageExtent = {w ? w : 1, h ? h : 1, 1};
-        }
-        b.cmd_copy_buffer_to_image(cb, reinterpret_cast<VkBuffer>(t.buffer), image->image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t.view.levels, copies);
+        constexpr uint32_t kBatch = 64;
+        VkBufferImageCopy copies[kBatch]{};
+        uint32_t n = 0;
+        for (uint32_t layer = 0; layer < t.view.layers; ++layer)
+            for (uint32_t level = 0; level < t.view.levels; ++level) {
+                rt::SubresourceLayout at{};
+                if (!rt::subresource_layout(shape, layer * t.view.levels + level, &at))
+                    return nullptr;
+                const uint32_t w = t.view.width >> level, h = t.view.height >> level;
+                copies[n].bufferOffset = t.offset + at.offset;
+                copies[n].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+                copies[n].imageExtent = {w ? w : 1, h ? h : 1, 1};
+                if (++n == kBatch || (layer + 1 == t.view.layers && level + 1 == t.view.levels)) {
+                    b.cmd_copy_buffer_to_image(cb, reinterpret_cast<VkBuffer>(t.buffer),
+                                               image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                               n, copies);
+                    n = 0;
+                }
+            }
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;

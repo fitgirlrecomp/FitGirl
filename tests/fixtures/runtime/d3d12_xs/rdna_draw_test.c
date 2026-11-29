@@ -545,6 +545,75 @@ void start(void) {
         s_sharp(table + 16, 0);
     }
 
+    /* 2D array textures. Three 4x4 layers, each a solid color, in the layer's linear layout
+     * (subresource layer * levels + level, each at the next multiple of 512 bytes); the T# is type
+     * 13 with DEPTH = last layer. The slice comes from the constant buffer (offset 0x30): the
+     * expected layer is clamp(round(slice), 0, 2), computed here, not by the translator. */
+    {
+        const unsigned layer_color[3] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u};
+        unsigned char* layers = VirtualAlloc(0, 0x10000, 0x3000, 4);
+        pass &= check("array memory", layers != 0, 1);
+        if (!layers) finish(0, 0);
+        for (unsigned k = 0; k < 3; ++k)
+            for (unsigned i = 0; i < 16; ++i)
+                ((unsigned*)(layers + 512 * k))[i] = layer_color[k];
+        d[5] = (unsigned long long)rdna_arr_ps;
+        d[6] = sizeof rdna_arr_ps;
+        object *isa_a = 0, *arr = 0;
+        pass &= check("2D array pipeline", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa_a) == 0 && isa_a &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_a, 1, state, final_iid, (void**)&arr) == 0 && arr, 1);
+        if (!arr) finish(0, 0);
+        struct slice_case { const char* name; float slice; unsigned layer; } slices[] = {
+            {"slice 0 samples layer 0", 0.0f, 0},
+            {"slice 1 samples layer 1", 1.0f, 1},
+            {"slice 1.4 rounds to layer 1", 1.4f, 1},
+            {"slice 1.6 rounds to layer 2", 1.6f, 2},
+            {"slice 9 clamps to the last layer", 9.0f, 2},
+            {"slice -4 clamps to layer 0", -4.0f, 0},
+        };
+        s_sharp(table + 16, 0);
+        for (unsigned i = 0; i < 6; ++i) {
+            t_sharp(table + 8, (unsigned long long)layers, 4, 4, SEL_RGBA);
+            table[8 + 3] = (table[8 + 3] & 0x0fffffffu) | (13u << 28); /* type 2D array */
+            table[8 + 4] = 2; /* DEPTH: last layer */
+            cb[12] = slices[i].slice;
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 0, 1}};
+            const int ran = run(&a, arr) && probe(rt, xy, 8, px) == 0;
+            if (!(ran && near_(px[6], layer_color[slices[i].layer]))) { put("array got "); put_int((long)px[6]); put("\n"); }
+            pass &= check(slices[i].name, ran && near_(px[6], layer_color[slices[i].layer]), 1);
+        }
+        /* Refusals: the draw is dropped, the cleared white stays. */
+        struct refusal { const char* name; unsigned type, word4; object* pipeline; } refusals[] = {
+            {"array T# with base array 1: refused", 13, 2u | (1u << 16), arr},
+            {"2D T# sampled by a 2D array instruction: refused", 9, 0, arr},
+            {"array T# sampled by a 2D instruction: refused", 13, 2, tex},
+            {"2D T# with a custom pitch of 8 texels (width 4): refused", 9, 7, tex},
+        };
+        for (unsigned i = 0; i < 4; ++i) {
+            t_sharp(table + 8, (unsigned long long)layers, 4, 4, SEL_RGBA);
+            table[8 + 3] = (table[8 + 3] & 0x0fffffffu) | (refusals[i].type << 28);
+            table[8 + 4] = refusals[i].word4;
+            cb[12] = 1.0f;
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            const int ran = run(&a, refusals[i].pipeline) && probe(rt, xy, 8, px) == 0;
+            pass &= check(refusals[i].name, ran && near_(px[6], 0xffffffffu), 1);
+        }
+        /* Positive control of the pitch rule: a pitch equal to the width is the default layout. */
+        t_sharp(table + 8, (unsigned long long)layers, 4, 4, SEL_RGBA);
+        table[8 + 4] = 3; /* pitch 4 */
+        {
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            float c[4];
+            channels(layer_color[0], c, 0);
+            const int ran = run(&a, tex) && probe(rt, xy, 8, px) == 0;
+            pass &= check("2D T# whose pitch is its width: sampled", ran && near_(px[6], shade(c)), 1);
+        }
+        cb[12] = 0;
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        d[5] = (unsigned long long)rdna_tex_ps;
+        d[6] = sizeof rdna_tex_ps;
+    }
+
     /* Depth. A D32 texture and DSV; pipelines with a D3D12_DEPTH_STENCIL_DESC attached through the
      * layer bridge. Vertex z is set per case; LOAD keeps depth between lists. */
     {

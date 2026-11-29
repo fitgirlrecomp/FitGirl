@@ -148,8 +148,8 @@ const Xshader* xshader() {
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? (api.abi_version() >= 8 && api.translate_rdna != nullptr
-                          ? "xshader.dll (ABI 8, RDNA2 stages available) loaded"
+            .str(ok ? (api.abi_version() >= 9 && api.translate_rdna != nullptr
+                          ? "xshader.dll (ABI 9, RDNA2 stages available) loaded"
                           : "xshader.dll (ABI 2) loaded")
                     : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
             .emit();
@@ -624,7 +624,7 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         return s.state == 1;
     }
     const Xshader* x = xshader();
-    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 8 || k >= p->stages) {
+    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 9 || k >= p->stages) {
         s.state = 2;
         return false;
     }

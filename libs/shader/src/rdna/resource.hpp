@@ -43,8 +43,10 @@ struct TextureView {
     uint32_t width = 0, height = 0;
     uint32_t swizzle[4] = {}; // VkComponentSwizzle for R, G, B, A (the T#'s dst_sel)
     uint32_t levels = 1;      // mip levels 0 .. levels - 1
+    uint32_t layers = 1;      // array layers 0 .. layers - 1 (2D array T#s)
+    bool arrayed = false;     // T# type 2D array (sampled by dim 2D_ARRAY instructions only)
 };
-// 2D, linear (SW mode 0), base level 0 (where levels beyond 0 lie is the memory layout's business,
+// 2D or 2D array (type 13: layers = DEPTH + 1, base array 0 only), linear (SW mode 0), base level 0 (where levels beyond 0 lie is the memory layout's business,
 // not the descriptor's), data formats 8_UNORM, 32_FLOAT, 8_8_8_8_UNORM,
 // 32_32_32_32_FLOAT. Linear rows are assumed to be `width` texels apart (the assumption the
 // image_load path shares; the T# has no full pitch field for this case in table 45).
@@ -87,6 +89,7 @@ struct ExprNode {
 struct TextureBinding {
     int32_t image[8] = {};
     int32_t sampler[4] = {};
+    bool arrayed = false; // sampled by dim 2D_ARRAY instructions (a 2D array view is bound)
     bool operator==(const TextureBinding&) const = default;
 };
 constexpr uint32_t kMaxTextureBindings = 8;

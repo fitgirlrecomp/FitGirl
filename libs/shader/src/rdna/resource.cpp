@@ -30,8 +30,8 @@ std::unexpected<std::string> refuse(std::string_view what, uint32_t value) {
 std::expected<TextureView, std::string> describe_texture(std::span<const uint32_t, 8> t) {
     TextureView v;
     const uint32_t type = field(t, 124, 4), sw = field(t, 116, 5), format = field(t, 52, 9);
-    if (type != 9)
-        return refuse("T# type (only 9 = 2D)", type);
+    if (type != 9 && type != 13)
+        return refuse("T# type (only 9 = 2D, 13 = 2D array)", type);
     if (sw != 0)
         return refuse("T# SW mode (tiled layouts need detiling; only 0 = linear)", sw);
     const uint32_t base_level = field(t, 108, 4), last_level = field(t, 112, 4);
@@ -61,6 +61,24 @@ std::expected<TextureView, std::string> describe_texture(std::span<const uint32_
     for (uint32_t m = v.width > v.height ? v.width : v.height; m > 1; m >>= 1)
         ++chain;
     v.levels = last_level + 1;
+    // Word 4 (Mesa ac_build_gfx10_texture_descriptor: DEPTH_GFX10(depth) | BASE_ARRAY(first
+    // layer); "depth is the last accessible layer on gfx9+"). DEPTH is 13 bits (GFX10.3 puts the
+    // pitch's bits from 13 up in PITCH_MSB); bit positions DEPTH [140:128], PITCH_MSB [142:141],
+    // BASE_ARRAY [156:144]: not quoted from a register header (hypothesis, see the handoff).
+    const uint32_t depth = field(t, 128, 13), pitch_msb = field(t, 141, 2),
+                   base_array = field(t, 144, 13);
+    if (type == 13) {
+        if (base_array != 0)
+            return refuse("T# base array (only 0)", base_array);
+        v.layers = depth + 1;
+        v.arrayed = true;
+    } else if (depth != 0 || pitch_msb != 0) {
+        // GFX10.3 2D: DEPTH and PITCH_MSB hold a custom pitch - 1 (in texels). Rows `width` texels
+        // apart is all the layout path supports.
+        const uint32_t pitch = ((pitch_msb << 13) | depth) + 1;
+        if (pitch != v.width)
+            return refuse("T# custom pitch (texels; only the width)", pitch);
+    }
     if (v.levels > chain)
         return refuse("T# mip range (more levels than the size allows)", v.levels);
     for (unsigned c = 0; c < 4; ++c) {
@@ -393,6 +411,7 @@ std::expected<BindingSet, std::string> find_texture_bindings(std::span<const Ins
                                         std::to_string(in.ssamp * 4u + 3) + "] "
                                   : std::string()) +
                         "not traceable");
+                b.arrayed = in.dim == 5;
                 uint32_t index = 0;
                 while (index < out.bindings.size() && !(out.bindings[index] == b))
                     ++index;

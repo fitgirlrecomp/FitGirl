@@ -246,18 +246,24 @@ bool evaluate_pair(CommandList* l, const ExprNode* nodes, uint32_t node_count, c
 }
 
 // Turns evaluated descriptors into what the draw binds; the reason when it cannot, else null.
-const char* resolve_texture(CommandList* l, const DescriptorWords& words, VkImage target,
-                            RdnaDraw::Texture& out, void** held, char* why, uint32_t why_bytes) {
+const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool arrayed,
+                            VkImage target, RdnaDraw::Texture& out, void** held, char* why,
+                            uint32_t why_bytes) {
     out = {};
     if (!describe_texture(words.t, &out.view, why, why_bytes))
         return why[0] != 0 ? why : "T# refused";
+    // The instruction's dim and the T# type agree (what the hardware does otherwise is not
+    // established: refused rather than guessed).
+    if ((out.view.arrayed != 0) != arrayed)
+        return arrayed ? "2D array sample of a T# that is not a 2D array"
+                       : "2D sample of a 2D array T#";
     if (!describe_sampler(words.s, &out.sampler, why, why_bytes))
         return why[0] != 0 ? why : "S# refused";
     ImageRef source{};
     *held = resource_rendered_at(out.view.address, &source);
     if (*held != nullptr) {
-        if (out.view.levels != 1)
-            return "mipmapped sampling of a render target is not supported";
+        if (out.view.levels != 1 || out.view.arrayed != 0)
+            return "mipmapped or array sampling of a render target is not supported";
         if (source.image == target)
             return "the draw samples its own render target";
         if (source.width != out.view.width || source.height != out.view.height ||
@@ -329,8 +335,8 @@ VkCommandBuffer rdna_refresh_descriptors(CommandList* l) {
         Sampled sampled;
         char why[96] = {};
         for (uint32_t i = 0; reason == nullptr && i < b->count; ++i)
-            reason = resolve_texture(l, now[i], b->target, textures[i], &sampled.resource[i], why,
-                                     sizeof why);
+            reason = resolve_texture(l, now[i], b->refs[i].arrayed != 0, b->target, textures[i],
+                                     &sampled.resource[i], why, sizeof why);
         if (reason == nullptr && prologue == VK_NULL_HANDLE)
             prologue = graphics_prologue(l);
         if (reason == nullptr && (prologue == VK_NULL_HANDLE ||
@@ -514,8 +520,8 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
             char why[96] = {};
             const char* reason =
                 evaluate_pair(l, late->nodes, late->node_count, late->refs[i], late->user, late->words[i])
-                    ? resolve_texture(l, late->words[i], img.image, d.textures[i], &sampled.resource[i],
-                                      why, sizeof why)
+                    ? resolve_texture(l, late->words[i], late->refs[i].arrayed != 0, img.image,
+                                      d.textures[i], &sampled.resource[i], why, sizeof why)
                     : "T# / S# cannot be evaluated from the user SGPRs and memory";
             if (reason != nullptr) {
                 refuse(reason, i, st.ps_textures);
