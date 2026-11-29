@@ -100,6 +100,9 @@ typedef struct {
     unsigned* late_texel;   /* written after Close, before Execute */
     unsigned late_value;
     const float* blend_factor; /* OMSetBlendFactor, when not null */
+    const unsigned long long* dsv; /* depth-stencil view bound with the target */
+    float clear_depth;             /* >= 0: ClearDepthStencilView first (when dsv) */
+    int keep_depth;                /* do not clear depth */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -110,7 +113,9 @@ static int run(const job* j, object* pso) {
     unsigned ld[4] = {0, 2, 1, 0};
     if (((list_create_fn)SLOT(dev, 73))(dev, ld, al, 0, list_iid, (void**)&l) || !l) return 0;
     if (j->clear) ((void (*)(object*, unsigned long long, const float*, unsigned, const void*))SLOT(l, 52))(l, target, j->clear_rgba, 0, 0);
-    ((void (*)(object*, unsigned, const unsigned long long*, unsigned, const void*))SLOT(l, 50))(l, 1, &target, 0, 0);
+    if (j->dsv && !j->keep_depth)
+        ((void (*)(object*, unsigned long long, unsigned, float, unsigned, unsigned, const void*))SLOT(l, 51))(l, *j->dsv, 1, j->clear_depth, 0, 0, 0);
+    ((void (*)(object*, unsigned, const unsigned long long*, unsigned, const void*))SLOT(l, 50))(l, 1, &target, 0, j->dsv);
     viewport vp = {0, 0, SZ, SZ, 0, 1};
     rect sc = {0, 0, SZ, SZ};
     ((void (*)(object*, unsigned, const void*))SLOT(l, 21))(l, 1, &vp);
@@ -533,6 +538,55 @@ void start(void) {
         pass &= check("impossible mip range: draw refused", near_(px[6], 0xff00ff00), 1);
         t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
         s_sharp(table + 16, 0);
+    }
+
+    /* Depth. A D32 texture and DSV; pipelines with a D3D12_DEPTH_STENCIL_DESC attached through the
+     * layer bridge. Vertex z is set per case; LOAD keeps depth between lists. */
+    {
+        typedef int (*depth_state_fn)(void*, const unsigned*);
+        depth_state_fn set_depth = (depth_state_fn)GetProcAddress(dll, "XRuntimeSetPipelineDepthState");
+        res_desc zd = {3, 0, SZ, SZ, 1, 1, 40 /* D32_FLOAT */, 1, 0, 0, 2 /* ALLOW_DEPTH_STENCIL */};
+        object *zres = 0, *zheap = 0, *isa_z = 0, *less = 0, *less_ro = 0, *greater = 0, *plain = 0;
+        pass &= check("depth texture", ((committed_fn)SLOT(dev, 127))(dev, props, 8, &zd, 0, 0, 0, 0, 0, resource_iid, (void**)&zres) == 0 && zres, 1);
+        unsigned zh[8] = {3, 4, 0, 1, 0, 0, 0, 0};
+        pass &= check("DSV heap", ((heap_create_fn)SLOT(dev, 14))(dev, zh, heap_iid, (void**)&zheap) == 0 && zheap, 1);
+        if (!zres || !zheap || !set_depth) finish(0, 0);
+        unsigned long long dsv = ((handle_fn)SLOT(zheap, 9))(zheap);
+        unsigned zv[6] = {40, 3 /* TEXTURE2D */, 0, 0, 0, 0};
+        ((void (*)(object*, const void*, const void*, unsigned long long))SLOT(dev, 21))(dev, zres, zv, dsv);
+        d[5] = (unsigned long long)rdna_ps; d[6] = sizeof rdna_ps;
+        pass &= check("depth pipelines", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa_z) == 0 && isa_z &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, state, final_iid, (void**)&less) == 0 &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, state, final_iid, (void**)&less_ro) == 0 &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, state, final_iid, (void**)&greater) == 0 &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, state, final_iid, (void**)&plain) == 0, 1);
+        const unsigned s_less[4] = {1, 1, 2, 0}, s_less_ro[4] = {1, 0, 2, 0}, s_greater[4] = {1, 1, 5, 0},
+                       s_stencil[4] = {1, 1, 2, 1};
+        pass &= check("depth states attach", set_depth(less, s_less) == 0 && set_depth(less_ro, s_less_ro) == 0 &&
+                      set_depth(greater, s_greater) == 0, 1);
+        pass &= check("stencil state refused", set_depth(plain, s_stencil) != 0, 1);
+        vtx[0].c[0] = vtx[0].c[1] = vtx[0].c[2] = 255;
+        vtx[1].c[0] = vtx[1].c[1] = vtx[1].c[2] = 255;
+        vtx[2].c[0] = vtx[2].c[1] = vtx[2].c[2] = 255;
+        cb[11] = 1.0f;
+        const float drawn_c[4] = {1, 1, 1, 1};
+        const unsigned drawn = shade(drawn_c), blue = 0xffff0000u;
+        job z = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+        z.dsv = &dsv;
+#define SET_Z(v_) (vtx[0].z = vtx[1].z = vtx[2].z = (v_))
+#define DEPTH_CASE(name, pipeline, zvalue, clear, keep, want)                                         \
+        SET_Z(zvalue); z.clear_depth = clear; z.keep_depth = keep;                                    \
+        { const int ran = run(&z, pipeline) && probe(rt, xy, 8, px) == 0;                             \
+          pass &= check(name, ran && near_(px[6], want), 1); }
+        DEPTH_CASE("LESS passes against a far depth", less, 0.5f, 1.0f, 0, drawn)
+        DEPTH_CASE("LESS fails against a near depth", less, 0.5f, 0.25f, 0, blue)
+        DEPTH_CASE("GREATER passes against that depth", greater, 0.5f, 0.25f, 0, drawn)
+        DEPTH_CASE("write: first draw at z 0.3", less, 0.3f, 1.0f, 0, drawn)
+        DEPTH_CASE("write: a farther draw is rejected in a later list", less, 0.6f, 0, 1, blue)
+        DEPTH_CASE("no write: draw at z 0.3 passes", less_ro, 0.3f, 1.0f, 0, drawn)
+        DEPTH_CASE("no write: a farther draw still passes", less, 0.6f, 0, 1, drawn)
+        DEPTH_CASE("a pipeline without depth state ignores the view", plain, 0.9f, 0.0f, 0, drawn)
+        SET_Z(0.0f);
     }
 
     /* Refusals: the draw is dropped and the clear color stays. */

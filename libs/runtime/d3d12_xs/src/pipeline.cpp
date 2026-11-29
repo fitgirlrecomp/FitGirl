@@ -879,6 +879,7 @@ struct FinalPipeline {
     IsaPipeline* base;
     uint8_t state[kFinalStateBytes];
     void* gpu_cache[2]; // executable VkPipelines of the graphics bridge (non-rect, rect list)
+    DepthState depth;   // set only through XRuntimeSetPipelineDepthState
 };
 constinit void* g_vt_final_pipeline[rt::com::kSlots] = {};
 uint32_t final_pipeline_add_ref(FinalPipeline* p) {
@@ -1001,6 +1002,17 @@ bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message,
            x->describe_sampler(s_sharp, out, message, bytes) == 0;
 }
 
+bool set_pipeline_depth(void* pipeline, const DepthState& depth) {
+    auto* f = static_cast<FinalPipeline*>(pipeline);
+    if (f == nullptr || f->header.magic != rt::com::kObjectMagic || f->header.vtable != g_vt_final_pipeline)
+        return false;
+    f->depth = depth;
+    for (auto& cached : f->gpu_cache) { // rebuilt with the new state at the next draw
+        graphics_release_pipeline(cached);
+        cached = nullptr;
+    }
+    return true;
+}
 bool blend_from_d3d12(const uint32_t* d, BlendState* out) {
     // D3D12_BLEND_DESC: AlphaToCoverageEnable, IndependentBlendEnable, then per render target
     // {BlendEnable, LogicOpEnable, SrcBlend, DestBlend, BlendOp, SrcBlendAlpha, DestBlendAlpha,
@@ -1069,7 +1081,9 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->cache = cache;
     // A final pipeline's state block is one dword followed by a D3D12_BLEND_DESC (see the slot 55
     // comment); an ISA pipeline bound directly has no state: no blending, all channels written.
+    out->depth = DepthState{};
     if (any->header.vtable == g_vt_final_pipeline) {
+        out->depth = any->depth;
         out->blend_ok = blend_from_d3d12(reinterpret_cast<const uint32_t*>(any->state) + 1, &out->blend);
     } else {
         out->blend = BlendState{};
@@ -1220,3 +1234,15 @@ HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void*
 }
 
 } // namespace d3d
+
+// Layer-owned bridge: attaches a public D3D12_DEPTH_STENCIL_DESC to a final graphics pipeline. The
+// console's own depth state is not located in the title's pipeline data, so title pipelines have
+// none and their depth-stencil views are ignored (counted). Stencil is not supported.
+extern "C" int32_t XRuntimeSetPipelineDepthState(void* pipeline, const uint32_t* desc) {
+    // {DepthEnable, DepthWriteMask (0 zero, 1 all), DepthFunc (D3D12_COMPARISON_FUNC 1..8),
+    //  StencilEnable, ...}
+    if (desc == nullptr || desc[0] > 1 || desc[1] > 1 || desc[2] < 1 || desc[2] > 8 || desc[3] != 0)
+        return static_cast<int32_t>(0x80070057);
+    return d3d::set_pipeline_depth(pipeline, d3d::DepthState{1, desc[0], desc[1], desc[2] - 1}) ? 0
+               : static_cast<int32_t>(0x80070057);
+}
