@@ -13,6 +13,9 @@ struct Recording {
     bool valid;
     bool indirect_addresses;
     RetainedObject* objects;
+    // Current descriptor-arena chunk of this recording (also in `objects`, which owns it).
+    void* arena_chunk;
+    uint32_t arena_used;
 };
 bool allocator_busy(CommandAllocator* allocator);
 Recording* recording_create(CommandAllocator* allocator);

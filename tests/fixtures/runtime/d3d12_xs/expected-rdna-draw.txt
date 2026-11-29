@@ -20,4 +20,13 @@ uncommitted table: list still executes observed=1 expected=1 ok
 uncommitted table: draw refused observed=1 expected=1 ok
 uncommitted vertex buffer: list still executes observed=1 expected=1 ok
 uncommitted vertex buffer: draw refused observed=1 expected=1 ok
+1023 draws then a visible one: executes observed=1 expected=1 ok
+draw 1024 of 1024 still has arena memory (visible) observed=1 expected=1 ok
+1024 draws then a visible one: executes observed=1 expected=1 ok
+arena exhausted: draw 1025 refused, clear colour kept observed=1 expected=1 ok
+after retirement: executes observed=1 expected=1 ok
+chunks returned at retirement (visible again) observed=1 expected=1 ok
+full arena recorded and never submitted observed=1 expected=1 ok
+after releasing the unsubmitted list: executes observed=1 expected=1 ok
+chunks of an unsubmitted list returned (visible) observed=1 expected=1 ok
 result PASS
