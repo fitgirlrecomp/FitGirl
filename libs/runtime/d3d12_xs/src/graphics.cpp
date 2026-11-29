@@ -1159,7 +1159,10 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
                          static_cast<VkComponentSwizzle>(t.view.swizzle[1]),
                          static_cast<VkComponentSwizzle>(t.view.swizzle[2]),
                          static_cast<VkComponentSwizzle>(t.view.swizzle[3])};
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.image ? 1 : t.view.levels, 0, 1};
+        // AMD mip filter "none" samples the base level only, whatever the LOD clamp says: the view
+        // then exposes level 0 alone (the sampler's LOD range still picks the mag or min filter).
+        const uint32_t view_levels = t.image || t.sampler.base_level_only ? 1 : t.view.levels;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, view_levels, 0, 1};
         r = b.create_image_view(b.device, &vi, nullptr, &image->view);
     }
     const bool held = r == VK_SUCCESS && hold(l, image);

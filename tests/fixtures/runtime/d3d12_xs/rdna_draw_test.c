@@ -103,6 +103,8 @@ typedef struct {
     const unsigned long long* dsv; /* depth-stencil view bound with the target */
     float clear_depth;             /* >= 0: ClearDepthStencilView first (when dsv) */
     int keep_depth;                /* do not clear depth */
+    object *copy_dst, *copy_src;   /* CopyBufferRegion recorded before the draw, same list */
+    unsigned long long copy_bytes;
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -113,6 +115,8 @@ static int run(const job* j, object* pso) {
     unsigned ld[4] = {0, 2, 1, 0};
     if (((list_create_fn)SLOT(dev, 73))(dev, ld, al, 0, list_iid, (void**)&l) || !l) return 0;
     if (j->clear) ((void (*)(object*, unsigned long long, const float*, unsigned, const void*))SLOT(l, 52))(l, target, j->clear_rgba, 0, 0);
+    if (j->copy_dst)
+        ((void (*)(object*, object*, unsigned long long, object*, unsigned long long, unsigned long long))SLOT(l, 15))(l, j->copy_dst, 0, j->copy_src, 0, j->copy_bytes);
     if (j->dsv && !j->keep_depth)
         ((void (*)(object*, unsigned long long, unsigned, float, unsigned, unsigned, const void*))SLOT(l, 51))(l, *j->dsv, 1, j->clear_depth, 0, 0, 0);
     ((void (*)(object*, unsigned, const unsigned long long*, unsigned, const void*))SLOT(l, 50))(l, 1, &target, 0, j->dsv);
@@ -516,13 +520,14 @@ void start(void) {
             {"sampler max LOD 0 keeps level 0", 6, 0, 0, 0},
             {"sampler min LOD 3 forces level 3", 6, 3 * 256, 15 * 256, 3},
             {"a T# with one level samples level 0", 0, 0, 15 * 256, 0},
+            {"mip filter none samples the base level despite min LOD 3", 6, 3 * 256, 15 * 256, 0},
         };
-        for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned i = 0; i < 5; ++i) {
             t_sharp(table + 8, (unsigned long long)base, 64, 64, SEL_RGBA);
             table[8 + 3] |= cases[i].last_level << 16;
             s_sharp(table + 16, 0);
             table[16 + 1] = cases[i].min_lod | (cases[i].max_lod << 12);
-            table[16 + 2] = 1u << 26; /* mip filter: point */
+            table[16 + 2] = i == 4 ? 0 : 1u << 26; /* mip filter: point (none for the last case) */
             job m = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 0, 1}};
             const int ran = run(&m, tex) && probe(rt, xy, 8, px) == 0;
             float c[4];
@@ -587,6 +592,36 @@ void start(void) {
         DEPTH_CASE("no write: a farther draw still passes", less, 0.6f, 0, 1, drawn)
         DEPTH_CASE("a pipeline without depth state ignores the view", plain, 0.9f, 0.0f, 0, drawn)
         SET_Z(0.0f);
+    }
+
+    /* Visibility inside one list: a CopyBufferRegion recorded before the draw rewrites the texels
+     * the draw samples. The texel copy into the draw's image is recorded after it, so the draw sees
+     * the new texels (D3D12 order within a list). */
+    {
+        typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned, const void*, const void*, void**);
+        unsigned* fresh = VirtualAlloc(0, 0x10000, 0x3000, 4);
+        unsigned newref[16];
+        for (unsigned i = 0; i < 16; ++i)
+            newref[i] = fresh[i] = 0xff000000u | ((17 * i) << 16) | ((255 - 13 * i) << 8) | (5 + 15 * i);
+        res_desc bd = {1, 0, 64, 1, 1, 1, 0, 1, 0, 1, 0};
+        object *dst = 0, *src = 0;
+        pass &= check("placed buffers over the texels and their new contents",
+                      fresh && ((placed_fn)SLOT(dev, 133))(dev, (unsigned long long)texels, &bd, 0xffffffffu, 0, resource_iid, (void**)&dst) == 0 && dst &&
+                          ((placed_fn)SLOT(dev, 133))(dev, (unsigned long long)fresh, &bd, 0xffffffffu, 0, resource_iid, (void**)&src) == 0 && src, 1);
+        if (!dst || !src) finish(0, 0);
+        vtx[0].c[0] = 0; vtx[0].c[1] = 0; vtx[1].c[0] = 0; vtx[1].c[1] = 255; vtx[2].c[0] = 255; vtx[2].c[1] = 255;
+        vtx[0].z = vtx[1].z = vtx[2].z = 0;
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
+        job c = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+        c.copy_dst = dst; c.copy_src = src; c.copy_bytes = 64;
+        pass &= check("copy then draw in one list executes", run(&c, tex), 1);
+        pass &= check("the draw samples the texels the copy wrote", texture_matches(probe, rt, newref, 0, 0, 0xffff0000), 1);
+        pass &= check("control: not the texels before the copy", !texture_matches(probe, rt, ref, 0, 0, 0xffff0000), 1);
+        for (unsigned i = 0; i < 16; ++i)
+            texels[i] = ref[i];
+        ((refcount_fn)SLOT(dst, 2))(dst);
+        ((refcount_fn)SLOT(src, 2))(src);
     }
 
     /* Refusals: the draw is dropped and the clear color stays. */
