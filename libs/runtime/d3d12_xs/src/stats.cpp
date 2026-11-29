@@ -40,6 +40,7 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "rdna_draws_refused",
                                         "final_pipelines",
                                         "clears",
+                                        "presents_shown",
                                         "presents",
                                         "frame_event_waits"};
 } // namespace
