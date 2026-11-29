@@ -926,6 +926,21 @@ HRESULT create_final_pipeline(const void* base, uint64_t count, const void* stat
     p->base = const_cast<IsaPipeline*>(b);
     isa_pipeline_add_ref(p->base);
     __builtin_memcpy(p->state, state, kFinalStateBytes);
+    // With D3D12XS_SHADER_DUMP: the state block (layout a hypothesis) once per distinct content,
+    // and a manifest line pairing it with the base pipeline's stages, for offline study.
+    {
+        char dir[8];
+        if (GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir) != 0) {
+            const uint64_t h = dump_blob("final-state", p->state, kFinalStateBytes);
+            Line()
+                .str("final-manifest")
+                .kv("state", h)
+                .kv("ps", b->stages > 0 ? b->code_hash[0] : 0)
+                .kv("vs", b->stages > 1 ? b->code_hash[1] : 0)
+                .kv("count", count)
+                .emit();
+        }
+    }
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
     stats::add(stats::kFinalPipelines);
@@ -947,11 +962,12 @@ HRESULT create_final_pipeline(const void* base, uint64_t count, const void* stat
 // not create a VkPipeline: that is not implemented, so nothing here makes a pipeline executable.
 void graphics_pipeline_bound(const void* pso, void* caller) {
     auto* f = const_cast<FinalPipeline*>(static_cast<const FinalPipeline*>(pso));
-    if (f == nullptr || f->header.magic != rt::com::kObjectMagic ||
-        f->header.vtable != g_vt_final_pipeline)
+    if (!is_final_graphics_pipeline(pso))
         return;
     stats::add(stats::kGraphicsBound);
-    IsaPipeline* b = f->base;
+    // A final pipeline (slot 55) over its ISA pipeline, or an ISA graphics pipeline bound directly.
+    const bool final = f->header.vtable == g_vt_final_pipeline;
+    IsaPipeline* b = final ? f->base : static_cast<IsaPipeline*>(const_cast<void*>(pso));
     char msg[2][200] = {};
     bool ok[2] = {};
     bool fresh = false;
@@ -964,8 +980,8 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
         stats::add(stats::kGraphicsTranslatable);
     if (fresh) {
         Line l;
-        l.str("d3d12_xs.dll: graphics pipeline bound")
-            .kv("final", reinterpret_cast<uint64_t>(f))
+        l.str(final ? "d3d12_xs.dll: graphics pipeline bound" : "d3d12_xs.dll: ISA graphics pipeline bound")
+            .kv(final ? "final" : "isa", reinterpret_cast<uint64_t>(f))
             .kv("stages", b->stages)
             .kv("ps_code", b->code_hash[0])
             .str(ok[0] ? " ps=translated" : " ps=NOT translated: ")
@@ -1043,6 +1059,49 @@ bool blend_from_d3d12(const uint32_t* d, BlendState* out) {
     return true;
 }
 
+const char* pipeline_state_from_block(const uint32_t* w, PipelineState* out) {
+    PipelineState s{};
+    s.blend.write_mask = 0xf; // D3D12 defaults for what the block does not describe: no blending,
+    s.cull_mode = 0;          // all channels written (culling: none, as before the rasterizer
+    s.front_face = 0;         // state was read)
+    switch (w[0]) {
+    case 2: // D3D12_BLEND_DESC
+        if (!blend_from_d3d12(w + 1, &s.blend))
+            return "blend state not supported";
+        break;
+    case 1: { // D3D12_RASTERIZER_DESC: FillMode, CullMode, FrontCounterClockwise, DepthBias,
+              // DepthBiasClamp, SlopeScaledDepthBias, DepthClipEnable, MultisampleEnable,
+              // AntialiasedLineEnable, ForcedSampleCount, ConservativeRaster
+        if (w[1] != 3)
+            return "rasterizer fill mode other than solid";
+        if (w[2] < 1 || w[2] > 3)
+            return "rasterizer cull mode out of range";
+        if (w[4] != 0 || w[5] != 0 || w[6] != 0)
+            return "rasterizer depth bias not supported";
+        if (w[7] != 1)
+            return "rasterizer depth clip disabled (depth clamp) not supported";
+        if (w[10] != 0 || w[11] != 0)
+            return "rasterizer forced sample count / conservative rasterization not supported";
+        // D3D12_CULL_MODE NONE 1, FRONT 2, BACK 3 -> VK_CULL_MODE_NONE 0, FRONT 1, BACK 2. The
+        // viewport is y-flipped (negative height), so the D3D winding maps directly.
+        s.cull_mode = w[2] - 1;
+        s.front_face = w[3] != 0 ? 0 /* VK_FRONT_FACE_COUNTER_CLOCKWISE */ : 1 /* CLOCKWISE */;
+        break;
+    }
+    case 0: // D3D12_DEPTH_STENCIL_DESC: DepthEnable, DepthWriteMask, DepthFunc, StencilEnable, ...
+        if (w[1] > 1 || w[2] > 1 || w[3] < 1 || w[3] > 8)
+            return "depth-stencil state out of range";
+        if (w[4] != 0)
+            return "stencil test not supported";
+        s.depth = DepthState{1, w[1], w[2], w[3] - 1};
+        break;
+    default:
+        return "unknown pipeline state block tag";
+    }
+    *out = s;
+    return nullptr;
+}
+
 bool final_pipeline_stages(const void* pso, FinalStages* out) {
     if (!is_final_graphics_pipeline(pso))
         return false;
@@ -1082,9 +1141,27 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     // A final pipeline's state block is one dword followed by a D3D12_BLEND_DESC (see the slot 55
     // comment); an ISA pipeline bound directly has no state: no blending, all channels written.
     out->depth = DepthState{};
+    out->cull_mode = 0;
+    out->front_face = 0;
+    out->state_refusal = nullptr;
     if (any->header.vtable == g_vt_final_pipeline) {
-        out->depth = any->depth;
-        out->blend_ok = blend_from_d3d12(reinterpret_cast<const uint32_t*>(any->state) + 1, &out->blend);
+        PipelineState ps{};
+        const auto* w = reinterpret_cast<const uint32_t*>(any->state);
+        out->state_refusal = pipeline_state_from_block(w, &ps);
+        out->blend_ok = out->state_refusal == nullptr;
+        out->blend = ps.blend;
+        out->cull_mode = ps.cull_mode;
+        out->front_face = ps.front_face;
+        // XRuntimeSetPipelineDepthState (tests) takes precedence over the block.
+        out->depth = any->depth.set ? any->depth : ps.depth;
+        static constinit uint64_t shown = 0;
+        if (!out->blend_ok && rt::should_log(rt::bump(&shown), 8)) {
+            Line ln;
+            ln.str("d3d12_xs.dll: pipeline state refused (").str(out->state_refusal).str("), dwords 0..15:");
+            for (unsigned i = 0; i < 16; ++i)
+                ln.str(" ").hex_digits(w[i], 8);
+            ln.emit();
+        }
     } else {
         out->blend = BlendState{};
         out->blend.write_mask = 0xf;

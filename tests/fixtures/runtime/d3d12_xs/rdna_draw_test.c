@@ -105,6 +105,7 @@ typedef struct {
     int keep_depth;                /* do not clear depth */
     object *copy_dst, *copy_src;   /* CopyBufferRegion recorded before the draw, same list */
     unsigned long long copy_bytes;
+    unsigned topology;             /* 0: rect list (0x11), else the D3D topology */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -124,7 +125,7 @@ static int run(const job* j, object* pso) {
     rect sc = {0, 0, SZ, SZ};
     ((void (*)(object*, unsigned, const void*))SLOT(l, 21))(l, 1, &vp);
     ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &sc);
-    ((void (*)(object*, unsigned))SLOT(l, 20))(l, 0x11); /* rect list */
+    ((void (*)(object*, unsigned))SLOT(l, 20))(l, j->topology ? j->topology : 0x11); /* rect list by default */
     vb_view v = {j->vb, 3 * sizeof(vertex), sizeof(vertex)};
     ((void (*)(object*, unsigned, unsigned, const void*))SLOT(l, 48))(l, 0, 1, &v);
     if (j->set_table) ((void (*)(object*, unsigned, unsigned long long))SLOT(l, 36))(l, 0, j->table);
@@ -401,6 +402,22 @@ void start(void) {
     probe(rt, xy, 8, px);
     pass &= check("chunks of an unsubmitted list returned (visible)", !near_(px[2], 0xffff0000), 1);
 
+    /* A null first V# (no records): the shader's constant-buffer reads are out of range and read
+     * 0, so the color is 0 whatever the vertex color; no memory is needed for it (the title binds
+     * such tables). Control: the same draw with the V# restored is not 0. */
+    {
+        unsigned saved[4];
+        for (int k = 0; k < 4; ++k) { saved[k] = table[k]; table[k] = 0; }
+        job z = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
+        pass &= check("null constant-buffer V#: list executes", run(&z, fin), 1);
+        probe(rt, xy, 8, px);
+        pass &= check("null constant-buffer V#: the draw reads zeros", px[6] == 0, 1);
+        for (int k = 0; k < 4; ++k) table[k] = saved[k];
+        pass &= check("control: with the V# the draw executes", run(&z, fin), 1);
+        probe(rt, xy, 8, px);
+        pass &= check("control: with the V# the color is not zero", px[6] != 0 && !near_(px[6], 0xff00ff00), 1);
+    }
+
     /* Textures. A second pipeline with the textured pixel shader; a 4x4 linear RGBA8 texture in
      * fixture memory; T# at table byte 0x20, S# at 0x40. Vertex colors give the coordinates. */
     d[5] = (unsigned long long)rdna_tex_ps;
@@ -660,7 +677,51 @@ void start(void) {
         DEPTH_CASE("no write: draw at z 0.3 passes", less_ro, 0.3f, 1.0f, 0, drawn)
         DEPTH_CASE("no write: a farther draw still passes", less, 0.6f, 0, 1, drawn)
         DEPTH_CASE("a pipeline without depth state ignores the view", plain, 0.9f, 0.0f, 0, drawn)
+
+        /* Final-pipeline state blocks as the title writes them (boot s11): a tag, then a public
+         * D3D12 description. Tag 0: D3D12_DEPTH_STENCIL_DESC; tag 1: D3D12_RASTERIZER_DESC. */
+        object *ds_less = 0, *ds_stencil = 0, *rs[5] = {0};
+        unsigned blk[0x140 / 4];
+        for (unsigned k = 0; k < 0x140 / 4; ++k) blk[k] = 0;
+        blk[0] = 0; blk[1] = 1; blk[2] = 1; blk[3] = 2; /* depth on, write all, LESS, no stencil */
+        pass &= check("tag 0 pipeline", ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, blk, final_iid, (void**)&ds_less) == 0 && ds_less, 1);
+        blk[4] = 1; blk[5] = 0xffff; /* stencil on */
+        pass &= check("tag 0 pipeline with stencil", ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, blk, final_iid, (void**)&ds_stencil) == 0 && ds_stencil, 1);
+        DEPTH_CASE("tag 0 LESS passes against a far depth", ds_less, 0.5f, 1.0f, 0, drawn)
+        DEPTH_CASE("tag 0 LESS fails against a near depth", ds_less, 0.5f, 0.25f, 0, blue)
+        DEPTH_CASE("tag 0 with stencil: draw refused", ds_stencil, 0.5f, 1.0f, 0, blue)
         SET_Z(0.0f);
+        /* Tag 1 rasterizer: {fill SOLID 3, cull, FrontCounterClockwise, bias 0 0 0, depth clip 1,
+         * 0, 0, 0, 0}. The fixture triangle (-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5) is
+         * counter-clockwise on the render target. As a triangle list it covers (12, 20) and not
+         * (20, 12). */
+        struct { const char* name; unsigned cull, ccw, topology; int drawn; } rc[5] = {
+            {"cull none: drawn", 1, 1, 4, 1},
+            {"cull back, front counter-clockwise: front face drawn", 3, 1, 4, 1},
+            {"cull back, front clockwise: back face culled", 3, 0, 4, 0},
+            {"cull front, front counter-clockwise: culled", 2, 1, 4, 0},
+            {"rect list with cull back, front clockwise: not culled", 3, 0, 0, 1},
+        };
+        z.dsv = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            for (unsigned k = 0; k < 0x140 / 4; ++k) blk[k] = 0;
+            blk[0] = 1; blk[1] = 3; blk[2] = rc[i].cull; blk[3] = rc[i].ccw; blk[7] = 1;
+            pass &= check("tag 1 pipeline", ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, blk, final_iid, (void**)&rs[i]) == 0 && rs[i], 1);
+            z.topology = rc[i].topology;
+            const int ran = run(&z, rs[i]) && probe(rt, xy, 8, px) == 0;
+            const unsigned in_want = rc[i].drawn ? drawn : blue;
+            const unsigned out_want = rc[i].drawn && rc[i].topology == 0 ? drawn : blue;
+            if (!(ran && near_(px[4], in_want) && near_(px[3], out_want))) { put("raster got "); put_int((long)px[4]); put(" "); put_int((long)px[3]); put("\n"); }
+            pass &= check(rc[i].name, ran && near_(px[4], in_want) && near_(px[3], out_want), 1);
+        }
+        z.topology = 0;
+        blk[1] = 2; /* wireframe */
+        object* wire = 0;
+        pass &= check("tag 1 wireframe pipeline", ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, blk, final_iid, (void**)&wire) == 0 && wire, 1);
+        {
+            const int ran = run(&z, wire) && probe(rt, xy, 8, px) == 0;
+            pass &= check("tag 1 wireframe: draw refused", ran && near_(px[6], blue), 1);
+        }
     }
 
     /* Visibility inside one list: a CopyBufferRegion recorded before the draw rewrites the texels

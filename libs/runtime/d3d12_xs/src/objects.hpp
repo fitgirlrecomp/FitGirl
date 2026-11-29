@@ -90,6 +90,15 @@ struct BlendState {
 // RT0 of a public D3D12_BLEND_DESC; false when a value is outside the supported subset (logic
 // ops, alpha to coverage, dual-source factors, unknown enums).
 bool blend_from_d3d12(const uint32_t* desc, BlendState* out);
+// The state of a final pipeline (slot 55): a tag, then one public D3D12 description (layout a
+// HYPOTHESIS consistent with every block observed, boot s11): 0 D3D12_DEPTH_STENCIL_DESC,
+// 1 D3D12_RASTERIZER_DESC, 2 D3D12_BLEND_DESC. Null when supported, else the reason.
+struct PipelineState {
+    BlendState blend;
+    DepthState depth;            // depth.set when the block is a depth-stencil description
+    uint32_t cull_mode, front_face; // Vulkan values
+};
+const char* pipeline_state_from_block(const uint32_t* block, PipelineState* out);
 bool set_pipeline_depth(void* final_pipeline, const DepthState& depth);
 // xsh_rdna_node / xsh_rdna_texture (ABI 7).
 struct ExprNode {
@@ -151,6 +160,7 @@ struct RdnaDraw {
     uint32_t ps_textures;
     bool rect_list;
     uint32_t gs_params; // rect list: count of vertex outputs (locations 0..n-1), 1..8
+    uint32_t cull_mode, front_face; // VkCullModeFlags, VkFrontFace; rect lists are not culled
     BlendState blend;
     float blend_constants[4];
     DepthState depth;   // used only when depth_image != 0
@@ -198,8 +208,10 @@ struct FinalStages {
     const ExprNode* ps_nodes;
     uint32_t ps_node_count;
     BlendState blend;
-    bool blend_ok; // false: the pipeline's blend state is not supported
+    bool blend_ok; // false: the pipeline's state is not supported (state_refusal says why)
+    const char* state_refusal;
     DepthState depth;
+    uint32_t cull_mode, front_face; // VkCullModeFlags, VkFrontFace (rasterizer state)
     void** cache; // two pipeline slots owned by the final pipeline
 };
 // The translated stages of a final graphics pipeline (translating them on first use); false when
