@@ -51,4 +51,13 @@ second pass samples the first target observed=1 expected=1 ok
 render-to-texture: second target = first target x constant observed=1 expected=1 ok
 feedback loop: list executes observed=1 expected=1 ok
 feedback loop: draw refused observed=1 expected=1 ok
+blend off, all channels observed=1 expected=1 ok
+source alpha / inverse source alpha observed=1 expected=1 ok
+additive observed=1 expected=1 ok
+reverse subtract observed=1 expected=1 ok
+blend factor from OMSetBlendFactor observed=1 expected=1 ok
+default blend factor is one observed=1 expected=1 ok
+write mask red and blue observed=1 expected=1 ok
+unsupported blend factor: list executes observed=1 expected=1 ok
+unsupported blend factor: draw refused observed=1 expected=1 ok
 result PASS

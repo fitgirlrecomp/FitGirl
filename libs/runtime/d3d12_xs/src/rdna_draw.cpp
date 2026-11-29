@@ -55,6 +55,7 @@ struct RdnaState {
     uint32_t scissors;
     int32_t scissor[4];
     float blend_factor[4];
+    bool blend_factor_set; // D3D12 default is (1, 1, 1, 1)
     uint32_t stencil_ref;
     // Root arguments by root index: kind 1 table handle, 2 CBV, 3 SRV, 4 UAV; value = handle / VA.
     struct Arg {
@@ -113,8 +114,10 @@ void set_scissors(CommandList* l, uint32_t count, const void* p) {
     }
 }
 void set_blend_factor(CommandList* l, const float* f) {
-    if (auto* s = rdna(l); s != nullptr && f != nullptr)
+    if (auto* s = rdna(l); s != nullptr && f != nullptr) {
         __builtin_memcpy(s->blend_factor, f, sizeof s->blend_factor);
+        s->blend_factor_set = true;
+    }
 }
 void set_stencil_ref(CommandList* l, uint32_t v) {
     if (auto* s = rdna(l))
@@ -344,6 +347,11 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     d.ps_bytes = st.ps_bytes;
     d.ps_textures = st.ps_textures;
     d.rect_list = rect;
+    if (!st.blend_ok)
+        return refuse("blend state not supported");
+    d.blend = st.blend;
+    for (unsigned i = 0; i < 4; ++i)
+        d.blend_constants[i] = s->blend_factor_set ? s->blend_factor[i] : 1.0f;
     if (rect) {
         // The geometry shader passes locations 0..n-1: the vertex outputs must be exactly those.
         const uint32_t m = st.vs_params;

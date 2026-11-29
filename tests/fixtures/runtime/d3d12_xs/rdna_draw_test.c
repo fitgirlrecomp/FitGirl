@@ -99,6 +99,7 @@ typedef struct {
     int second_target;      /* render into the second texture */
     unsigned* late_texel;   /* written after Close, before Execute */
     unsigned late_value;
+    const float* blend_factor; /* OMSetBlendFactor, when not null */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -119,6 +120,7 @@ static int run(const job* j, object* pso) {
     ((void (*)(object*, unsigned, unsigned, const void*))SLOT(l, 48))(l, 0, 1, &v);
     if (j->set_table) ((void (*)(object*, unsigned, unsigned long long))SLOT(l, 36))(l, 0, j->table);
     ((void (*)(object*, object*))SLOT(l, 25))(l, pso);
+    if (j->blend_factor) ((void (*)(object*, const float*))SLOT(l, 23))(l, j->blend_factor);
     if (j->filler) {
         rect none = {0, 0, 0, 0};
         ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &none);
@@ -276,7 +278,10 @@ void start(void) {
                                 (unsigned long long)rdna_vs, sizeof rdna_vs, (unsigned long long)meta, 16, 0};
     object *isa = 0, *fin = 0;
     pass &= check("ISA graphics pipeline (slot 57)", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa) == 0 && isa, 1);
-    unsigned char state[0x140] = {0};
+    /* Final-pipeline state: one dword, then a D3D12_BLEND_DESC (render target 0 from dword 3):
+     * blending off, all channels written. */
+    unsigned state[0x140 / 4] = {2};
+    state[12] = 0xf;
     pass &= check("final pipeline (slot 55)", isa && ((final_fn)SLOT(dev, 55))(dev, isa, 1, state, final_iid, (void**)&fin) == 0 && fin, 1);
     if (!fin) finish(0, 0);
     unsigned px[16], xy[16];
@@ -434,5 +439,72 @@ void start(void) {
     pass &= check("feedback loop: list executes", run(&second, tex), 1);
     probe(rt, a_xy, 8, px);
     pass &= check("feedback loop: draw refused", near_(px[2], 0xff00ff00), 1);
+
+    /* Blend state. Source = interpolated white times the constant (0.2, 0.4, 0.6, alpha); the
+     * target is cleared to a known color; every expectation is computed here. */
+    vtx[0].c[0] = vtx[0].c[1] = vtx[0].c[2] = 255;
+    vtx[1].c[0] = vtx[1].c[1] = vtx[1].c[2] = 255;
+    vtx[2].c[0] = vtx[2].c[1] = vtx[2].c[2] = 255;
+    cb[11] = 0.25f; /* source alpha */
+    const float src[4] = {0.2f, 0.4f, 0.6f, 0.25f}, dst[4] = {0.8f, 0.4f, 0.0f, 1.0f};
+    const float factor[4] = {0.5f, 0.25f, 1.0f, 0.5f};
+    struct blend_case {
+        const char* name;
+        unsigned enable, s, d, op, sa, da, opa, mask;
+        const float* bf;
+    } cases[] = {
+        {"blend off, all channels", 0, 2, 1, 1, 2, 1, 1, 0xf, 0},
+        {"source alpha / inverse source alpha", 1, 5, 6, 1, 2, 6, 1, 0xf, 0},
+        {"additive", 1, 2, 2, 1, 2, 2, 1, 0xf, 0},
+        {"reverse subtract", 1, 2, 2, 3, 2, 1, 1, 0xf, 0},
+        {"blend factor from OMSetBlendFactor", 1, 14, 1, 1, 2, 1, 1, 0xf, factor},
+        {"default blend factor is one", 1, 14, 1, 1, 2, 1, 1, 0xf, 0},
+        {"write mask red and blue", 0, 2, 1, 1, 2, 1, 1, 0x5, 0},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        const struct blend_case* c = &cases[i];
+        unsigned bs[0x140 / 4] = {2};
+        bs[3] = c->enable; bs[5] = c->s; bs[6] = c->d; bs[7] = c->op; bs[8] = c->sa; bs[9] = c->da;
+        bs[10] = c->opa; bs[11] = 4; bs[12] = c->mask;
+        object *bp = 0;
+        int made = ((final_fn)SLOT(dev, 55))(dev, isa, 1, bs, final_iid, (void**)&bp) == 0 && bp;
+        job bj = {1, (unsigned long long)table, (unsigned long long)mem, 1, {dst[0], dst[1], dst[2], dst[3]}};
+        bj.blend_factor = c->bf;
+        made = made && run(&bj, bp) && probe(rt, a_xy, 8, px) == 0;
+        float out[4];
+        for (int k = 0; k < 4; ++k) {
+            const int alpha = k == 3;
+            const unsigned fs = alpha ? c->sa : c->s, fd = alpha ? c->da : c->d, op = alpha ? c->opa : c->op;
+            float s_ = src[k], d_ = dst[k];
+            if (c->enable) {
+                const float one_src[2] = {src[3], 1 - src[3]};
+                s_ *= fs == 1 ? 0 : fs == 2 ? 1 : fs == 5 ? one_src[0] : fs == 14 ? (c->bf ? c->bf[k] : 1) : one_src[1];
+                d_ *= fd == 1 ? 0 : fd == 2 ? 1 : fd == 5 ? one_src[0] : one_src[1];
+                out[k] = op == 1 ? s_ + d_ : op == 3 ? d_ - s_ : s_ - d_;
+            } else {
+                out[k] = src[k];
+            }
+            if (!((c->mask >> k) & 1)) out[k] = dst[k];
+        }
+        const unsigned want = (unsigned)unorm(out[0]) | ((unsigned)unorm(out[1]) << 8) |
+                              ((unsigned)unorm(out[2]) << 16) | ((unsigned)unorm(out[3]) << 24);
+        /* pixel 2 (9, 9) lies inside the rectangle; pixel 0 (2, 2) outside keeps the clear */
+        const unsigned clear = (unsigned)unorm(dst[0]) | ((unsigned)unorm(dst[1]) << 8) |
+                               ((unsigned)unorm(dst[2]) << 16) | ((unsigned)unorm(dst[3]) << 24);
+        const int good = made && near_(px[2], want) && near_(px[0], clear);
+        if (!good) { put("blend got "); put_int((long)px[2]); put(" want "); put_int((long)want); put("\n"); }
+        pass &= check(c->name, good, 1);
+        if (bp) ((refcount_fn)SLOT(bp, 2))(bp);
+    }
+    {
+        unsigned bs[0x140 / 4] = {2};
+        bs[3] = 1; bs[5] = 16 /* dual source */; bs[6] = 1; bs[7] = 1; bs[8] = 2; bs[9] = 1; bs[10] = 1; bs[12] = 0xf;
+        object* bp = 0;
+        ((final_fn)SLOT(dev, 55))(dev, isa, 1, bs, final_iid, (void**)&bp);
+        job bj = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
+        pass &= check("unsupported blend factor: list executes", bp && run(&bj, bp), 1);
+        probe(rt, a_xy, 8, px);
+        pass &= check("unsupported blend factor: draw refused", near_(px[2], 0xff00ff00), 1);
+    }
     finish(1, pass);
 }
