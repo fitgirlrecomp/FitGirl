@@ -31,6 +31,11 @@ typedef int (*qi_fn)(object*, const void*, void**);
 typedef void (*check_fn)(object*);
 typedef int (*create_fn)(object*, unsigned, unsigned, void**);
 typedef int (*slot13_fn)(object*, void*, void*, void*);
+typedef unsigned char (*process_queue_fn)(object*, void**);
+typedef int (*duplicate_fn)(object*, void*, void**);
+typedef int (*get_port_fn)(object*, void*, unsigned, void**);
+typedef int (*composite_fn)(object*, void*, void*, void**);
+typedef void (*close_fn)(object*, void*);
 
 static const unsigned char title_provider[16] = {0x4e, 0x34, 0x3a, 0x97, 0xbf, 0x24, 0x0f, 0x4d,
                                                  0x84, 0x57, 0x56, 0xc5, 0x34, 0x89, 0x2b, 0x29};
@@ -99,6 +104,24 @@ void start(void) {
     void* bad = (void*)1;
     pass &= ok("t3 invalid dispatch mode is E_INVALIDARG", ((create_fn)tq->vtable[12])(tq, 4, 0, &bad) == (int)0x80070057 && bad == 0);
     pass &= ok("t3 null out pointer is E_POINTER", ((create_fn)tq->vtable[12])(tq, 0, 0, 0) == (int)0x80004003);
+    void* pq = 0;
+    pass &= ok("t4 process task queue exists", ((process_queue_fn)tq->vtable[25])(tq, &pq) && pq != 0);
+    void* dup = 0;
+    pass &= ok("t5 XTaskQueueDuplicateHandle gives the same queue", ((duplicate_fn)tq->vtable[15])(tq, q, &dup) == 0 && dup == q);
+    pass &= ok("t5 duplicating a non-queue is E_INVALIDARG", ((duplicate_fn)tq->vtable[15])(tq, &pass, &dup) == (int)0x80070057 && dup == 0);
+    void *work = 0, *completion = 0;
+    pass &= ok("t6 XTaskQueueGetPort work and completion are distinct",
+               ((get_port_fn)tq->vtable[14])(tq, q, 0, &work) == 0 && ((get_port_fn)tq->vtable[14])(tq, q, 1, &completion) == 0 &&
+               work && completion && work != completion);
+    pass &= ok("t6 port 2 is E_INVALIDARG", ((get_port_fn)tq->vtable[14])(tq, q, 2, &work) == (int)0x80070057 && work == 0);
+    ((get_port_fn)tq->vtable[14])(tq, q, 0, &work);
+    void* comp = 0;
+    pass &= ok("t7 composite over one work port (the title's call)", ((composite_fn)tq->vtable[13])(tq, work, work, &comp) == 0 && comp && comp != q);
+    pass &= ok("t7 composite over a non-port is E_INVALIDARG", ((composite_fn)tq->vtable[13])(tq, &pass, work, &dup) == (int)0x80070057);
+    ((close_fn)tq->vtable[17])(tq, q);  /* the duplicate */
+    ((close_fn)tq->vtable[17])(tq, q);  /* the creation reference: the composite still holds it */
+    pass &= ok("t8 a queue a composite holds survives its handles' close", ((get_port_fn)tq->vtable[14])(tq, q, 1, &completion) == 0);
+    ((close_fn)tq->vtable[17])(tq, comp);
     object* title = 0;
     unsigned id = 0;
     pass &= ok("p1 title id read from MicrosoftGame.Config", query(title_provider, title_iid, (void**)&title) == 0 && title &&
