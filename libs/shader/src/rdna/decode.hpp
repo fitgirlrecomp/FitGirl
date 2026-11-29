@@ -63,6 +63,12 @@ struct Inst {
     uint32_t literal = 0;
     bool dpp = false, sdwa = false;
     uint32_t extra = 0; // the DPP / SDWA dword
+    // SDWA of VOP1 / VOP2 (resolved from `extra`; src[0] / src[1] then name the real operands, and
+    // neg / abs / clamp / omod hold its modifiers): operand select 0..3 BYTE_n, 4/5 WORD_0/1,
+    // 6 DWORD; sign extension; destination select and unused bits (0 zero, 1 sign, 2 preserve).
+    uint8_t sdwa_sel[2] = {6, 6};
+    bool sdwa_sext[2] = {false, false};
+    uint8_t dst_sel = 6, dst_unused = 0;
 
     // ALU fields (SOP*, VOP*): sdst/vdst as operand codes (a VGPR destination is 256 + n).
     uint16_t dst = 0, sdst = 0, src[3] = {0, 0, 0};

@@ -140,7 +140,7 @@ TEST_CASE("rdna interp: wave64 masks, saveexec_b64, readlane from the upper half
 }
 
 TEST_CASE("rdna interp: unsupported instructions stop with their name") {
-    auto p = program("v_sin_f32 v1, v0\ns_endpgm\n");
+    auto p = program("v_rsq_f32 v1, v0\ns_endpgm\n");
     if (!p) {
         MESSAGE("llvm-mc-19 not available: skipped");
         return;
@@ -149,7 +149,7 @@ TEST_CASE("rdna interp: unsupported instructions stop with their name") {
     Wave w = fresh();
     auto r = run(*p, w, buf.memory());
     REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().message.find("v_sin_f32") != std::string::npos);
+    CHECK(r.error().message.find("v_rsq_f32") != std::string::npos);
 }
 
 #include <filesystem>
@@ -185,12 +185,12 @@ TEST_CASE("rdna translate: the shared program translates to valid SPIR-V (spirv-
 }
 
 TEST_CASE("rdna translate: unsupported instructions fail translation with their name") {
-    auto p = program("v_sin_f32 v1, v0\ns_endpgm\n");
+    auto p = program("v_rsq_f32 v1, v0\ns_endpgm\n");
     if (!p)
         return;
     auto spv = translate_compute(*p, ComputeOptions{});
     REQUIRE_FALSE(spv.has_value());
-    CHECK(spv.error().find("v_sin_f32") != std::string::npos);
+    CHECK(spv.error().find("v_rsq_f32") != std::string::npos);
 }
 
 TEST_CASE(
@@ -435,5 +435,64 @@ TEST_CASE("rdna interp: s_buffer_load range with and without a stride") {
             CHECK(w.s[8] == 0u);
             CHECK(w.s[12] == 0u);
         }
+    }
+}
+
+// Closed-form values (from the ISA descriptions, computed by hand) for the ops the title uses most:
+// fmamk / fmaak literals, SDWA byte and word selection with sign extension and preserve, negated
+// and unordered compares on NaN, the 64-bit shift, fract, ubyte conversion, med3.
+TEST_CASE("rdna interp: fmamk, SDWA, negated compares, 64-bit shift, fract, med3 (closed form)") {
+    auto p = program(R"(
+  v_fmamk_f32 v4, v1, 0x40000000, v2
+  v_fmaak_f32 v5, v1, v2, 0x3f800000
+  v_cvt_f32_i32_sdwa v6, sext(v3) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1
+  v_mov_b32 v7, 0x11223344
+  v_and_b32_sdwa v7, v3, v3 dst_sel:BYTE_2 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_0 src1_sel:BYTE_0
+  v_cmp_nge_f32 vcc_lo, v1, v8
+  v_cndmask_b32_e64 v9, 0, 1, vcc_lo
+  v_cmp_u_f32 vcc_lo, v1, v8
+  v_cndmask_b32_e64 v10, 0, 1, vcc_lo
+  v_cmp_nge_f32 vcc_lo, v1, v2
+  v_cndmask_b32_e64 v11, 0, 1, vcc_lo
+  v_lshrrev_b64 v[12:13], 36, v[14:15]
+  v_fract_f32 v16, -0.25
+  v_cvt_f32_ubyte3 v17, v3
+  v_med3_f32 v18, v1, v2, 0.5
+  s_endpgm
+)");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Wave w = fresh();
+    auto fb = [](float x) {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        return u;
+    };
+    for (unsigned l = 0; l < 32; ++l) {
+        w.v[1][l] = fb(3.0f);
+        w.v[2][l] = fb(0.25f);
+        w.v[3][l] = 0x80f0a5c3u;         // bytes c3, a5, f0, 80
+        w.v[8][l] = 0x7fc00000u;         // NaN
+        w.v[14][l] = 0x89abcdefu;
+        w.v[15][l] = 0x01234567u;
+    }
+    Buffer buf{std::vector<uint8_t>(64, 0)};
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    for (unsigned l = 0; l < 32; ++l) {
+        CHECK(w.v[4][l] == fb(6.25f));                  // 3 * 2 + 0.25
+        CHECK(w.v[5][l] == fb(1.75f));                  // 3 * 0.25 + 1
+        CHECK(w.v[6][l] == fb(-91.0f));                 // byte 1 = 0xa5 = -91 sign-extended
+        CHECK(w.v[7][l] == 0x11c33344u);                // byte 2 <- 0xc3 & 0xc3, rest preserved
+        CHECK(w.v[9][l] == 1u);                         // !(3 >= NaN)
+        CHECK(w.v[10][l] == 1u);                        // unordered
+        CHECK(w.v[11][l] == 0u);                        // 3 >= 0.25
+        CHECK(w.v[12][l] == 0x00123456u);               // 0x0123456789abcdef >> 36
+        CHECK(w.v[13][l] == 0u);
+        CHECK(w.v[16][l] == fb(0.75f));                 // -0.25 - floor(-0.25)
+        CHECK(w.v[17][l] == fb(128.0f));                // byte 3 = 0x80
+        CHECK(w.v[18][l] == fb(0.5f));                  // median of 3, 0.25, 0.5
     }
 }

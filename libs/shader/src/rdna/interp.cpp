@@ -216,6 +216,24 @@ enum class K {
     v_cndmask_b32,
     v_fmac_f32,
     v_fma_f32,
+    v_fmamk_f32,
+    v_fmaak_f32,
+    v_rcp_f32,
+    v_sqrt_f32,
+    v_exp_f32,
+    v_log_f32,
+    v_fract_f32,
+    v_sin_f32,
+    v_cos_f32,
+    v_max3_f32,
+    v_min3_f32,
+    v_med3_f32,
+    v_bfi_b32,
+    v_cvt_f32_ubyte0,
+    v_cvt_f32_ubyte1,
+    v_cvt_f32_ubyte2,
+    v_cvt_f32_ubyte3,
+    v_lshrrev_b64,
     v_lshl_add_u32,
     v_add3_u32,
     v_mul_lo_u32,
@@ -361,6 +379,24 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_cndmask_b32);
         S(v_fmac_f32);
         S(v_fma_f32);
+        S(v_fmamk_f32);
+        S(v_fmaak_f32);
+        S(v_rcp_f32);
+        S(v_sqrt_f32);
+        S(v_exp_f32);
+        S(v_log_f32);
+        S(v_fract_f32);
+        S(v_sin_f32);
+        S(v_cos_f32);
+        S(v_max3_f32);
+        S(v_min3_f32);
+        S(v_med3_f32);
+        S(v_bfi_b32);
+        S(v_cvt_f32_ubyte0);
+        S(v_cvt_f32_ubyte1);
+        S(v_cvt_f32_ubyte2);
+        S(v_cvt_f32_ubyte3);
+        S(v_lshrrev_b64);
         S(v_lshl_add_u32);
         S(v_add3_u32);
         S(v_mul_lo_u32);
@@ -396,7 +432,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         static constexpr const char* kRel[] = {"lt", "eq", "le", "gt", "ne", "ge"};
         static constexpr const char* kType[] = {"u32", "i32", "f32"};
         static std::vector<std::string> names; // owns the keys
-        names.reserve(64);
+        names.reserve(128);
         for (unsigned x = 0; x < 2; ++x)
             for (unsigned r = 0; r < 6; ++r)
                 for (unsigned ty = 0; ty < 3; ++ty) {
@@ -405,6 +441,19 @@ const std::unordered_map<std::string_view, Entry>& table() {
                     names.push_back(std::string(x ? "v_cmpx_" : "v_cmp_") + rel + "_" + kType[ty]);
                     m[names.back()] = {K::v_cmp, r | (ty << 3) | (x << 5)};
                 }
+        // f32: negated relations (true when unordered), ordered, unordered.
+        static constexpr const char* kNeg[] = {"nlt", "neq", "nle", "ngt", "nlg", "nge"};
+        for (unsigned x = 0; x < 2; ++x) {
+            const std::string p = x ? "v_cmpx_" : "v_cmp_";
+            for (unsigned r = 0; r < 6; ++r) {
+                names.push_back(p + kNeg[r] + "_f32");
+                m[names.back()] = {K::v_cmp, r | (2u << 3) | (x << 5) | 64u};
+            }
+            names.push_back(p + "o_f32");
+            m[names.back()] = {K::v_cmp, 6u | (2u << 3) | (x << 5)};
+            names.push_back(p + "u_f32");
+            m[names.back()] = {K::v_cmp, 7u | (2u << 3) | (x << 5)};
+        }
         return m;
     }();
     return t;
@@ -543,12 +592,43 @@ bool compare(unsigned kind, uint32_t a, uint32_t b) {
         return rel_of(a, b);
     if (ty == 1)
         return rel_of(static_cast<int32_t>(a), static_cast<int32_t>(b));
-    return rel_of(f(a), f(b));
+    const float x = f(a), y = f(b);
+    if (rel == 6)
+        return x == x && y == y;
+    if (rel == 7)
+        return x != x || y != y;
+    return (kind & 64) ? !rel_of(x, y) : rel_of(x, y);
+}
+
+// SDWA operand select: byte / word extracted (zero- or sign-extended), or the whole dword.
+uint32_t sdwa_src(const Inst& in, unsigned i, uint32_t x) {
+    if (!in.sdwa)
+        return x;
+    const unsigned sel = in.sdwa_sel[i];
+    if (sel >= 6)
+        return x;
+    const unsigned bits = sel < 4 ? 8 : 16, shift = sel < 4 ? 8 * sel : 16 * (sel - 4);
+    const uint32_t v = (x >> shift) & ((1u << bits) - 1);
+    return in.sdwa_sext[i] && ((v >> (bits - 1)) & 1) ? v | ~((1u << bits) - 1) : v;
+}
+// SDWA destination select: the result's low bits go to the selected byte / word; the other bits
+// are zero, the sign of the written part, or the old value.
+uint32_t sdwa_dst(const Inst& in, uint32_t old, uint32_t r) {
+    if (!in.sdwa || in.dst_sel >= 6)
+        return r;
+    const unsigned bits = in.dst_sel < 4 ? 8 : 16,
+                   shift = in.dst_sel < 4 ? 8 * in.dst_sel : 16 * (in.dst_sel - 4);
+    const uint32_t field = ((1u << bits) - 1) << shift, v = (r << shift) & field;
+    if (in.dst_unused == 2)
+        return (old & ~field) | v;
+    if (in.dst_unused == 1 && ((r >> (bits - 1)) & 1) && shift + bits < 32)
+        return v | (~0u << (shift + bits)); // sign above the field (bits below stay zero)
+    return v;
 }
 
 // VOP3 float source modifiers: abs then neg (bit per source).
 uint32_t fmod_src(const Inst& in, unsigned i, uint32_t x) {
-    if (in.format != Format::vop3)
+    if (in.format != Format::vop3 && !in.sdwa)
         return x;
     if ((in.abs >> i) & 1)
         x &= 0x7fffffffu;
@@ -557,7 +637,7 @@ uint32_t fmod_src(const Inst& in, unsigned i, uint32_t x) {
     return x;
 }
 uint32_t fmod_dst(const Inst& in, uint32_t x) {
-    if (in.format != Format::vop3)
+    if (in.format != Format::vop3 && !in.sdwa)
         return x;
     float r = f(x);
     if (in.omod == 1)
@@ -596,8 +676,11 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
         const auto it = tab.find(in.name);
         if (it == tab.end())
             return err(std::string("not supported by the interpreter: ") + in.name);
-        if (in.dpp || in.sdwa)
+        if (in.dpp || (in.sdwa && in.format != Format::vop1 && in.format != Format::vop2))
             return err(std::string("DPP / SDWA not supported: ") + in.name);
+        if (in.sdwa && (in.dst_unused == 3 || in.sdwa_sel[0] == 7 || in.sdwa_sel[1] == 7 ||
+                        in.dst_sel == 7))
+            return err(std::string("reserved SDWA field: ") + in.name);
         const Entry e = it->second;
         size_t next = pc + 1;
         auto branch = [&](bool taken) -> bool {
@@ -1085,8 +1168,8 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                         if (!memory.read(at + uint64_t{k} * width, raw, width))
                             return err("typed buffer load out of memory");
                         uint32_t x = 0;
-                        for (unsigned b = 0; b < width; ++b)
-                            x |= uint32_t{raw[b]} << (8 * b);
+                        for (unsigned byte = 0; byte < width; ++byte)
+                            x |= uint32_t{raw[byte]} << (8 * byte);
                         const unsigned bits = fmt->bits;
                         const int32_t sx = bits == 32
                                                ? static_cast<int32_t>(x)
@@ -1444,6 +1527,25 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             }
             break;
         }
+        case K::v_lshrrev_b64: { // D.u64 = S1.u64 >> (S0 & 63)
+            if (d < op::kVgpr || d + 1 >= op::kVgpr + 256)
+                return err("v_lshrrev_b64 destination");
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const uint32_t shift = c.read(in.src[0], lane) & 63;
+                uint64_t v;
+                if (in.src[1] >= op::kVgpr)
+                    v = wave.v[in.src[1] - op::kVgpr][lane] |
+                        (uint64_t{wave.v[in.src[1] - op::kVgpr + 1][lane]} << 32);
+                else
+                    v = c.sread64(in.src[1]);
+                v >>= shift;
+                wave.v[d - op::kVgpr][lane] = static_cast<uint32_t>(v);
+                wave.v[d - op::kVgpr + 1][lane] = static_cast<uint32_t>(v >> 32);
+            }
+            break;
+        }
         default: { // per-lane VALU writing a VGPR
             if (d < op::kVgpr)
                 return err(std::string("VALU destination is not a VGPR: ") + in.name);
@@ -1453,8 +1555,9 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             for (unsigned lane = 0; lane < wave.lanes; ++lane) {
                 if (!c.active(lane))
                     continue;
-                const uint32_t x = c.read(in.src[0], lane);
-                const uint32_t y = in.format == Format::vop1 ? 0 : c.read(in.src[1], lane);
+                const uint32_t x = sdwa_src(in, 0, c.read(in.src[0], lane));
+                const uint32_t y =
+                    in.format == Format::vop1 ? 0 : sdwa_src(in, 1, c.read(in.src[1], lane));
                 const uint32_t z = in.format == Format::vop3 ? c.read(in.src[2], lane) : 0;
                 const float fx = f(fmod_src(in, 0, x)), fy = f(fmod_src(in, 1, y)),
                             fz = f(fmod_src(in, 2, z));
@@ -1572,6 +1675,73 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                     r = u(std::fma(fx, fy, fz));
                     is_float = true;
                     break;
+                case K::v_fmamk_f32: // D = S0 * K + S1 (K: the literal)
+                    r = u(std::fma(fx, f(in.literal), fy));
+                    is_float = true;
+                    break;
+                case K::v_fmaak_f32: // D = S0 * S1 + K
+                    r = u(std::fma(fx, fy, f(in.literal)));
+                    is_float = true;
+                    break;
+                case K::v_rcp_f32:
+                    r = u(1.0f / fx);
+                    is_float = true;
+                    break;
+                case K::v_sqrt_f32:
+                    r = u(std::sqrt(fx));
+                    is_float = true;
+                    break;
+                case K::v_exp_f32:
+                    r = u(std::exp2(fx));
+                    is_float = true;
+                    break;
+                case K::v_log_f32:
+                    r = u(std::log2(fx));
+                    is_float = true;
+                    break;
+                case K::v_fract_f32: // in [0, 1): clamped below 1.0
+                    r = u(std::fmin(fx - std::floor(fx), f(0x3f7fffffu)));
+                    if (fx != fx || std::isinf(fx))
+                        r = 0x7fc00000u;
+                    is_float = true;
+                    break;
+                case K::v_sin_f32: // the argument is in revolutions
+                case K::v_cos_f32: {
+                    const double t = static_cast<double>(fx) - std::nearbyint(static_cast<double>(fx));
+                    const double angle = 6.283185307179586 * t;
+                    r = u(static_cast<float>(e.k == K::v_sin_f32 ? std::sin(angle) : std::cos(angle)));
+                    if (fx != fx || std::isinf(fx))
+                        r = 0x7fc00000u;
+                    is_float = true;
+                    break;
+                }
+                case K::v_max3_f32:
+                    r = u(std::fmax(std::fmax(fx, fy), fz));
+                    is_float = true;
+                    break;
+                case K::v_min3_f32:
+                    r = u(std::fmin(std::fmin(fx, fy), fz));
+                    is_float = true;
+                    break;
+                case K::v_med3_f32:
+                    r = u(std::fmax(std::fmin(fx, fy), std::fmin(std::fmax(fx, fy), fz)));
+                    is_float = true;
+                    break;
+                case K::v_bfi_b32:
+                    r = (x & y) | (~x & z);
+                    break;
+                case K::v_cvt_f32_ubyte0:
+                case K::v_cvt_f32_ubyte1:
+                case K::v_cvt_f32_ubyte2:
+                case K::v_cvt_f32_ubyte3: {
+                    const unsigned byte = e.k == K::v_cvt_f32_ubyte0   ? 0
+                                          : e.k == K::v_cvt_f32_ubyte1 ? 1
+                                          : e.k == K::v_cvt_f32_ubyte2 ? 2
+                                                                       : 3;
+                    r = u(static_cast<float>((x >> (8 * byte)) & 0xff));
+                    is_float = true;
+                    break;
+                }
                 case K::v_lshl_add_u32:
                     r = (x << (y & 31)) + z;
                     break;
@@ -1598,7 +1768,7 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 default:
                     return err(std::string("not supported by the interpreter: ") + in.name);
                 }
-                out = is_float ? fmod_dst(in, r) : r;
+                out = sdwa_dst(in, out, is_float ? fmod_dst(in, r) : r);
             }
             break;
         }
