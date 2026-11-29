@@ -12,8 +12,15 @@
 // Implemented: XApuConnect gives a connection handle and a zeroed 4 MiB shared region (the
 // title's indexing suggests about 1 MiB: 128 records then 128 blocks; HYPOTHESIS) followed by a
 // no-access page, so an access past it faults instead of corrupting other memory. `info` is left
-// zero. Nothing consumes the region: no audio is produced. The other four functions are
-// diagnostic stops until the title's use of each is examined.
+// zero. Nothing consumes the region: no audio is produced.
+//
+//   XApuGetResultCount(connection, UINT32 queue) -> UINT32: the title (its audio update, boot s12)
+//   calls it with queue 0 and dequeues that many results. Results come from enqueued commands;
+//   none has been enqueued or executed here, so the answer is the number of completed commands
+//   not yet dequeued: 0 (a counter that XApuEnqueueCommand will feed once it is implemented).
+//
+// XApuEnqueueCommand, XApuDequeueResult and XApuDisconnect are diagnostic stops until the
+// title's use of each is examined.
 
 #include <stdint.h>
 
@@ -79,9 +86,19 @@ HRESULT XApuConnect(void* info, void** shared, void** connection) {
     return kOk;
 }
 
+uint32_t XApuGetResultCount(const void* connection, uint32_t queue) {
+    if (connection != &g_connection || g_connection.magic != kConnectionMagic)
+        rt::stub("xapu.dll", "XApuGetResultCount (not our connection)", __builtin_return_address(0),
+                 reinterpret_cast<uint64_t>(connection), queue, 0, 0);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+    if (rt::should_log(n, 4))
+        Line().str("xapu.dll: XApuGetResultCount #").dec(n).kv("queue", queue).str(" -> 0 (no command executed)").emit();
+    return 0;
+}
+
 } // extern "C"
 
 RT_STUB("xapu.dll", XApuDequeueResult)
 RT_STUB("xapu.dll", XApuDisconnect)
 RT_STUB("xapu.dll", XApuEnqueueCommand)
-RT_STUB("xapu.dll", XApuGetResultCount)

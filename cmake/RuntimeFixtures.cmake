@@ -331,6 +331,40 @@ if(HARNESS_PE_WINE)
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
 
+# --- Our xapu.dll and chad.dll (libs/runtime/xapu, libs/runtime/chad) -----------------------
+# The title's connection arguments; control: a write past XApu's shared region must fault.
+set(_au_out "${_rt_out}/audio")
+foreach(_au_variant test past)
+    set(_au_flags)
+    if(_au_variant STREQUAL "past")
+        set(_au_flags -DAUDIO_PAST_REGION)
+    endif()
+    add_custom_command(
+        OUTPUT "${_au_out}/audio_${_au_variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_au_out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/runtime/xapu/xapu.dll" "${_au_out}/xapu.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/runtime/chad/chad.dll" "${_au_out}/chad.dll"
+        COMMAND ${_rt_cc} ${_au_flags} -o "${_au_out}/audio_${_au_variant}.exe" "${_rt_src}/audio/audio_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/audio/audio_test.c" "${_rt_src}/tls/common.h" "${_rt_out}/kernel32.lib"
+                "${CMAKE_BINARY_DIR}/runtime/xapu/xapu.dll" "${CMAKE_BINARY_DIR}/runtime/chad/chad.dll"
+        COMMENT "Runtime fixture audio/audio_${_au_variant}.exe"
+        VERBATIM)
+endforeach()
+add_custom_target(audio_fixtures ALL DEPENDS "${_au_out}/audio_test.exe" "${_au_out}/audio_past.exe")
+add_dependencies(audio_fixtures xapu_dll chad_dll)
+add_test(NAME wine_audio_xapu_chad
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/audio/expected-audio.txt" "${_au_out}/audio_test.exe")
+add_test(NAME wine_audio_past_region_faults
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 - "${_au_out}/audio_past.exe")
+set_tests_properties(wine_audio_past_region_faults PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(wine_audio_xapu_chad wine_audio_past_region_faults PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_audio_xapu_chad wine_audio_past_region_faults PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
 # --- Our GameInput.dll (libs/runtime/gameinput) ---------------------------------------------
 # The test imports GameInputCreate by ordinal 1 through its own import library, as the title
 # does, so Wine's loader picks between our DLL beside the program and its builtin.
