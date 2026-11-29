@@ -26,11 +26,13 @@ v12 allocator Release -> 0 observed=1 expected=1 ok
 v15 placed resource at a test-owned address observed=1 expected=1 ok
 v15 GetGPUVirtualAddress is the address observed=1 expected=1 ok
 v15 Map returns the address observed=1 expected=1 ok
-v15 GetDesc (return buffer first) copies the desc observed=1 expected=1 ok
+v15 GetDesc (this, return buffer) copies the desc observed=1 expected=1 ok
+v15 the resource is intact after GetDesc observed=1 expected=1 ok
 v15 resource Release -> 0 observed=1 expected=1 ok
 v16 CreateDescriptorHeap(1024 views) observed=1 expected=1 ok
 v16 CPU and GPU handles are the same address observed=1 expected=1 ok
 v16 GetDesc copies the desc observed=1 expected=1 ok
+v16 GetDesc in the other order copies it too, heap intact observed=1 expected=1 ok
 v16 heap Release -> 0 observed=1 expected=1 ok
 v17 heap over title memory observed=1 expected=1 ok
 v17 heap start is the title's address observed=1 expected=1 ok

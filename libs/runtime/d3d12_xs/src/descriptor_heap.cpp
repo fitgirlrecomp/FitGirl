@@ -119,7 +119,28 @@ HRESULT heap_get_device(DescriptorHeap*, const void* riid, void** out) {
     return reinterpret_cast<QueryInterface>(d->vtable[0])(d, riid, out);
 }
 
-HeapDesc* heap_get_desc(HeapDesc* ret, DescriptorHeap* h) {
+// Slot 8, GetDesc: D3D12_DESCRIPTOR_HEAP_DESC by value. Which register holds the return buffer
+// is not yet confirmed at a title call site (the title calls ID3D12Resource::GetDesc with `this`
+// first and the device's by-value methods with the buffer first), so the heap is found by its
+// vtable and the order is logged once. It never writes into the heap object.
+HeapDesc* heap_get_desc(void* a, void* b) {
+    auto is_heap = [](const void* p) {
+        return p != nullptr && *static_cast<void* const*>(p) == static_cast<const void*>(g_vt_heap);
+    };
+    const bool this_first = is_heap(a);
+    if (!this_first && !is_heap(b))
+        rt::stub("d3d12_xs.dll", "ID3D12DescriptorHeap::GetDesc (no heap among the arguments)",
+                 __builtin_return_address(0), reinterpret_cast<uint64_t>(a),
+                 reinterpret_cast<uint64_t>(b), 0, 0);
+    auto* h = static_cast<DescriptorHeap*>(this_first ? a : b);
+    auto* ret = static_cast<HeapDesc*>(this_first ? b : a);
+    static constinit uint32_t logged = 0;
+    if (__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED) == 0)
+        Line()
+            .str("d3d12_xs.dll: ID3D12DescriptorHeap::GetDesc called with ")
+            .str(this_first ? "(this, return buffer)" : "(return buffer, this)")
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
     *ret = h->desc;
     return ret;
 }
