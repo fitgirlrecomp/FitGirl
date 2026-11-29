@@ -984,6 +984,36 @@ bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message,
            x->describe_sampler(s_sharp, out, message, bytes) == 0;
 }
 
+bool blend_from_d3d12(const uint32_t* d, BlendState* out) {
+    // D3D12_BLEND_DESC: AlphaToCoverageEnable, IndependentBlendEnable, then per render target
+    // {BlendEnable, LogicOpEnable, SrcBlend, DestBlend, BlendOp, SrcBlendAlpha, DestBlendAlpha,
+    // BlendOpAlpha, LogicOp, UINT8 RenderTargetWriteMask}. One render target is supported.
+    const uint32_t* t = d + 2;
+    if (d[0] != 0 || t[1] != 0) // alpha to coverage, logic op
+        return false;
+    // D3D12_BLEND 1..15 -> VkBlendFactor; ~0: dual-source or unassigned.
+    constexpr uint32_t kFactor[16] = {~0u, 0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 14, ~0u, ~0u, 10, 11};
+    auto factor = [&](uint32_t v) {
+        return v < 16 ? kFactor[v] : ~0u;
+    };
+    BlendState s{};
+    s.write_mask = t[9] & 0xf; // D3D and Vulkan use R=1 G=2 B=4 A=8
+    s.enable = t[0] != 0 ? 1 : 0;
+    if (s.enable) {
+        s.src = factor(t[2]);
+        s.dst = factor(t[3]);
+        s.src_alpha = factor(t[5]);
+        s.dst_alpha = factor(t[6]);
+        if (s.src == ~0u || s.dst == ~0u || s.src_alpha == ~0u || s.dst_alpha == ~0u || t[4] < 1 ||
+            t[4] > 5 || t[7] < 1 || t[7] > 5)
+            return false;
+        s.op = t[4] - 1; // D3D12_BLEND_OP ADD..MAX -> VkBlendOp
+        s.alpha_op = t[7] - 1;
+    }
+    *out = s;
+    return true;
+}
+
 bool final_pipeline_stages(const void* pso, FinalStages* out) {
     if (!is_final_graphics_pipeline(pso))
         return false;
@@ -1018,6 +1048,15 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->vs_bytes = b->stage[1].word_count * 4;
     out->vs_params = b->stage[1].params;
     out->cache = cache;
+    // A final pipeline's state block is one dword followed by a D3D12_BLEND_DESC (see the slot 55
+    // comment); an ISA pipeline bound directly has no state: no blending, all channels written.
+    if (any->header.vtable == g_vt_final_pipeline) {
+        out->blend_ok = blend_from_d3d12(reinterpret_cast<const uint32_t*>(any->state) + 1, &out->blend);
+    } else {
+        out->blend = BlendState{};
+        out->blend.write_mask = 0xf;
+        out->blend_ok = true;
+    }
     return true;
 }
 
