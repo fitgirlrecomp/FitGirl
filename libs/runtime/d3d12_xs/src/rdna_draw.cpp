@@ -219,8 +219,6 @@ void unresolved(CommandList* l, uint64_t a, uint64_t b, uint64_t c) {
             .emit();
 }
 
-constinit const void* g_last_rt = nullptr; // render target of the latest recorded RDNA draw
-
 // Reads `bytes` of title memory at `va` when it is committed and readable.
 bool read_guest(uint64_t va, void* out, uint64_t bytes) {
     ProbeMemInfo m{};
@@ -332,7 +330,7 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     // The vertex fetch table: one V# (4 dwords): base, stride, records, dst_sel XYZW.
     uint8_t* host = nullptr;
     uint64_t vs_table = 0;
-    if (!arena_alloc(64, &host, &vs_table))
+    if (!arena_alloc(l->ownership, 64, &host, &vs_table))
         return refuse("descriptor arena exhausted");
     auto* v = reinterpret_cast<uint32_t*>(host);
     v[0] = static_cast<uint32_t>(s->vb[0].address);
@@ -403,14 +401,9 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
             }
         }
     }
-    g_last_rt = slot.canonical->resource;
 }
 
 } // namespace
-
-const void* rdna_last_render_target() {
-    return g_last_rt;
-}
 
 void rdna_reset(CommandList* l) {
     if (l->rdna != nullptr)

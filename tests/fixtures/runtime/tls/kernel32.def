@@ -27,3 +27,4 @@ EXPORTS
     GetTickCount64
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    SetEnvironmentVariableA

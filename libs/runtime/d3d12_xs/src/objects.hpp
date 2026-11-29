@@ -75,7 +75,6 @@ struct CommandList {
 void list_setup();
 void rdna_setup(void** vtable);
 void rdna_reset(CommandList* list);
-const void* rdna_last_render_target(); // resource of the latest recorded RDNA draw, or null
 void rdna_destroy(CommandList* list);
 void rdna_pipeline_bound(CommandList* list, const void* final_pipeline);
 bool graphics_bridge_pipeline_bound(const CommandList* list);
@@ -176,7 +175,7 @@ struct ImageRef {
 bool resource_image(const void* resource, ImageRef* out);
 bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba);
 bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
-bool arena_alloc(uint64_t bytes, uint8_t** host, uint64_t* va);
+bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and
 // writes it as a binary PPM through dump_blob(kind, ...). False when it cannot (logged).
 bool resource_dump_ppm(const void* resource, const char* kind);

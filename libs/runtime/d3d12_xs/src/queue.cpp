@@ -143,16 +143,6 @@ void execute_command_lists_x(Object* self, uint32_t count, CommandList* const* l
             .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
             .emit();
     execute_command_lists(self, count, lists);
-    // Diagnostic frame output (D3D12XS_SHADER_DUMP set): after a submission that follows recorded RDNA
-    // draws, read the draw's render target back (waits for the queue) and write it as a PPM, at most
-    // 6 times, so title-originated draws are observable without presentation.
-    static constinit uint64_t drawn_seen = 0, dumps = 0;
-    const uint64_t drawn = stats::get(stats::kRdnaDrawsRecorded);
-    if (drawn != drawn_seen && dumps < 6 && rdna_last_render_target() != nullptr) {
-        drawn_seen = drawn;
-        ++dumps;
-        resource_dump_ppm(rdna_last_render_target(), "draw-frame");
-    }
 }
 
 // Queue slot 32 (count, entries, extra) -> HRESULT, error-checked by the title (exe+0x1424824c1),

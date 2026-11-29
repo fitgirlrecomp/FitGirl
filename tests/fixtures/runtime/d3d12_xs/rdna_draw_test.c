@@ -9,6 +9,7 @@
 __declspec(dllimport) void* LoadLibraryW(const unsigned short*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
 __declspec(dllimport) void Sleep(DWORD);
+__declspec(dllimport) int SetEnvironmentVariableA(const char*, const char*);
 __declspec(dllimport) void* VirtualAlloc(void*, unsigned long long, DWORD, DWORD);
 typedef struct object {
     void** vtable;
@@ -93,6 +94,8 @@ typedef struct {
     unsigned long long vb;
     int clear;              /* clear the target first */
     float clear_rgba[4];
+    unsigned filler;        /* draws recorded first with an empty scissor (each takes arena memory) */
+    int abandon;            /* close but never execute */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -112,8 +115,20 @@ static int run(const job* j, object* pso) {
     ((void (*)(object*, unsigned, unsigned, const void*))SLOT(l, 48))(l, 0, 1, &v);
     if (j->set_table) ((void (*)(object*, unsigned, unsigned long long))SLOT(l, 36))(l, 0, j->table);
     ((void (*)(object*, object*))SLOT(l, 25))(l, pso);
+    if (j->filler) {
+        rect none = {0, 0, 0, 0};
+        ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &none);
+        for (unsigned k = 0; k < j->filler; ++k)
+            ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
+        ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &sc);
+    }
     ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
     if (((close_fn)SLOT(l, 9))(l)) return 0;
+    if (j->abandon) {
+        ((refcount_fn)SLOT(l, 2))(l);
+        ((refcount_fn)SLOT(al, 2))(al);
+        return 1;
+    }
     ((exec_fn)SLOT(queue, 10))(queue, 1, &l);
     ++fence_value;
     if (((qsignal_fn)SLOT(queue, 14))(queue, fence, fence_value)) return 0;
@@ -128,6 +143,8 @@ void start(void) {
     create_fn create = dll ? (create_fn)GetProcAddress(dll, "D3D12XboxCreateDevice") : 0;
     probe_fn probe = dll ? (probe_fn)GetProcAddress(dll, "XRuntimeProbeTexture") : 0;
     if (!create || !probe) finish(0, 0);
+    /* 64 KiB descriptor arena: 16 chunks of 4 KiB, each holding 64 draws (64 bytes each). */
+    SetEnvironmentVariableA("D3D12XS_ARENA_BYTES", "65536");
     unsigned params[24] = {0x20004, 0, 0x100000};
     int hr = create(0, params, device_iid, (void**)&dev);
     if (hr == (int)0x80004005) { put("SKIP: no usable Vulkan device\n"); flush(); ExitProcess(77); }
@@ -221,5 +238,28 @@ void start(void) {
     pass &= check("uncommitted vertex buffer: list still executes", run(&n3, fin), 1);
     probe(rt, xy, 8, px);
     pass &= check("uncommitted vertex buffer: draw refused", near_(px[2], 0xff00ffff), 1);
+    /* Arena exhaustion and recycling. Every draw takes 64 bytes; 16 chunks of 64 draws. The
+     * pause lets the retirement worker return the chunks of earlier submissions. */
+    job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}, 1023, 0};
+    Sleep(200);
+    pass &= check("1023 draws then a visible one: executes", run(&a, fin), 1);
+    probe(rt, xy, 8, px);
+    pass &= check("draw 1024 of 1024 still has arena memory (visible)", !near_(px[2], 0xffff0000), 1);
+    a.filler = 1024;
+    Sleep(200);
+    pass &= check("1024 draws then a visible one: executes", run(&a, fin), 1);
+    probe(rt, xy, 8, px);
+    pass &= check("arena exhausted: draw 1025 refused, clear colour kept", near_(px[2], 0xffff0000), 1);
+    a.filler = 0;
+    Sleep(200);
+    pass &= check("after retirement: executes", run(&a, fin), 1);
+    probe(rt, xy, 8, px);
+    pass &= check("chunks returned at retirement (visible again)", !near_(px[2], 0xffff0000), 1);
+    job abandoned = {1, (unsigned long long)table, (unsigned long long)mem, 0, {0, 0, 1, 1}, 1023, 1};
+    Sleep(200);
+    pass &= check("full arena recorded and never submitted", run(&abandoned, fin), 1);
+    pass &= check("after releasing the unsubmitted list: executes", run(&a, fin), 1);
+    probe(rt, xy, 8, px);
+    pass &= check("chunks of an unsubmitted list returned (visible)", !near_(px[2], 0xffff0000), 1);
     finish(1, pass);
 }

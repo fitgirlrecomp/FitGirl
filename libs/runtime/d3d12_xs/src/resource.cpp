@@ -27,6 +27,7 @@
 #include "vk_backend.hpp"
 
 extern "C" {
+__declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
@@ -1447,31 +1448,59 @@ bool va_import_guest(uint64_t va, uint64_t bytes, Recording* recording) {
 }
 
 // Descriptor arena: a layer-owned host-visible buffer mapped into the guest VA space at a
-// reserved range, for descriptors the layer builds itself (the vertex fetch table). Bump
-// allocation, never reused (64 MiB; an exhausted arena refuses, loudly). The range is reserved in
-// the process (VirtualAlloc MEM_RESERVE) so the title cannot allocate over it; it lies above 4 GiB
-// (the vertex shader's table pointer is 64-bit: s[0:1]); a 32-bit table address would need a
-// range below 4 GiB, which the first draw does not require (its pixel-shader table is the title's
-// own memory).
-constexpr uint64_t kArenaBytes = 64ull << 20, kArenaVa = 0xfe00000000ull;
+// reserved range, for descriptors the layer builds itself (the vertex fetch table). It is divided
+// into 4 KiB chunks: a recording takes chunks as it needs them and holds them like any other GPU
+// object, so a chunk returns to the free set only when the submissions that read it have retired
+// (or the list is reset without being submitted). With no free chunk the allocation is refused,
+// loudly. Size: 64 MiB, or D3D12XS_ARENA_BYTES (64 KiB granularity; for tests). The range is
+// reserved in the process (VirtualAlloc MEM_RESERVE) so the title cannot allocate over it; it
+// lies above 4 GiB (the vertex shader's table pointer is 64-bit).
+constexpr uint64_t kArenaDefaultBytes = 64ull << 20, kArenaVa = 0xfe00000000ull;
+constexpr uint32_t kChunkBytes = 4096;
+struct ArenaChunk {
+    Object header;
+    uint32_t refs; // 0: free
+};
 constinit uint8_t* g_arena_host = nullptr;
-constinit uint64_t g_arena_used = 0, g_arena_va = 0;
+constinit uint64_t g_arena_va = 0, g_arena_bytes = 0;
+constinit ArenaChunk* g_chunks = nullptr;
+constinit uint32_t g_chunk_count = 0, g_chunk_next = 0;
 constinit void* g_arena_lock = nullptr;
+constinit void* g_vt_chunk[kSlots] = {};
+
+static uint32_t chunk_add_ref(ArenaChunk* c) {
+    return __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+}
+static uint32_t chunk_release(ArenaChunk* c) {
+    return __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+static uint64_t arena_configured_bytes() {
+    char v[24] = {};
+    const rt::DWORD n = GetEnvironmentVariableA("D3D12XS_ARENA_BYTES", v, sizeof v);
+    uint64_t bytes = 0;
+    for (rt::DWORD i = 0; i < n && n < sizeof v && v[i] >= '0' && v[i] <= '9'; ++i)
+        bytes = bytes * 10 + static_cast<uint64_t>(v[i] - '0');
+    if (bytes == 0 || bytes > kArenaDefaultBytes)
+        return kArenaDefaultBytes;
+    return (bytes + 0xffff) & ~0xffffull;
+}
 
 static bool arena_create() {
     const auto& b = vkb::get();
+    g_arena_bytes = arena_configured_bytes();
     if (!b.buffer_device_address || !va_table_device_address())
         return false;
     // Reserve the guest range (fail: another range).
     uint64_t va = kArenaVa;
     for (int i = 0; i < 8; ++i, va += 0x10000000ull)
-        if (VirtualAlloc(reinterpret_cast<void*>(va), kArenaBytes, 0x2000 /* MEM_RESERVE */, 1))
+        if (VirtualAlloc(reinterpret_cast<void*>(va), g_arena_bytes, 0x2000 /* MEM_RESERVE */, 1))
             break;
         else if (i == 7)
             return false;
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = kArenaBytes;
+    bci.size = g_arena_bytes;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBuffer buffer = VK_NULL_HANDLE;
     if (b.create_buffer(b.device, &bci, nullptr, &buffer) != VK_SUCCESS)
@@ -1500,29 +1529,61 @@ static bool arena_create() {
     ai.buffer = buffer;
     const uint64_t device = b.buffer_device_address_of(b.device, &ai);
     AcquireSRWLockExclusive(&g_import_lock);
-    const bool mapped = g_va.map(va, kArenaBytes, device);
+    const bool mapped = g_va.map(va, g_arena_bytes, device);
     ReleaseSRWLockExclusive(&g_import_lock);
     if (!mapped)
         return false;
     g_arena_host = static_cast<uint8_t*>(host);
     g_arena_va = va;
-    Line().str("d3d12_xs.dll: descriptor arena").kv("va", va).kv("bytes", kArenaBytes).emit();
+    Line().str("d3d12_xs.dll: descriptor arena").kv("va", va).kv("bytes", g_arena_bytes).emit();
     return true;
 }
 
-// `bytes` (rounded to 16) of zeroed arena memory: host pointer and guest VA. False when exhausted.
-bool arena_alloc(uint64_t bytes, uint8_t** host, uint64_t* va) {
+// `bytes` (rounded to 16, at most one chunk) of zeroed arena memory owned by `recording`: host
+// pointer and guest VA. False when no chunk is free.
+bool arena_alloc(Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va) {
     bytes = (bytes + 15) & ~15ull;
+    if (!recording || bytes == 0 || bytes > kChunkBytes)
+        return false;
     AcquireSRWLockExclusive(&g_arena_lock);
     bool ok = g_arena_host != nullptr || arena_create();
-    if (ok && g_arena_used + bytes <= kArenaBytes) {
-        *host = g_arena_host + g_arena_used;
-        *va = g_arena_va + g_arena_used;
-        g_arena_used += bytes;
+    if (ok && g_chunks == nullptr) {
+        g_chunk_count = static_cast<uint32_t>(g_arena_bytes / kChunkBytes);
+        g_chunks = static_cast<ArenaChunk*>(
+            HeapAlloc(GetProcessHeap(), 8, g_chunk_count * sizeof(ArenaChunk)));
+        ok = g_chunks != nullptr;
+        if (ok) {
+            init_vtable(g_vt_chunk, "descriptor-arena-chunk");
+            g_vt_chunk[1] = reinterpret_cast<void*>(&chunk_add_ref);
+            g_vt_chunk[2] = reinterpret_cast<void*>(&chunk_release);
+            for (uint32_t i = 0; i < g_chunk_count; ++i)
+                g_chunks[i].header = {g_vt_chunk, "d3d12_xs.dll", "descriptor-arena-chunk", &rt::kIUnknown};
+        }
+    }
+    auto* chunk = ok ? static_cast<ArenaChunk*>(recording->arena_chunk) : nullptr;
+    if (ok && (chunk == nullptr || recording->arena_used + bytes > kChunkBytes)) {
+        chunk = nullptr;
+        for (uint32_t k = 0; k < g_chunk_count; ++k) {
+            const uint32_t i = (g_chunk_next + k) % g_chunk_count;
+            if (__atomic_load_n(&g_chunks[i].refs, __ATOMIC_ACQUIRE) == 0) {
+                chunk = &g_chunks[i];
+                g_chunk_next = i + 1;
+                break;
+            }
+        }
+        ok = chunk != nullptr && recording_hold(recording, chunk);
+        if (ok) {
+            recording->arena_chunk = chunk;
+            recording->arena_used = 0;
+        }
+    }
+    if (ok) {
+        const uint64_t at = static_cast<uint64_t>(chunk - g_chunks) * kChunkBytes + recording->arena_used;
+        *host = g_arena_host + at;
+        *va = g_arena_va + at;
+        recording->arena_used += static_cast<uint32_t>(bytes);
         for (uint64_t i = 0; i < bytes; ++i)
             (*host)[i] = 0;
-    } else {
-        ok = false;
     }
     ReleaseSRWLockExclusive(&g_arena_lock);
     return ok;
