@@ -224,6 +224,10 @@ const char* vtable_name(const void* vt) {
     return nullptr;
 }
 
+void* diagnostic_slot(unsigned slot) {
+    return slot < kSlots ? reinterpret_cast<void*>(Missing::fns[slot]) : nullptr;
+}
+
 void init_vtable(void** vt, const char* name) {
     if (name != nullptr) {
         const uint32_t i = __atomic_fetch_add(&g_named_count, 1, __ATOMIC_RELAXED);

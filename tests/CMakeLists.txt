@@ -25,6 +25,7 @@ add_executable(harness_tests
     test_pe.cpp
     test_xmem.cpp
     test_runtime_guid.cpp
+    test_apu_heap.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
     test_spirv_contract.cpp
@@ -39,7 +40,7 @@ set(HARNESS_PE_WINE "" CACHE FILEPATH "Wine x64 runner for the PE reference runt
 include(${CMAKE_SOURCE_DIR}/cmake/RuntimeFixtures.cmake)
 
 target_link_libraries(harness_tests PRIVATE harness_common topology_core inspector_core shader_rdna
-                      harness_loader harness_options xmem_headers runtime_common_headers shader_container
+                      harness_loader harness_options xmem_headers acphal_headers runtime_common_headers shader_container
                       ${HARNESS_DOCTEST})
 target_compile_definitions(harness_tests PRIVATE
     RDNA_PROGRAMS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/gpu/rdna_exec"

@@ -297,6 +297,40 @@ set_tests_properties(wine_xgameruntime_refuse PROPERTIES ENVIRONMENT "${_xg_env_
 set_tests_properties(wine_xgameruntime_stop wine_xgameruntime_slot_stub PROPERTIES
                      ENVIRONMENT "${_xg_env_stop}")
 
+# --- Our AcpHal.dll (libs/runtime/acphal) ---------------------------------------------------
+# The title's sequence (heap, SHAPE contexts, IAcpHal Connect / SubmitCommand) with positive and
+# negative controls; a command type not examined yet must stop with exit 86.
+set(_ah_out "${_rt_out}/acphal")
+set(_ah_dll "${CMAKE_BINARY_DIR}/runtime/acphal/AcpHal.dll")
+foreach(_ah_variant test unexamined)
+    set(_ah_flags)
+    if(_ah_variant STREQUAL "unexamined")
+        set(_ah_flags -DACPHAL_UNEXAMINED_COMMAND)
+    endif()
+    add_custom_command(
+        OUTPUT "${_ah_out}/acphal_${_ah_variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ah_out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ah_dll}" "${_ah_out}/AcpHal.dll"
+        COMMAND ${_rt_cc} ${_ah_flags} -o "${_ah_out}/acphal_${_ah_variant}.exe" "${_rt_src}/acphal/acphal_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/acphal/acphal_test.c" "${_rt_src}/tls/common.h" "${_ah_dll}" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture acphal/acphal_${_ah_variant}.exe"
+        VERBATIM)
+endforeach()
+add_custom_target(acphal_fixtures ALL DEPENDS "${_ah_out}/acphal_test.exe" "${_ah_out}/acphal_unexamined.exe")
+add_dependencies(acphal_fixtures acphal_dll)
+add_test(NAME wine_acphal
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/acphal/expected-acphal.txt" "${_ah_out}/acphal_test.exe")
+add_test(NAME wine_acphal_unexamined_command_stops
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE} - "${_ah_out}/acphal_unexamined.exe"
+                 "harness-stub: AcpHal.dll!IAcpHal::SubmitCommand (command type not examined)")
+set_tests_properties(wine_acphal wine_acphal_unexamined_command_stops PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_acphal wine_acphal_unexamined_command_stops PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
 # --- Our GameInput.dll (libs/runtime/gameinput) ---------------------------------------------
 # The test imports GameInputCreate by ordinal 1 through its own import library, as the title
 # does, so Wine's loader picks between our DLL beside the program and its builtin.
