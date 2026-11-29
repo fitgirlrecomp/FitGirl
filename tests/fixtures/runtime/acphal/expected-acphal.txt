@@ -1,0 +1,22 @@
+h0 AcpHal.dll loaded observed=1 expected=1 ok
+h0 exports resolve observed=1 expected=1 ok
+h1 cached size 0 is E_INVALIDARG observed=1 expected=1 ok
+h1 heap of the title's sizes observed=1 expected=1 ok
+h2 ApuAlloc 0x1000 aligned 0x800 observed=1 expected=1 ok
+h2 the memory is writable observed=1 expected=1 ok
+h3 virtual -> APU and back observed=1 expected=1 ok
+h3 interior byte translates observed=1 expected=1 ok
+h3 past the block: no translation observed=1 expected=1 ok
+h3 foreign address: no translation observed=1 expected=1 ok
+h4 valid with its alignment observed=1 expected=1 ok
+h5 size 0 refused, out cleared observed=1 expected=1 ok
+h5 alignment 2 refused observed=1 expected=1 ok
+h5 larger than the heap: E_OUTOFMEMORY observed=1 expected=1 ok
+h6 freed: no longer valid or translatable observed=1 expected=1 ok
+s1 350 XMA contexts observed=1 expected=1 ok
+s1 contexts zeroed, 64 bytes each, other kinds empty observed=1 expected=1 ok
+a1 AcpHalCreate observed=1 expected=1 ok
+a2 Connect with an empty command queue refused observed=1 expected=1 ok
+a2 Connect(0x1000, 0x1000) observed=1 expected=1 ok
+a3 SubmitCommand type 2 accepted (not executed) observed=1 expected=1 ok
+result PASS
