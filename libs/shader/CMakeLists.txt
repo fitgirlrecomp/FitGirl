@@ -68,3 +68,5 @@ endif()
 
 add_executable(rdna-coverage "${CMAKE_SOURCE_DIR}/tools/rdna-coverage/main.cpp")
 target_link_libraries(rdna-coverage PRIVATE shader_rdna harness_options)
+add_executable(rdna-stage-coverage "${CMAKE_SOURCE_DIR}/tools/rdna-stage-coverage/main.cpp")
+target_link_libraries(rdna-stage-coverage PRIVATE shader_rdna harness_options)

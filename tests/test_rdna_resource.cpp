@@ -1,9 +1,11 @@
 // RDNA2 descriptors seen from Vulkan (libs/shader/src/rdna/resource.cpp): T# / S# decoding,
 // explicit refusals, and descriptor provenance of image_sample.
+#include <cstring>
 #include <doctest/doctest.h>
 #include <vulkan/vulkan_core.h>
 
 #include "../libs/shader/src/rdna/resource.hpp"
+#include "../libs/shader/src/rdna/interp.hpp"
 #include "rdna_test_util.hpp"
 
 using namespace shader::rdna;
@@ -95,62 +97,193 @@ TEST_CASE("rdna resource: S# to a Vulkan sampler") {
     refused({0, 0, 2u << 20, 0}, "mag filter");  // aniso-point
 }
 
-TEST_CASE("rdna resource: descriptor provenance of image_sample") {
-    // The title's sampling PS shape (PS 2019f2ef2d6da607): T# from the table at s8, S# from the
-    // table at s11 indexed by s9 * 16.
-    const char* title =
-        "s_mov_b32 s10, s11\ns_mov_b32 s11, 0\ns_lshl_b32 s9, s9, 4\n"
-        "s_load_dwordx4 s[16:19], s[10:11], s9\ns_mov_b32 s9, 0\n"
-        "s_load_dwordx8 s[24:31], s[8:9], 0x40\ns_waitcnt lgkmcnt(0)\n"
-        "image_sample v[0:3], v[2:3], s[24:31], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D\ns_endpgm\n";
-    auto w = rdna_test::assemble(title, true);
-    if (!w) {
+namespace {
+
+// A flat guest memory for the tests: dword i holds a recognisable, i-dependent value unless set.
+struct Guest {
+    static constexpr uint64_t kBase = 0x20000;
+    std::vector<uint32_t> words = std::vector<uint32_t>(4096);
+    Guest() {
+        for (size_t i = 0; i < words.size(); ++i)
+            words[i] = static_cast<uint32_t>(0x5000000u + i);
+    }
+    bool dword(uint64_t a, uint32_t* out) const {
+        if (a < kBase || a + 4 > kBase + words.size() * 4 || (a & 3) != 0)
+            return false;
+        *out = words[(a - kBase) / 4];
+        return true;
+    }
+};
+
+// Checks every sample site: the descriptor evaluate() computes from the user SGPRs equals what the
+// interpreter, executing the program's own instructions up to that sample, leaves in the SGPRs.
+void check_against_interpreter(const std::string& text, const std::vector<uint32_t>& user,
+                               Guest& guest, size_t expected_pairs) {
+    auto w = rdna_test::assemble(text, true);
+    REQUIRE(w);
+    auto p = decode(*w);
+    REQUIRE(p.has_value());
+    auto b = find_texture_bindings(*p, static_cast<uint32_t>(user.size()));
+    REQUIRE_MESSAGE(b.has_value(), (b ? "" : b.error()));
+    CHECK(b->bindings.size() == expected_pairs);
+    const ReadDword read = [&](uint64_t a, uint32_t* out) { return guest.dword(a, out); };
+    size_t reached = 0;
+    for (size_t i = 0; i < p->size(); ++i) {
+        const Inst& in = (*p)[i];
+        if (!in.name || std::string(in.name).rfind("image_sample", 0) != 0)
+            continue;
+        std::vector<Inst> prefix(p->begin(), p->begin() + static_cast<std::ptrdiff_t>(i));
+        Inst end{};
+        end.format = Format::sopp;
+        end.name = "s_endpgm";
+        end.offset = in.offset;
+        prefix.push_back(end);
+        Wave wave;
+        for (size_t k = 0; k < user.size(); ++k)
+            wave.s[k] = user[k];
+        wave.s[op::kExecLo] = 0xffffffffu;
+        Memory memory{[&](uint64_t a, void* out, uint32_t n) {
+                          for (uint32_t k = 0; k < n; k += 4) {
+                              uint32_t v = 0;
+                              if (!guest.dword(a + k, &v))
+                                  return false;
+                              std::memcpy(static_cast<uint8_t*>(out) + k, &v, 4);
+                          }
+                          return true;
+                      },
+                      [](uint64_t, const void*, uint32_t) { return false; },
+                      {},
+                      {}};
+        // A branch past the sample (a path that skips it) leaves the prefix: only sites on the
+        // executed path are compared.
+        auto run_result = run(prefix, wave, memory);
+        if (!run_result)
+            continue;
+        uint32_t index = ~0u;
+        for (const auto& [offset, binding] : b->sites)
+            if (offset == in.offset)
+                index = binding;
+        REQUIRE(index < b->bindings.size());
+        uint32_t t[8] = {}, s[4] = {};
+        REQUIRE(evaluate(b->nodes, b->bindings[index].image, user, read, t));
+        REQUIRE(evaluate(b->nodes, b->bindings[index].sampler, user, read, s));
+        for (unsigned k = 0; k < 8; ++k)
+            CHECK(t[k] == wave.s[in.srsrc * 4u + k]);
+        for (unsigned k = 0; k < 4; ++k)
+            CHECK(s[k] == wave.s[in.ssamp * 4u + k]);
+        ++reached;
+    }
+    CHECK(reached > 0);
+}
+
+bool refused(const std::string& text, const char* what) {
+    auto words = rdna_test::assemble(text, true);
+    REQUIRE(words);
+    auto prog = decode(*words);
+    REQUIRE(prog.has_value());
+    auto r = find_texture_bindings(*prog, 13);
+    REQUIRE_FALSE(r.has_value());
+    CHECK_MESSAGE(r.error().find(what) != std::string::npos, r.error());
+    return true;
+}
+
+const std::string kSample =
+    "image_sample v[0:3], v[2:3], s[24:31], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D\n";
+
+} // namespace
+
+TEST_CASE("rdna resource: descriptor expressions equal the interpreter's registers") {
+    if (!rdna_test::assemble("s_endpgm\n", true)) {
         MESSAGE("llvm-mc-19 not available: skipped");
         return;
     }
-    auto p = decode(*w);
-    REQUIRE(p.has_value());
-    auto b = find_texture_bindings(*p, 13);
-    REQUIRE_MESSAGE(b.has_value(), (b ? "" : b.error()));
-    REQUIRE(b->size() == 1);
-    const auto& t = (*b)[0];
-    CHECK(t.image.kind == DescriptorSource::Kind::table32);
-    CHECK(t.image.sgpr == 8);
-    CHECK(t.image.offset == 0x40);
-    CHECK(t.image.index_sgpr == -1);
-    CHECK(t.sampler.kind == DescriptorSource::Kind::table32);
-    CHECK(t.sampler.sgpr == 11);
-    CHECK(t.sampler.index_sgpr == 9);
-    CHECK(t.sampler.index_shift == 4);
-    const uint32_t sg[13] = {0, 0, 0, 0, 0, 0, 0, 0, 0x1000, 3, 0, 0x2000, 0};
-    CHECK(descriptor_address(t.image, sg) == 0x1040u);
-    CHECK(descriptor_address(t.sampler, sg) == 0x2000u + 3 * 16);
+    Guest guest;
+    // s8 / s11: 32-bit table addresses, s9: sampler index (user), s10: primitive mask.
+    std::vector<uint32_t> user(13, 0);
+    user[8] = static_cast<uint32_t>(Guest::kBase);
+    user[9] = 3;
+    user[11] = static_cast<uint32_t>(Guest::kBase + 0x800);
+    // user-SGPR index
+    check_against_interpreter(
+        "s_mov_b32 s10, s11\ns_mov_b32 s11, 0\ns_lshl_b32 s9, s9, 4\n"
+        "s_load_dwordx4 s[16:19], s[10:11], s9\ns_mov_b32 s9, 0\n"
+        "s_load_dwordx8 s[24:31], s[8:9], 0x40\n" + kSample + "s_endpgm\n",
+        user, guest, 1);
+    // index read from a constant buffer (V# at table + 0: base = table + 0x400, stride 16)
+    guest.words[0] = static_cast<uint32_t>(Guest::kBase + 0x400);
+    guest.words[1] = 16u << 16;
+    guest.words[2] = 8;
+    guest.words[(0x400 + 0x24) / 4] = 5; // the sampler index
+    guest.words[(0x400 + 0x28) / 4] = 2; // the image index
+    check_against_interpreter(
+        "s_mov_b32 s9, 0\ns_load_dwordx4 s[20:23], s[8:9], 0x0\n"
+        "s_buffer_load_dword s32, s[20:23], 0x24\ns_buffer_load_dword s33, s[20:23], 0x28\n"
+        "s_lshl_b32 s32, s32, 4\ns_lshl_b32 s33, s33, 5\n"
+        "s_mov_b32 s12, s11\ns_mov_b32 s13, 0\n"
+        "s_load_dwordx4 s[16:19], s[12:13], s32\ns_load_dwordx8 s[24:31], s[8:9], s33\n" +
+            kSample + "s_endpgm\n",
+        user, guest, 1);
+    // halves of a 16-dword load, a pointer loaded from memory, literals with s_bfm; two pairs
+    guest.words[0x300 / 4] = static_cast<uint32_t>(Guest::kBase + 0x600); // a table pointer
+    guest.words[0x304 / 4] = 0;
+    check_against_interpreter(
+        "s_mov_b32 s9, 0\ns_load_dwordx16 s[24:39], s[8:9], 0x40\n"
+        "s_load_dwordx2 s[40:41], s[8:9], 0x300\ns_load_dwordx4 s[16:19], s[40:41], 0x10\n" +
+            kSample +
+            "s_movk_i32 s48, 0x92\ns_bfm_b32 s49, 2, 22\ns_mov_b64 s[50:51], 0x14000000\n"
+            "image_sample v[4:7], v[2:3], s[32:39], s[48:51] dmask:0xf dim:SQ_RSRC_IMG_2D\n"
+            "s_endpgm\n",
+        user, guest, 2);
+    // control flow that does not change the descriptors; and a loop around the sample
+    check_against_interpreter(
+        "s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[8:9], 0x40\n"
+        "s_load_dwordx4 s[16:19], s[8:9], 0x20\ns_cmp_eq_u32 s10, 0\ns_cbranch_scc0 1\ns_nop 0\n" +
+            kSample + "s_endpgm\n",
+        user, guest, 1);
+    check_against_interpreter(
+        "s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[8:9], 0x40\n"
+        "s_load_dwordx4 s[16:19], s[8:9], 0x20\ns_mov_b32 s20, 2\n" +
+            kSample +
+            "s_sub_u32 s20, s20, 1\ns_cmp_lg_u32 s20, 0\ns_cbranch_scc1 -6\ns_endpgm\n",
+        user, guest, 1);
+}
 
-    // Negative: the T# SGPRs overwritten after the load, descriptors from a non-user SGPR, a
-    // branch before the sample.
-    auto refuse = [](const std::string& text, const char* what) {
-        auto words = rdna_test::assemble(text, true);
-        REQUIRE(words);
-        auto prog = decode(*words);
-        REQUIRE(prog.has_value());
-        auto r = find_texture_bindings(*prog, 13);
-        REQUIRE_FALSE(r.has_value());
-        CHECK_MESSAGE(r.error().find(what) != std::string::npos, r.error());
-    };
-    const std::string sample =
-        "image_sample v[0:3], v[2:3], s[24:31], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D\ns_endpgm\n";
-    refuse("s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[8:9], 0x0\ns_load_dwordx4 s[16:19], "
-           "s[8:9], 0x20\n"
-           "s_add_u32 s25, s25, 1\n" +
-               sample,
-           "not traceable");
-    refuse("s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[20:21], 0x0\ns_load_dwordx4 s[16:19], "
-           "s[8:9], 0x20\n" +
-               sample,
-           "not traceable");
-    refuse("s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[8:9], 0x0\ns_load_dwordx4 s[16:19], "
-           "s[8:9], 0x20\n"
-           "s_cbranch_scc0 1\ns_nop 0\n" +
-               sample,
-           "control flow");
+TEST_CASE("rdna resource: untraceable descriptors are refused") {
+    if (!rdna_test::assemble("s_endpgm\n", true)) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    const std::string loads =
+        "s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[8:9], 0x0\ns_load_dwordx4 s[16:19], "
+        "s[8:9], 0x20\n";
+    // overwritten by an instruction the expressions do not cover
+    CHECK(refused(loads + "s_cselect_b32 s25, 1, 2\n" + kSample + "s_endpgm\n", "not traceable"));
+    // a base that is not a user SGPR or a loaded value
+    CHECK(refused("s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[20:21], 0x0\ns_load_dwordx4 "
+                  "s[16:19], s[8:9], 0x20\n" + kSample + "s_endpgm\n",
+                  "T#"));
+    // from a vector register: per-lane, not computable by the CPU
+    CHECK(refused(loads + "v_readfirstlane_b32 s16, v4\n" + kSample + "s_endpgm\n", "S#"));
+    // two paths that give different descriptors
+    CHECK(refused(loads + "s_cmp_eq_u32 s10, 0\ns_cbranch_scc0 1\ns_mov_b32 s25, 7\n" + kSample +
+                      "s_endpgm\n",
+                  "not traceable"));
+}
+
+TEST_CASE("rdna resource: evaluate refuses bad node lists and failed reads") {
+    std::vector<ExprNode> nodes{{ExprNode::user, -1, -1, -1, -1, 20}};
+    const int32_t root[1] = {0};
+    uint32_t out[1] = {};
+    const std::vector<uint32_t> user(13, 0);
+    const ReadDword none = [](uint64_t, uint32_t*) { return false; };
+    CHECK_FALSE(evaluate(nodes, root, user, none, out)); // user SGPR out of range
+    nodes = {{ExprNode::add, 0, 0, -1, -1, 0}};
+    CHECK_FALSE(evaluate(nodes, root, user, none, out)); // operand not earlier
+    nodes = {{ExprNode::constant, -1, -1, -1, -1, 0x1000},
+             {ExprNode::constant, -1, -1, -1, -1, 0},
+             {ExprNode::load, 0, 1, 1, -1, 0}};
+    const int32_t load[1] = {2};
+    CHECK_FALSE(evaluate(nodes, load, user, none, out)); // unreadable memory
+    const int32_t bad[1] = {7};
+    CHECK_FALSE(evaluate(nodes, bad, user, none, out));
 }

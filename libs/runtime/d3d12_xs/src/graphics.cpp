@@ -895,7 +895,7 @@ void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format,
 static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     const auto& b = vkb::get();
     if (!b.graphics || (d.rect_list && (!b.geometry_shader || d.gs_params < 1 || d.gs_params > 8)) ||
-        d.ps_textures > 1)
+        d.ps_textures > kMaxTextures)
         return nullptr;
     Gpu* p = make(pipeline_kind);
     if (!p)
@@ -911,13 +911,14 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     layout.pPushConstantRanges = &push;
     VkResult r = VK_SUCCESS;
     p->desc.textured = d.ps_textures;
-    if (d.ps_textures) { // the translator's bindings: set 0, image 0, sampler 1
-        VkDescriptorSetLayoutBinding bindings[] = {
-            {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    if (d.ps_textures) { // the translator's bindings: set 0, pair i at 2 i (image), 2 i + 1 (sampler)
+        VkDescriptorSetLayoutBinding bindings[2 * kMaxTextures]{};
+        for (uint32_t i = 0; i < 2 * d.ps_textures; ++i)
+            bindings[i] = {i, (i & 1) ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                           1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo sl{};
         sl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        sl.bindingCount = 2;
+        sl.bindingCount = 2 * d.ps_textures;
         sl.pBindings = bindings;
         r = b.create_descriptor_set_layout(b.device, &sl, nullptr, &p->set_layout);
         layout.setLayoutCount = 1;
@@ -1082,38 +1083,35 @@ static VkSampler sampler_for(const SamplerState& s) {
     return found;
 }
 
-// The descriptor set of a textured draw, with everything it refers to held by the recording. For
-// guest texels: a new image filled by a copy from the imported guest buffer, recorded here (before
-// the render pass), so the data read is what the memory holds when the list executes. For a render
-// target resource: a view of its image (GENERAL layout). Null on failure.
-static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDraw& d) {
+// One texture of a draw, held by the recording. For guest texels: a new image filled by a copy
+// from the imported guest buffer, recorded here (before the render pass), so the data read is what
+// the memory holds when the list executes. For a render target resource: a view of its image
+// (GENERAL layout). Null on failure; the returned object stays alive with the recording.
+static Gpu* texture_image(CommandList* l, const RdnaDraw::Texture& t) {
     const auto& b = vkb::get();
-    const VkSampler sampler = sampler_for(d.sampler);
-    if (!sampler)
-        return VK_NULL_HANDLE;
     Gpu* image = make(image_kind);
     if (!image)
-        return VK_NULL_HANDLE;
-    image->image_desc = {sizeof(XrgImageDesc), d.texture.width, d.texture.height, d.texture.format,
+        return nullptr;
+    image->image_desc = {sizeof(XrgImageDesc), t.view.width, t.view.height, t.view.format,
                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     VkResult r = VK_SUCCESS;
-    if (d.texture_image) {
+    if (t.image) {
         image->borrowed = true;
-        image->image = reinterpret_cast<VkImage>(d.texture_image);
-        auto* o = static_cast<Object*>(d.texture_owner);
+        image->image = reinterpret_cast<VkImage>(t.image);
+        auto* o = static_cast<Object*>(t.owner);
         reinterpret_cast<uint32_t (*)(Object*)>(o->vtable[1])(o);
         image->root = o;
     } else {
         VkImageCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ci.imageType = VK_IMAGE_TYPE_2D;
-        ci.format = static_cast<VkFormat>(d.texture.format);
-        ci.extent = {d.texture.width, d.texture.height, 1};
+        ci.format = static_cast<VkFormat>(t.view.format);
+        ci.extent = {t.view.width, t.view.height, 1};
         ci.mipLevels = ci.arrayLayers = 1;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.usage = image->image_desc.usage;
-        r = d.texture.width <= b.max_image_dimension_2d && d.texture.height <= b.max_image_dimension_2d
+        r = t.view.width <= b.max_image_dimension_2d && t.view.height <= b.max_image_dimension_2d
                 ? b.create_image(b.device, &ci, nullptr, &image->image)
                 : VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (r == VK_SUCCESS) {
@@ -1133,36 +1131,19 @@ static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDra
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = image->image;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = static_cast<VkFormat>(d.texture.format);
-        vi.components = {static_cast<VkComponentSwizzle>(d.texture.swizzle[0]),
-                         static_cast<VkComponentSwizzle>(d.texture.swizzle[1]),
-                         static_cast<VkComponentSwizzle>(d.texture.swizzle[2]),
-                         static_cast<VkComponentSwizzle>(d.texture.swizzle[3])};
+        vi.format = static_cast<VkFormat>(t.view.format);
+        vi.components = {static_cast<VkComponentSwizzle>(t.view.swizzle[0]),
+                         static_cast<VkComponentSwizzle>(t.view.swizzle[1]),
+                         static_cast<VkComponentSwizzle>(t.view.swizzle[2]),
+                         static_cast<VkComponentSwizzle>(t.view.swizzle[3])};
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         r = b.create_image_view(b.device, &vi, nullptr, &image->view);
     }
-    Gpu* pool = r == VK_SUCCESS ? make(pool_kind) : nullptr;
-    VkDescriptorSet set{};
-    if (pool) {
-        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
-                                        {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
-        VkDescriptorPoolCreateInfo ci{};
-        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        ci.maxSets = 1;
-        ci.poolSizeCount = 2;
-        ci.pPoolSizes = sizes;
-        r = b.create_descriptor_pool(b.device, &ci, nullptr, &pool->pool);
-        if (r == VK_SUCCESS) {
-            VkDescriptorSetAllocateInfo ai{};
-            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            ai.descriptorPool = pool->pool;
-            ai.descriptorSetCount = 1;
-            ai.pSetLayouts = &pipeline->set_layout;
-            r = b.allocate_descriptor_sets(b.device, &ai, &set);
-        }
-    }
-    const bool held = r == VK_SUCCESS && pool && hold(l, image) && hold(l, pool);
-    if (held && !d.texture_image) {
+    const bool held = r == VK_SUCCESS && hold(l, image);
+    release(image); // the recording holds it now
+    if (!held)
+        return nullptr;
+    if (!t.image) {
         VkImageMemoryBarrier ib{};
         ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1178,10 +1159,10 @@ static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDra
         b.cmd_pipeline_barrier(l->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 1, &ib);
         VkBufferImageCopy copy{};
-        copy.bufferOffset = d.texture_offset;
+        copy.bufferOffset = t.offset;
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {d.texture.width, d.texture.height, 1};
-        b.cmd_copy_buffer_to_image(l->cb, reinterpret_cast<VkBuffer>(d.texture_buffer), image->image,
+        copy.imageExtent = {t.view.width, t.view.height, 1};
+        b.cmd_copy_buffer_to_image(l->cb, reinterpret_cast<VkBuffer>(t.buffer), image->image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1191,31 +1172,57 @@ static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDra
                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                &ib);
     }
-    if (held) {
-        VkDescriptorImageInfo ii{};
-        ii.imageView = image->view;
-        ii.imageLayout = d.texture_image ? VK_IMAGE_LAYOUT_GENERAL
-                                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        VkDescriptorImageInfo si{};
-        si.sampler = sampler;
-        VkWriteDescriptorSet writes[2]{};
-        for (uint32_t i = 0; i < 2; ++i) {
-            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = set;
-            writes[i].dstBinding = i;
-            writes[i].descriptorCount = 1;
-        }
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        writes[0].pImageInfo = &ii;
-        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-        writes[1].pImageInfo = &si;
-        b.update_descriptor_sets(b.device, 2, writes, 0, nullptr);
+    return image;
+}
+
+// The descriptor set of a textured draw, with everything it refers to held by the recording.
+static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDraw& d) {
+    const auto& b = vkb::get();
+    VkDescriptorImageInfo infos[2 * kMaxTextures]{};
+    for (uint32_t i = 0; i < d.ps_textures; ++i) {
+        infos[2 * i + 1].sampler = sampler_for(d.textures[i].sampler);
+        Gpu* image = infos[2 * i + 1].sampler ? texture_image(l, d.textures[i]) : nullptr;
+        if (!image)
+            return VK_NULL_HANDLE;
+        infos[2 * i].imageView = image->view;
+        infos[2 * i].imageLayout = d.textures[i].image ? VK_IMAGE_LAYOUT_GENERAL
+                                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
-    // The recording holds its own references now; these drop the creation references.
-    release(image);
-    if (pool)
-        release(pool);
-    return held ? set : VK_NULL_HANDLE;
+    Gpu* pool = make(pool_kind);
+    if (!pool)
+        return VK_NULL_HANDLE;
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, d.ps_textures},
+                                    {VK_DESCRIPTOR_TYPE_SAMPLER, d.ps_textures}};
+    VkDescriptorPoolCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ci.maxSets = 1;
+    ci.poolSizeCount = 2;
+    ci.pPoolSizes = sizes;
+    VkDescriptorSet set{};
+    VkResult r = b.create_descriptor_pool(b.device, &ci, nullptr, &pool->pool);
+    if (r == VK_SUCCESS) {
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool->pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &pipeline->set_layout;
+        r = b.allocate_descriptor_sets(b.device, &ai, &set);
+    }
+    const bool held = r == VK_SUCCESS && hold(l, pool);
+    release(pool);
+    if (!held)
+        return VK_NULL_HANDLE;
+    VkWriteDescriptorSet writes[2 * kMaxTextures]{};
+    for (uint32_t i = 0; i < 2 * d.ps_textures; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = (i & 1) ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[i].pImageInfo = &infos[i];
+    }
+    b.update_descriptor_sets(b.device, 2 * d.ps_textures, writes, 0, nullptr);
+    return set;
 }
 
 static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const RdnaDraw& d,

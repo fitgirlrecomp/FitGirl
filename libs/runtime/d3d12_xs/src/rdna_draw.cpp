@@ -211,33 +211,63 @@ void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
         Line().str("d3d12_xs.dll: RDNA draw refused: ").str(why).kv("a", a).kv("b", b).emit();
 }
 
-// The dwords of a descriptor the stage reads from `ref`, given its user SGPRs. Read at record
-// time (LIMITATION: D3D12 lets descriptors in a table change until execution).
-bool read_descriptor(CommandList* l, const DescriptorRef& ref, const uint32_t* user, uint32_t* out,
-                     uint32_t dwords) {
+// Guest dword for the descriptor evaluator: the memory is imported (held by the recording) so the
+// evaluator reads only what a shader could reach.
+int read_guest_dword(void* context, uint64_t address, uint32_t* out) {
+    auto* l = static_cast<CommandList*>(context);
+    return va_import_guest(address, 4, l->ownership) && read_guest(address, out, 4) ? 1 : 0;
+}
+
+// References on the render-target resources a draw samples, dropped after it is recorded.
+struct Sampled {
+    void* resource[kMaxTextures] = {};
+    ~Sampled() {
+        for (void* r : resource)
+            if (r != nullptr) {
+                auto* o = static_cast<Object*>(r);
+                reinterpret_cast<uint32_t (*)(Object*)>(o->vtable[2])(o);
+            }
+    }
+};
+
+// Resolves texture pair `i` of the pixel stage into `out`; the reason when it cannot, else null.
+// Descriptors are evaluated at record time (LIMITATION: see the submit check in recording).
+const char* resolve_texture(CommandList* l, const FinalStages& st, uint32_t i, const uint32_t* user,
+                            VkImage target, RdnaDraw::Texture& out, void** held, char* why,
+                            uint32_t why_bytes) {
     constexpr uint32_t kUser = 13; // user SGPRs the draw provides
-    if (ref.dwords != dwords || dwords > 8)
-        return false;
-    if (ref.kind == 3) {
-        __builtin_memcpy(out, ref.literal, 4 * dwords);
-        return true;
+    uint32_t t_sharp[8] = {}, s_sharp[4] = {};
+    const TextureRef& ref = st.ps_texture_refs[i];
+    if (!evaluate_descriptor(st.ps_nodes, st.ps_node_count, ref.image, 8, user, kUser,
+                             &read_guest_dword, l, t_sharp) ||
+        !evaluate_descriptor(st.ps_nodes, st.ps_node_count, ref.sampler, 4, user, kUser,
+                             &read_guest_dword, l, s_sharp))
+        return "T# / S# cannot be evaluated from the user SGPRs and memory";
+    if (!describe_texture(t_sharp, &out.view, why, why_bytes))
+        return why[0] != 0 ? why : "T# refused";
+    if (!describe_sampler(s_sharp, &out.sampler, why, why_bytes))
+        return why[0] != 0 ? why : "S# refused";
+    ImageRef source{};
+    *held = resource_rendered_at(out.view.address, &source);
+    if (*held != nullptr) {
+        if (source.image == target)
+            return "the draw samples its own render target";
+        if (source.width != out.view.width || source.height != out.view.height ||
+            static_cast<uint32_t>(source.format) != out.view.format)
+            return "T# does not match the render target at its address";
+        out.image = reinterpret_cast<uint64_t>(source.image);
+        out.owner = *held;
+        return nullptr;
     }
-    if (ref.kind == 0) {
-        if (ref.sgpr + dwords > kUser)
-            return false;
-        __builtin_memcpy(out, user + ref.sgpr, 4 * dwords);
-        return true;
-    }
-    if ((ref.kind != 1 && ref.kind != 2) || ref.sgpr + (ref.kind == 2 ? 2 : 1) > kUser ||
-        ref.index_sgpr >= static_cast<int32_t>(kUser) || ref.index_shift > 31)
-        return false;
-    uint64_t address = user[ref.sgpr];
-    if (ref.kind == 2)
-        address |= uint64_t{user[ref.sgpr + 1]} << 32;
-    address += ref.offset;
-    if (ref.index_sgpr >= 0)
-        address += uint64_t{user[ref.index_sgpr]} << ref.index_shift;
-    return va_import_guest(address, 4 * dwords, l->ownership) && read_guest(address, out, 4 * dwords);
+    const uint64_t bytes = uint64_t{out.view.width} * out.view.height * out.view.texel_bytes;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    uint64_t offset = 0;
+    if (!va_import_guest(out.view.address, bytes, l->ownership) ||
+        !va_to_buffer(out.view.address, bytes, &buffer, &offset, l->ownership) || (offset & 3) != 0)
+        return "texel memory is not importable";
+    out.buffer = reinterpret_cast<uint64_t>(buffer);
+    out.offset = offset;
+    return nullptr;
 }
 
 // DrawInstanced on a final RDNA2 graphics pipeline. The shader ABI is the one decoded from the
@@ -275,8 +305,8 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     FinalStages st{};
     if (!final_pipeline_stages(s->pso, &st))
         return refuse("a stage did not translate");
-    if (st.ps_textures > 1)
-        return refuse("pixel shader samples more than one (T#, S#) pair", st.ps_textures);
+    if (st.ps_textures > kMaxTextures)
+        return refuse("pixel shader samples too many (T#, S#) pairs", st.ps_textures);
     if (st.ps_flat != 0)
         return refuse("flat attributes with the rect list emulation");
     const bool rect = s->topology == 0x11;
@@ -371,47 +401,13 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     push[1] = static_cast<uint32_t>(vs_table >> 32);
     push[2] = 0;
     push[16 + 8] = static_cast<uint32_t>(table_va);
-    // The held reference of a sampled render target, dropped after the draw is recorded.
-    struct Held {
-        void* resource = nullptr;
-        ~Held() {
-            if (resource != nullptr) {
-                auto* o = static_cast<Object*>(resource);
-                reinterpret_cast<uint32_t (*)(Object*)>(o->vtable[2])(o);
-            }
-        }
-    } sampled;
-    if (st.ps_textures == 1) {
-        const uint32_t* user = push + 16; // the pixel stage's user SGPRs
-        uint32_t t_sharp[8] = {}, s_sharp[4] = {};
-        if (!read_descriptor(l, st.ps_texture.image, user, t_sharp, 8) ||
-            !read_descriptor(l, st.ps_texture.sampler, user, s_sharp, 4))
-            return refuse("T# / S# not readable from the user SGPRs");
+    Sampled sampled;
+    for (uint32_t i = 0; i < st.ps_textures; ++i) {
         char why[96] = {};
-        if (!describe_texture(t_sharp, &d.texture, why, sizeof why))
-            return refuse(why[0] != 0 ? why : "T# refused", t_sharp[1], t_sharp[3]);
-        if (!describe_sampler(s_sharp, &d.sampler, why, sizeof why))
-            return refuse(why[0] != 0 ? why : "S# refused", s_sharp[0], s_sharp[2]);
-        ImageRef source{};
-        sampled.resource = resource_rendered_at(d.texture.address, &source);
-        if (sampled.resource != nullptr) {
-            if (source.image == img.image)
-                return refuse("the draw samples its own render target");
-            if (source.width != d.texture.width || source.height != d.texture.height ||
-                static_cast<uint32_t>(source.format) != d.texture.format)
-                return refuse("T# does not match the render target at its address", d.texture.width, d.texture.height);
-            d.texture_image = reinterpret_cast<uint64_t>(source.image);
-            d.texture_owner = sampled.resource;
-        } else {
-            const uint64_t bytes = uint64_t{d.texture.width} * d.texture.height * d.texture.texel_bytes;
-            VkBuffer buffer = VK_NULL_HANDLE;
-            uint64_t offset = 0;
-            if (!va_import_guest(d.texture.address, bytes, l->ownership) ||
-                !va_to_buffer(d.texture.address, bytes, &buffer, &offset, l->ownership) || (offset & 3) != 0)
-                return refuse("texel memory is not importable", d.texture.address, bytes);
-            d.texture_buffer = reinterpret_cast<uint64_t>(buffer);
-            d.texture_offset = offset;
-        }
+        const char* reason = resolve_texture(l, st, i, push + 16, img.image, d.textures[i],
+                                             &sampled.resource[i], why, sizeof why);
+        if (reason != nullptr)
+            return refuse(reason, i, st.ps_textures);
     }
     d.vertex_count = count;
     d.instances = instances;

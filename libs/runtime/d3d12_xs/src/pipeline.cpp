@@ -89,22 +89,17 @@ struct XshRdnaOptions {
     uint32_t local_id_vgprs;
     uint32_t va_table_spec_id;
 };
-struct XshRdnaSource {
-    uint32_t kind, sgpr, offset;
-    int32_t index_sgpr;
-    uint32_t index_shift, dwords;
-    uint32_t literal[8];
-};
-struct XshRdnaTexture {
-    XshRdnaSource image, sampler;
-};
 struct XshRdnaResult {
     XshResult base;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words,
         texture_count;
-    const XshRdnaTexture* textures;
+    const TextureRef* textures;
+    uint32_t node_count;
+    const ExprNode* nodes;
 };
 struct Xshader {
+    uint32_t (*evaluate)(const ExprNode*, uint32_t, const int32_t*, uint32_t, const uint32_t*,
+                         uint32_t, ReadDwordFn, void*, uint32_t*);
     uint32_t (*describe_texture)(const uint32_t*, TextureView*, char*, size_t);
     uint32_t (*describe_sampler)(const uint32_t*, SamplerState*, char*, size_t);
     XshRdnaResult* (*translate_rdna)(const void*, uint64_t, const XshRdnaOptions*);
@@ -136,6 +131,8 @@ const Xshader* xshader() {
                     GetProcAddress(dll, "xsh_translate_with"));
         }
         if (dll != nullptr) {
+            api.evaluate =
+                reinterpret_cast<decltype(api.evaluate)>(GetProcAddress(dll, "xsh_rdna_evaluate"));
             api.describe_texture = reinterpret_cast<decltype(api.describe_texture)>(
                 GetProcAddress(dll, "xsh_describe_texture"));
             api.describe_sampler = reinterpret_cast<decltype(api.describe_sampler)>(
@@ -151,8 +148,8 @@ const Xshader* xshader() {
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? (api.abi_version() >= 5 && api.translate_rdna != nullptr
-                          ? "xshader.dll (ABI 5, RDNA2 stages available) loaded"
+            .str(ok ? (api.abi_version() >= 7 && api.translate_rdna != nullptr
+                          ? "xshader.dll (ABI 7, RDNA2 stages available) loaded"
                           : "xshader.dll (ABI 2) loaded")
                     : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
             .emit();
@@ -567,7 +564,9 @@ struct RdnaStage {
     uint64_t word_count;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words;
     uint32_t texture_count;
-    TextureRef texture; // the first
+    TextureRef textures[kMaxTextures];
+    ExprNode* nodes; // HeapAlloc'd
+    uint32_t node_count;
 };
 constexpr uint32_t kIsaBlobs = 2 + 2 * kIsaMaxStages; // a, b, then {code, meta} per stage
 struct IsaPipeline {
@@ -592,9 +591,12 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
         for (uint32_t i = 0; i < kIsaBlobs; ++i)
             if (p->blob[i] != nullptr)
                 HeapFree(GetProcessHeap(), 0, p->blob[i]);
-        for (auto& s : p->stage)
+        for (auto& s : p->stage) {
             if (s.words != nullptr)
                 HeapFree(GetProcessHeap(), 0, s.words);
+            if (s.nodes != nullptr)
+                HeapFree(GetProcessHeap(), 0, s.nodes);
+        }
         graphics_release_pipeline(p->gpu_cache[0]);
         graphics_release_pipeline(p->gpu_cache[1]);
         if (p->root_signature) {
@@ -622,7 +624,7 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         return s.state == 1;
     }
     const Xshader* x = xshader();
-    if (x == nullptr || x->translate_rdna == nullptr || k >= p->stages) {
+    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 7 || k >= p->stages) {
         s.state = 2;
         return false;
     }
@@ -664,9 +666,17 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         s.kills = r->kills;
         s.push_words = r->push_words;
         s.texture_count = r->texture_count;
-        static_assert(sizeof(TextureRef) == sizeof(XshRdnaTexture));
-        if (r->texture_count != 0)
-            __builtin_memcpy(&s.texture, r->textures, sizeof s.texture);
+        if (r->texture_count > kMaxTextures || r->node_count > 4096) {
+            s.texture_count = kMaxTextures + 1; // refused at draw time
+        } else if (r->texture_count != 0) {
+            __builtin_memcpy(s.textures, r->textures, r->texture_count * sizeof(TextureRef));
+            s.nodes = static_cast<ExprNode*>(
+                HeapAlloc(GetProcessHeap(), 0, r->node_count * sizeof(ExprNode)));
+            if (s.nodes != nullptr) {
+                __builtin_memcpy(s.nodes, r->nodes, r->node_count * sizeof(ExprNode));
+                s.node_count = r->node_count;
+            }
+        }
     }
     if (message_bytes != 0) {
         uint32_t i = 0;
@@ -973,6 +983,13 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
     }
 }
 
+bool evaluate_descriptor(const ExprNode* nodes, uint32_t node_count, const int32_t* roots,
+                         uint32_t root_count, const uint32_t* user, uint32_t user_count,
+                         ReadDwordFn read, void* context, uint32_t* out) {
+    const Xshader* x = xshader();
+    return x != nullptr && x->evaluate != nullptr && nodes != nullptr &&
+           x->evaluate(nodes, node_count, roots, root_count, user, user_count, read, context, out) == 0;
+}
 bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes) {
     const Xshader* x = xshader();
     return x != nullptr && x->describe_texture != nullptr &&
@@ -1041,7 +1058,9 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->ps = b->stage[0].words;
     out->ps_bytes = b->stage[0].word_count * 4;
     out->ps_textures = b->stage[0].texture_count;
-    out->ps_texture = b->stage[0].texture;
+    out->ps_texture_refs = b->stage[0].textures;
+    out->ps_nodes = b->stage[0].nodes;
+    out->ps_node_count = b->stage[0].node_count;
     out->ps_smooth = b->stage[0].smooth;
     out->ps_flat = b->stage[0].flat;
     out->vs = b->stage[1].words;

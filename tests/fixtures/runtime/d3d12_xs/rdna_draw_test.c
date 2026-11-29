@@ -226,6 +226,45 @@ static int texture_matches(probe_fn probe, void* res, const unsigned* texels, in
     return 1;
 }
 
+/* The two-texture shader: image[i] sampled with sampler s, times the second texture (point), times
+ * the constant color. */
+static int multi_matches(probe_fn probe, void* res, const unsigned* a, int a_linear, const unsigned* b) {
+    unsigned px[8], xy[16];
+    const unsigned pts[8][2] = {{0, 0}, {31, 31}, {9, 9}, {13, 17}, {22, 10}, {10, 22}, {18, 18}, {23, 23}};
+    for (int i = 0; i < 8; ++i) { xy[2 * i] = pts[i][0]; xy[2 * i + 1] = pts[i][1]; }
+    if (probe(res, xy, 8, px)) return 0;
+    for (int i = 2; i < 8; ++i) {
+        const float u = ((float)pts[i][0] + 0.5f - 8) / 16, v = ((float)pts[i][1] + 0.5f - 8) / 16;
+        float ca[4] = {0, 0, 0, 0}, cb_[4];
+        if (!a_linear) {
+            channels(a[(int)(v * 4) * 4 + (int)(u * 4)], ca, 0);
+        } else {
+            const float tx = u * 4 - 0.5f, ty = v * 4 - 0.5f;
+            const int x0 = (int)(tx + 4) - 4, y0 = (int)(ty + 4) - 4;
+            const float fx = tx - (float)x0, fy = ty - (float)y0;
+            for (int k = 0; k < 4; ++k) {
+                const int x = x0 + (k & 1), y = y0 + (k >> 1);
+                const int cx = x < 0 ? 0 : x > 3 ? 3 : x, cy = y < 0 ? 0 : y > 3 ? 3 : y;
+                float c[4];
+                channels(a[cy * 4 + cx], c, 0);
+                for (int n = 0; n < 4; ++n) ca[n] += c[n] * ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fy : 1 - fy);
+            }
+        }
+        channels(b[(int)(v * 4) * 4 + (int)(u * 4)], cb_, 0);
+        float m[4];
+        for (int n = 0; n < 4; ++n) m[n] = ca[n] * cb_[n];
+        const unsigned want = shade(m);
+        for (int c = 0; c < 4; ++c) {
+            const int d = (int)((px[i] >> (8 * c)) & 255) - (int)((want >> (8 * c)) & 255);
+            if (d > 2 || d < -2) {
+                put("multi pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
+                return 0;
+            }
+        }
+    }
+    return px[0] == 0xffff0000u; /* outside: the clear color */
+}
+
 void start(void) {
     void* dll = LoadLibraryW(L"d3d12_xs.dll");
     create_fn create = dll ? (create_fn)GetProcAddress(dll, "D3D12XboxCreateDevice") : 0;
@@ -388,6 +427,51 @@ void start(void) {
     pass &= check("texel written between Close and Execute", run(&t, tex), 1);
     pass &= check("texels are read when the list executes", texture_matches(probe, rt, ref, 0, 0, 0xffff0000), 1);
     t.late_texel = 0;
+
+    /* Two textures, the first chosen at run time by indices in the constant buffer. */
+    {
+        d[5] = (unsigned long long)rdna_multi_ps;
+        d[6] = sizeof rdna_multi_ps;
+        object *isa_m = 0, *multi = 0;
+        pass &= check("two-texture pipeline", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa_m) == 0 && isa_m &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_m, 1, state, final_iid, (void**)&multi) == 0 && multi, 1);
+        if (!multi) finish(0, 0);
+        unsigned images[3][16], second[16];
+        for (unsigned k = 0; k < 3; ++k) {
+            unsigned* at = (unsigned*)(mem + 0x3400 + 0x100 * k);
+            for (unsigned i = 0; i < 16; ++i)
+                images[k][i] = at[i] = (255u << 24) | (((60 * k + 11 * i) & 255) << 16) | (((200 - 9 * i) & 255) << 8) | ((90 + 40 * k + 3 * i) & 255);
+            t_sharp(table + 0x100 / 4 + 8 * k, (unsigned long long)at, 4, 4, SEL_RGBA);
+        }
+        unsigned* second_at = (unsigned*)(mem + 0x3800);
+        for (unsigned i = 0; i < 16; ++i)
+            second[i] = second_at[i] = (255u << 24) | ((255 - 7 * i) << 16) | ((128 + 5 * i) << 8) | (255 - 11 * i);
+        t_sharp(table + 0x40 / 4, (unsigned long long)second_at, 4, 4, SEL_RGBA);
+        s_sharp(table + 0x200 / 4, 0);
+        s_sharp(table + 0x200 / 4 + 4, 1);
+        unsigned* index = (unsigned*)cb + 12;
+        job mj = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+        index[0] = 0; index[1] = 0;
+        pass &= check("two textures: draw executes", run(&mj, multi), 1);
+        pass &= check("image 0, point sampler, times the second texture", multi_matches(probe, rt, images[0], 0, second), 1);
+        index[1] = 2;
+        pass &= check("image index 2: draw executes", run(&mj, multi), 1);
+        pass &= check("the image index in the constant buffer selects the texture", multi_matches(probe, rt, images[2], 0, second), 1);
+        pass &= check("control: the previous image no longer matches", !multi_matches(probe, rt, images[0], 0, second), 1);
+        index[0] = 1; index[1] = 1;
+        pass &= check("sampler index 1: draw executes", run(&mj, multi), 1);
+        pass &= check("the sampler index selects the linear sampler", multi_matches(probe, rt, images[1], 1, second), 1);
+        job bad_index = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
+        index[0] = 0; index[1] = 6; /* an empty table entry */
+        pass &= check("empty descriptor: list executes", run(&bad_index, multi), 1);
+        probe(rt, xy, 8, px);
+        pass &= check("empty descriptor: draw refused", near_(px[6], 0xff00ff00), 1);
+        index[0] = 0; index[1] = 0;
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
+        d[5] = (unsigned long long)rdna_tex_ps;
+        d[6] = sizeof rdna_tex_ps;
+    }
 
     /* Refusals: the draw is dropped and the clear color stays. */
     job bad = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};

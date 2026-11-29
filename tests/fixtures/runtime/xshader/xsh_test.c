@@ -50,7 +50,7 @@ void start(void) {
     free_fn release = (free_fn)GetProcAddress(dll, "xsh_result_free");
     pass &= ok("x1 exports present", version && translate && release);
     if (!(version && translate && release)) finish(1, 0);
-    pass &= ok("x2 ABI version 6 (5 plus the descriptor decoders)", version() == 6);
+    pass &= ok("x2 ABI version 7 (descriptor expressions)", version() == 7);
     translate_with_fn translate_with = (translate_with_fn)GetProcAddress(dll, "xsh_translate_with");
     pass &= ok("x2 xsh_translate_with exported", translate_with != 0);
     xsh_result* r = translate(0, 0);
@@ -76,6 +76,8 @@ void start(void) {
         unsigned stage, params, position, smooth, flat, colors, depth, kills, push_words,
             texture_count;
         const void* textures;
+        unsigned node_count;
+        const void* nodes;
     } rdna_result;
     typedef rdna_result* (*rdna_fn)(const void*, unsigned long long, const rdna_options*);
     typedef void (*rdna_free_fn)(rdna_result*);

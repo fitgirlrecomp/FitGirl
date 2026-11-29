@@ -203,19 +203,10 @@ int main(int argc, char** argv) {
                 "colors 0x%x kill %d)\n",
                 vs.size(), vt->io.params, ps.size(), ft->io.smooth, ft->io.flat, ft->io.colors,
                 ft->io.kills);
-    for (const auto& t : ft->io.textures) {
-        auto show = [](const shader::rdna::DescriptorSource& d) {
-            return (d.kind == shader::rdna::DescriptorSource::Kind::user_sgprs ? "user SGPRs from s"
-                    : d.kind == shader::rdna::DescriptorSource::Kind::literal  ? "literal (s"
-                    : d.kind == shader::rdna::DescriptorSource::Kind::table32  ? "table32 at s"
-                                                                               : "table64 at s") +
-                   std::to_string(d.sgpr) + " + " + std::to_string(d.offset) +
-                   (d.index_sgpr >= 0 ? " + (s" + std::to_string(d.index_sgpr) + " << " +
-                                            std::to_string(d.index_shift) + ")"
-                                      : std::string());
-        };
-        std::printf("texture: T# %s; S# %s\n", show(t.image).c_str(), show(t.sampler).c_str());
-    }
+    std::printf("texture pairs: %zu (%zu expression nodes)\n", ft->io.textures.size(),
+                ft->io.nodes.size());
+    if (ft->io.textures.size() > 1)
+        die(1, "this test binds one texture pair");
     if (ft->io.textures.empty() != texture.empty())
         die(1, texture.empty() ? "the PS samples a texture: give --texture"
                                : "--texture given but the PS samples none");
@@ -439,20 +430,16 @@ int main(int argc, char** argv) {
     shader::rdna::TextureView tv{};
     if (!ft->io.textures.empty()) {
         const std::span<const uint32_t> ps_sgprs(push + kPsPush, fo.user_sgprs);
-        auto read_desc = [&](const shader::rdna::DescriptorSource& src, uint32_t* out) {
-            if (src.kind == shader::rdna::DescriptorSource::Kind::literal) {
-                std::memcpy(out, src.literal, 4 * src.dwords);
-            } else if (auto a = shader::rdna::descriptor_address(src, ps_sgprs)) {
-                if (*a < address || *a + 4 * src.dwords > address + kBytes)
-                    die(1, "descriptor address outside the buffer");
-                std::memcpy(out, &init[(*a - address) / 4], 4 * src.dwords);
-            } else {
-                std::memcpy(out, &ps_sgprs[src.sgpr], 4 * src.dwords);
-            }
+        const shader::rdna::ReadDword read = [&](uint64_t a, uint32_t* out) {
+            if (a < address || a + 4 > address + kBytes)
+                return false;
+            *out = init[(a - address) / 4];
+            return true;
         };
         uint32_t tsharp[8] = {}, ssharp[4] = {};
-        read_desc(ft->io.textures[0].image, tsharp);
-        read_desc(ft->io.textures[0].sampler, ssharp);
+        if (!shader::rdna::evaluate(ft->io.nodes, ft->io.textures[0].image, ps_sgprs, read, tsharp) ||
+            !shader::rdna::evaluate(ft->io.nodes, ft->io.textures[0].sampler, ps_sgprs, read, ssharp))
+            die(1, "the descriptor expressions cannot be evaluated");
         auto d = shader::rdna::describe_texture(std::span<const uint32_t, 8>(tsharp));
         if (!d)
             die(1, "texture refused: " + d.error());
