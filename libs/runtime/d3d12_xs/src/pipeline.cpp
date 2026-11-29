@@ -105,6 +105,8 @@ struct XshRdnaResult {
     const XshRdnaTexture* textures;
 };
 struct Xshader {
+    uint32_t (*describe_texture)(const uint32_t*, TextureView*, char*, size_t);
+    uint32_t (*describe_sampler)(const uint32_t*, SamplerState*, char*, size_t);
     XshRdnaResult* (*translate_rdna)(const void*, uint64_t, const XshRdnaOptions*);
     void (*release_rdna)(XshRdnaResult*);
     uint32_t (*abi_version)();
@@ -134,6 +136,10 @@ const Xshader* xshader() {
                     GetProcAddress(dll, "xsh_translate_with"));
         }
         if (dll != nullptr) {
+            api.describe_texture = reinterpret_cast<decltype(api.describe_texture)>(
+                GetProcAddress(dll, "xsh_describe_texture"));
+            api.describe_sampler = reinterpret_cast<decltype(api.describe_sampler)>(
+                GetProcAddress(dll, "xsh_describe_sampler"));
             api.translate_rdna = reinterpret_cast<XshRdnaResult* (*)(
                 const void*, uint64_t, const XshRdnaOptions*)>(
                 GetProcAddress(dll, "xsh_translate_rdna"));
@@ -561,6 +567,7 @@ struct RdnaStage {
     uint64_t word_count;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words;
     uint32_t texture_count;
+    TextureRef texture; // the first
 };
 constexpr uint32_t kIsaBlobs = 2 + 2 * kIsaMaxStages; // a, b, then {code, meta} per stage
 struct IsaPipeline {
@@ -657,6 +664,9 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         s.kills = r->kills;
         s.push_words = r->push_words;
         s.texture_count = r->texture_count;
+        static_assert(sizeof(TextureRef) == sizeof(XshRdnaTexture));
+        if (r->texture_count != 0)
+            __builtin_memcpy(&s.texture, r->textures, sizeof s.texture);
     }
     if (message_bytes != 0) {
         uint32_t i = 0;
@@ -963,6 +973,17 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
     }
 }
 
+bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes) {
+    const Xshader* x = xshader();
+    return x != nullptr && x->describe_texture != nullptr &&
+           x->describe_texture(t_sharp, out, message, bytes) == 0;
+}
+bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes) {
+    const Xshader* x = xshader();
+    return x != nullptr && x->describe_sampler != nullptr &&
+           x->describe_sampler(s_sharp, out, message, bytes) == 0;
+}
+
 bool final_pipeline_stages(const void* pso, FinalStages* out) {
     if (!is_final_graphics_pipeline(pso))
         return false;
@@ -990,6 +1011,7 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->ps = b->stage[0].words;
     out->ps_bytes = b->stage[0].word_count * 4;
     out->ps_textures = b->stage[0].texture_count;
+    out->ps_texture = b->stage[0].texture;
     out->ps_smooth = b->stage[0].smooth;
     out->ps_flat = b->stage[0].flat;
     out->vs = b->stage[1].words;

@@ -895,7 +895,7 @@ void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format,
 static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     const auto& b = vkb::get();
     if (!b.graphics || (d.rect_list && (!b.geometry_shader || d.gs_params < 1 || d.gs_params > 8)) ||
-        d.ps_textures != 0)
+        d.ps_textures > 1)
         return nullptr;
     Gpu* p = make(pipeline_kind);
     if (!p)
@@ -909,7 +909,22 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layout.pushConstantRangeCount = 1;
     layout.pPushConstantRanges = &push;
-    VkResult r = b.create_pipeline_layout(b.device, &layout, nullptr, &p->layout);
+    VkResult r = VK_SUCCESS;
+    p->desc.textured = d.ps_textures;
+    if (d.ps_textures) { // the translator's bindings: set 0, image 0, sampler 1
+        VkDescriptorSetLayoutBinding bindings[] = {
+            {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo sl{};
+        sl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        sl.bindingCount = 2;
+        sl.pBindings = bindings;
+        r = b.create_descriptor_set_layout(b.device, &sl, nullptr, &p->set_layout);
+        layout.setLayoutCount = 1;
+        layout.pSetLayouts = &p->set_layout;
+    }
+    if (r == VK_SUCCESS)
+        r = b.create_pipeline_layout(b.device, &layout, nullptr, &p->layout);
     VkShaderModule modules[3]{};
     VkPipelineShaderStageCreateInfo stages[3]{};
     struct Src {
@@ -1001,7 +1016,202 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     return p;
 }
 
-static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const RdnaDraw& d) {
+// Samplers are few and shared (maxSamplerAllocationCount is small): one VkSampler per distinct
+// state, kept for the device's lifetime.
+struct CachedSampler {
+    SamplerState state;
+    VkSampler sampler;
+};
+constexpr uint32_t kMaxSamplers = 128;
+constinit CachedSampler g_samplers[kMaxSamplers] = {};
+constinit uint32_t g_sampler_count = 0;
+constinit void* g_sampler_lock = nullptr;
+extern "C" {
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+}
+
+// Word comparison (no CRT); SamplerState is ten 4-byte fields without padding.
+static bool same_state(const SamplerState& a, const SamplerState& b) {
+    static_assert(sizeof(SamplerState) == 40);
+    const auto* x = reinterpret_cast<const uint32_t*>(&a);
+    const auto* y = reinterpret_cast<const uint32_t*>(&b);
+    for (unsigned i = 0; i < sizeof(SamplerState) / 4; ++i)
+        if (x[i] != y[i])
+            return false;
+    return true;
+}
+static VkSampler sampler_for(const SamplerState& s) {
+    const auto& b = vkb::get();
+    // Mirror-once needs samplerMirrorClampToEdge, which is not enabled.
+    for (uint32_t a : s.address)
+        if (a > VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+            return VK_NULL_HANDLE;
+    VkSampler found = VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&g_sampler_lock);
+    for (uint32_t i = 0; i < g_sampler_count && !found; ++i)
+        if (same_state(g_samplers[i].state, s))
+            found = g_samplers[i].sampler;
+    if (!found && g_sampler_count < kMaxSamplers) {
+        VkSamplerCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        ci.magFilter = static_cast<VkFilter>(s.mag_filter);
+        ci.minFilter = static_cast<VkFilter>(s.min_filter);
+        ci.mipmapMode = static_cast<VkSamplerMipmapMode>(s.mipmap_mode);
+        ci.addressModeU = static_cast<VkSamplerAddressMode>(s.address[0]);
+        ci.addressModeV = static_cast<VkSamplerAddressMode>(s.address[1]);
+        ci.addressModeW = static_cast<VkSamplerAddressMode>(s.address[2]);
+        ci.mipLodBias = s.lod_bias;
+        ci.minLod = s.min_lod;
+        // One level per view: "base level only" and the LOD range agree on level 0.
+        ci.maxLod = s.base_level_only ? (s.min_lod > 0.25f ? s.min_lod : 0.25f) : s.max_lod;
+        if (b.create_sampler(b.device, &ci, nullptr, &found) == VK_SUCCESS)
+            g_samplers[g_sampler_count++] = {s, found};
+        else
+            found = VK_NULL_HANDLE;
+    }
+    ReleaseSRWLockExclusive(&g_sampler_lock);
+    return found;
+}
+
+// The descriptor set of a textured draw, with everything it refers to held by the recording. For
+// guest texels: a new image filled by a copy from the imported guest buffer, recorded here (before
+// the render pass), so the data read is what the memory holds when the list executes. For a render
+// target resource: a view of its image (GENERAL layout). Null on failure.
+static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDraw& d) {
+    const auto& b = vkb::get();
+    const VkSampler sampler = sampler_for(d.sampler);
+    if (!sampler)
+        return VK_NULL_HANDLE;
+    Gpu* image = make(image_kind);
+    if (!image)
+        return VK_NULL_HANDLE;
+    image->image_desc = {sizeof(XrgImageDesc), d.texture.width, d.texture.height, d.texture.format,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VkResult r = VK_SUCCESS;
+    if (d.texture_image) {
+        image->borrowed = true;
+        image->image = reinterpret_cast<VkImage>(d.texture_image);
+        auto* o = static_cast<Object*>(d.texture_owner);
+        reinterpret_cast<uint32_t (*)(Object*)>(o->vtable[1])(o);
+        image->root = o;
+    } else {
+        VkImageCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = static_cast<VkFormat>(d.texture.format);
+        ci.extent = {d.texture.width, d.texture.height, 1};
+        ci.mipLevels = ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = image->image_desc.usage;
+        r = d.texture.width <= b.max_image_dimension_2d && d.texture.height <= b.max_image_dimension_2d
+                ? b.create_image(b.device, &ci, nullptr, &image->image)
+                : VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (r == VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            b.image_requirements(b.device, image->image, &req);
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = memory_type(req.memoryTypeBits);
+            r = b.allocate_memory(b.device, &ai, nullptr, &image->memory);
+            if (r == VK_SUCCESS)
+                r = b.bind_image(b.device, image->image, image->memory, 0);
+        }
+    }
+    if (r == VK_SUCCESS) {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = image->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = static_cast<VkFormat>(d.texture.format);
+        vi.components = {static_cast<VkComponentSwizzle>(d.texture.swizzle[0]),
+                         static_cast<VkComponentSwizzle>(d.texture.swizzle[1]),
+                         static_cast<VkComponentSwizzle>(d.texture.swizzle[2]),
+                         static_cast<VkComponentSwizzle>(d.texture.swizzle[3])};
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        r = b.create_image_view(b.device, &vi, nullptr, &image->view);
+    }
+    Gpu* pool = r == VK_SUCCESS ? make(pool_kind) : nullptr;
+    VkDescriptorSet set{};
+    if (pool) {
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
+                                        {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
+        VkDescriptorPoolCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        ci.maxSets = 1;
+        ci.poolSizeCount = 2;
+        ci.pPoolSizes = sizes;
+        r = b.create_descriptor_pool(b.device, &ci, nullptr, &pool->pool);
+        if (r == VK_SUCCESS) {
+            VkDescriptorSetAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ai.descriptorPool = pool->pool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &pipeline->set_layout;
+            r = b.allocate_descriptor_sets(b.device, &ai, &set);
+        }
+    }
+    const bool held = r == VK_SUCCESS && pool && hold(l, image) && hold(l, pool);
+    if (held && !d.texture_image) {
+        VkImageMemoryBarrier ib{};
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = image->image;
+        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.cmd_pipeline_barrier(l->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 1, &ib);
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = d.texture_offset;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {d.texture.width, d.texture.height, 1};
+        b.cmd_copy_buffer_to_image(l->cb, reinterpret_cast<VkBuffer>(d.texture_buffer), image->image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.cmd_pipeline_barrier(l->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                               &ib);
+    }
+    if (held) {
+        VkDescriptorImageInfo ii{};
+        ii.imageView = image->view;
+        ii.imageLayout = d.texture_image ? VK_IMAGE_LAYOUT_GENERAL
+                                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorImageInfo si{};
+        si.sampler = sampler;
+        VkWriteDescriptorSet writes[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+        }
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[0].pImageInfo = &ii;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        writes[1].pImageInfo = &si;
+        b.update_descriptor_sets(b.device, 2, writes, 0, nullptr);
+    }
+    // The recording holds its own references now; these drop the creation references.
+    release(image);
+    if (pool)
+        release(pool);
+    return held ? set : VK_NULL_HANDLE;
+}
+
+static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const RdnaDraw& d,
+                             VkDescriptorSet set) {
     const auto& b = vkb::get();
     VkRenderingAttachmentInfo ca{};
     ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -1023,6 +1233,9 @@ static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const
                            0, 1, &mb, 0, nullptr, 0, nullptr);
     b.cmd_begin_rendering(cb, &info);
     b.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cached->pipeline);
+    if (set)
+        b.cmd_bind_descriptor_sets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cached->layout, 0, 1, &set,
+                                   0, nullptr);
     // D3D clip space has +y up; Vulkan's has +y down: a negative viewport height flips it.
     VkViewport vp{d.viewport[0], d.viewport[1] + d.viewport[3], d.viewport[2], -d.viewport[3],
                   d.viewport[4], d.viewport[5]};
@@ -1042,7 +1255,6 @@ static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const
 bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
     if (!l || !l->recording || !l->ownership->valid)
         return false;
-    const auto& b = vkb::get();
     Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
     if (cached && cached->desc.color_format != d.format) {
         release(cached);
@@ -1062,7 +1274,13 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
     l->ownership->indirect_addresses = true; // shaders read guest memory through the VA table
     if (!retain_gpu_allocations(l->ownership))
         return rejected(l, "RDNA draw retention"), false;
-    record_rdna_draw(l->cb, cached, target, d);
+    VkDescriptorSet set{};
+    if (d.ps_textures) {
+        set = textured_set(l, cached, d);
+        if (!set)
+            return false;
+    }
+    record_rdna_draw(l->cb, cached, target, d, set);
     return true;
 }
 // Diagnostic (D3D12XS_RDNA_IMMEDIATE=1): executes the same draw at once in a private command buffer
@@ -1070,6 +1288,8 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
 // is submitted. The recorded draw of the title's list is unaffected.
 bool graphics_rdna_draw_immediate(const RdnaDraw& d, uint32_t mode) {
     const auto& b = vkb::get();
+    if (d.ps_textures) // the diagnostic path has no recording to hold texture objects
+        return false;
     Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
     if (cached && cached->desc.color_format != d.format) {
         release(cached);
@@ -1116,7 +1336,7 @@ bool graphics_rdna_draw_immediate(const RdnaDraw& d, uint32_t mode) {
                 b.cmd_clear_color_image(cb, target->image, VK_IMAGE_LAYOUT_GENERAL, &magenta, 1, &range);
             }
             if (mode != 3) // mode 3 is the negative control: prefill without the draw
-                record_rdna_draw(cb, cached, target, d);
+                record_rdna_draw(cb, cached, target, d, VK_NULL_HANDLE);
             r = b.end_command_buffer(cb);
         }
         if (r == VK_SUCCESS) {

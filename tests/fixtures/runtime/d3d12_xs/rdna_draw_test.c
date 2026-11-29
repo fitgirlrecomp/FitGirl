@@ -71,7 +71,7 @@ void* memcpy(void* dst, const void* src, unsigned long long n) {
 typedef struct { float x, y, z; unsigned char c[4]; float u, v; } vertex;
 
 static object *dev, *queue, *fence, *alloc, *rt, *rheap;
-static unsigned long long rtv_handle;
+static unsigned long long rtv_handle, rtv2_handle;
 static unsigned long long fence_value;
 
 static float fabsf_(float x) { return x < 0 ? -x : x; }
@@ -96,16 +96,20 @@ typedef struct {
     float clear_rgba[4];
     unsigned filler;        /* draws recorded first with an empty scissor (each takes arena memory) */
     int abandon;            /* close but never execute */
+    int second_target;      /* render into the second texture */
+    unsigned* late_texel;   /* written after Close, before Execute */
+    unsigned late_value;
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
 static int run(const job* j, object* pso) {
+    const unsigned long long target = j->second_target ? rtv2_handle : rtv_handle;
     object *al = 0, *l = 0;
     if (((alloc_create_fn)SLOT(dev, 9))(dev, 0, allocator_iid, (void**)&al) || !al) return 0;
     unsigned ld[4] = {0, 2, 1, 0};
     if (((list_create_fn)SLOT(dev, 73))(dev, ld, al, 0, list_iid, (void**)&l) || !l) return 0;
-    if (j->clear) ((void (*)(object*, unsigned long long, const float*, unsigned, const void*))SLOT(l, 52))(l, rtv_handle, j->clear_rgba, 0, 0);
-    ((void (*)(object*, unsigned, const unsigned long long*, unsigned, const void*))SLOT(l, 50))(l, 1, &rtv_handle, 0, 0);
+    if (j->clear) ((void (*)(object*, unsigned long long, const float*, unsigned, const void*))SLOT(l, 52))(l, target, j->clear_rgba, 0, 0);
+    ((void (*)(object*, unsigned, const unsigned long long*, unsigned, const void*))SLOT(l, 50))(l, 1, &target, 0, 0);
     viewport vp = {0, 0, SZ, SZ, 0, 1};
     rect sc = {0, 0, SZ, SZ};
     ((void (*)(object*, unsigned, const void*))SLOT(l, 21))(l, 1, &vp);
@@ -129,12 +133,94 @@ static int run(const job* j, object* pso) {
         ((refcount_fn)SLOT(al, 2))(al);
         return 1;
     }
+    if (j->late_texel)
+        *j->late_texel = j->late_value;
     ((exec_fn)SLOT(queue, 10))(queue, 1, &l);
     ++fence_value;
     if (((qsignal_fn)SLOT(queue, 14))(queue, fence, fence_value)) return 0;
     if (((wait_fn)SLOT(fence, 9))(fence, fence_value, 0)) return 0;
     ((refcount_fn)SLOT(l, 2))(l);
     ((refcount_fn)SLOT(al, 2))(al);
+    return 1;
+}
+
+/* RDNA2 image descriptor (T#) of a linear one-level 2D RGBA8 texture, and a sampler (S#). */
+static void t_sharp(unsigned* t, unsigned long long address, unsigned w, unsigned h, unsigned sel) {
+    const unsigned long long a = address >> 8;
+    t[0] = (unsigned)a;
+    t[1] = (unsigned)((a >> 32) & 0xff) | (56u << 20) | (((w - 1) & 3) << 30);
+    t[2] = ((w - 1) >> 2) | ((h - 1) << 14) | (1u << 31);
+    t[3] = sel | (9u << 28); /* SW mode 0 (linear), type 2D */
+    t[4] = t[5] = t[6] = t[7] = 0;
+}
+#define SEL_RGBA (4u | (5u << 3) | (6u << 6) | (7u << 9))
+#define SEL_BGRA (6u | (5u << 3) | (4u << 6) | (7u << 9))
+static void s_sharp(unsigned* s, unsigned linear) {
+    s[0] = 2u | (2u << 3) | (2u << 6); /* clamp to the last texel */
+    s[1] = 0xf00u << 12;
+    s[2] = (linear << 20) | (linear << 22);
+    s[3] = 0;
+}
+static unsigned texel_of(unsigned x, unsigned y) {
+    return (40 * x + 30) | ((50 * y + 20) << 8) | ((10 * (x + 4 * y) + 5) << 16) | (255u << 24);
+}
+/* The textured shader's color for texel channels (0..1) times the constant (0.2, 0.4, 0.6, 1). */
+static unsigned shade(const float* c) {
+    return (unsigned)unorm(c[0] * 0.2f) | ((unsigned)unorm(c[1] * 0.4f) << 8) |
+           ((unsigned)unorm(c[2] * 0.6f) << 16) | ((unsigned)unorm(c[3]) << 24);
+}
+static void channels(unsigned texel, float* c, int swap) {
+    for (int k = 0; k < 4; ++k) {
+        const int from = swap && k < 3 ? 2 - k : k;
+        c[k] = (float)((texel >> (8 * from)) & 255) / 255.0f;
+    }
+}
+/* CPU oracle for the 4x4 texture over the 16x16 rectangle at (8, 8): u, v of the pixel center;
+ * point sampling picks floor(u * 4); bilinear weighs the four neighbours (clamped). */
+static unsigned expect_texture(unsigned px_, unsigned py_, const unsigned* texels, int linear, int swap) {
+    const float u = ((float)px_ + 0.5f - 8) / 16, v = ((float)py_ + 0.5f - 8) / 16;
+    float c[4];
+    if (!linear) {
+        channels(texels[(int)(v * 4) * 4 + (int)(u * 4)], c, swap);
+        return shade(c);
+    }
+    const float tx = u * 4 - 0.5f, ty = v * 4 - 0.5f;
+    const int x0 = (int)(tx + 4) - 4, y0 = (int)(ty + 4) - 4;
+    const float fx = tx - (float)x0, fy = ty - (float)y0;
+    float sum[4] = {0, 0, 0, 0};
+    for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 2; ++i) {
+            const int x = x0 + i < 0 ? 0 : x0 + i > 3 ? 3 : x0 + i, y = y0 + j < 0 ? 0 : y0 + j > 3 ? 3 : y0 + j;
+            channels(texels[y * 4 + x], c, swap);
+            for (int k = 0; k < 4; ++k)
+                sum[k] += c[k] * (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
+        }
+    return shade(sum);
+}
+/* Compares 8 pixels of `res` (inside the rectangle: the texture oracle; outside: `clear`). */
+static int texture_matches(probe_fn probe, void* res, const unsigned* texels, int linear, int swap, unsigned clear) {
+    unsigned px[8], xy[16];
+    const unsigned pts[8][2] = {{0, 0}, {31, 31}, {9, 9}, {13, 17}, {22, 10}, {10, 22}, {18, 18}, {23, 23}};
+    for (int i = 0; i < 8; ++i) { xy[2 * i] = pts[i][0]; xy[2 * i + 1] = pts[i][1]; }
+    if (probe(res, xy, 8, px)) return 0;
+    int good = 1;
+    for (int i = 0; i < 8; ++i) {
+        unsigned want = pts[i][0] < 8 || pts[i][0] >= 24 || pts[i][1] < 8 || pts[i][1] >= 24
+                            ? clear
+                            : expect_texture(pts[i][0], pts[i][1], texels, linear, swap);
+#ifdef RDNA_CONTROL_TEXTURE
+        if (i == 3) want ^= 0x00404040;
+#endif
+        const int tol = linear ? 2 : 1;
+        for (int c = 0; c < 4; ++c) {
+            const int d = (int)((px[i] >> (8 * c)) & 255) - (int)((want >> (8 * c)) & 255);
+            if (d > tol || d < -tol) good = 0;
+        }
+        if (!good) {
+            put("texture pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -261,5 +347,92 @@ void start(void) {
     pass &= check("after releasing the unsubmitted list: executes", run(&a, fin), 1);
     probe(rt, xy, 8, px);
     pass &= check("chunks of an unsubmitted list returned (visible)", !near_(px[2], 0xffff0000), 1);
+
+    /* Textures. A second pipeline with the textured pixel shader; a 4x4 linear RGBA8 texture in
+     * fixture memory; T# at table byte 0x20, S# at 0x40. Vertex colors give the coordinates. */
+    d[5] = (unsigned long long)rdna_tex_ps;
+    d[6] = sizeof rdna_tex_ps;
+    object *isa_t = 0, *tex = 0;
+    pass &= check("textured pipeline", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa_t) == 0 && isa_t &&
+                  ((final_fn)SLOT(dev, 55))(dev, isa_t, 1, state, final_iid, (void**)&tex) == 0 && tex, 1);
+    if (!tex) finish(0, 0);
+    vtx[0].c[0] = 0; vtx[0].c[1] = 0; vtx[0].c[2] = 0;       /* uv (0, 0) */
+    vtx[1].c[0] = 0; vtx[1].c[1] = 255; vtx[1].c[2] = 0;     /* uv (0, 1) */
+    vtx[2].c[0] = 255; vtx[2].c[1] = 255; vtx[2].c[2] = 0;   /* uv (1, 1) */
+    unsigned* texels = (unsigned*)(mem + 0x3000);
+    unsigned ref[16];
+    for (unsigned y = 0; y < 4; ++y)
+        for (unsigned x = 0; x < 4; ++x)
+            ref[4 * y + x] = texels[4 * y + x] = texel_of(x, y);
+    t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+    s_sharp(table + 16, 0);
+    job t = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+    Sleep(200);
+    pass &= check("textured draw executes", run(&t, tex), 1);
+    pass &= check("point sampling matches the oracle", texture_matches(probe, rt, ref, 0, 0, 0xffff0000), 1);
+    t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_BGRA);
+    pass &= check("textured draw with swizzle executes", run(&t, tex), 1);
+    pass &= check("T# dst_sel BGRA swaps the channels", texture_matches(probe, rt, ref, 0, 1, 0xffff0000), 1);
+    t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+    s_sharp(table + 16, 1);
+    pass &= check("textured draw with linear filter executes", run(&t, tex), 1);
+    pass &= check("bilinear sampling matches the oracle", texture_matches(probe, rt, ref, 1, 0, 0xffff0000), 1);
+    s_sharp(table + 16, 0);
+    t.late_texel = &texels[5];
+    t.late_value = ref[5] = 0xff8040c0u;
+    pass &= check("texel written between Close and Execute", run(&t, tex), 1);
+    pass &= check("texels are read when the list executes", texture_matches(probe, rt, ref, 0, 0, 0xffff0000), 1);
+    t.late_texel = 0;
+
+    /* Refusals: the draw is dropped and the clear color stays. */
+    job bad = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
+    table[8 + 3] |= 9u << 20; /* a tiled SW mode */
+    pass &= check("tiled T#: list executes", run(&bad, tex), 1);
+    probe(rt, xy, 8, px);
+    pass &= check("tiled T#: draw refused", near_(px[6], 0xff00ff00), 1);
+    t_sharp(table + 8, (unsigned long long)reserved, 4, 4, SEL_RGBA);
+    pass &= check("uncommitted texels: list executes", run(&bad, tex), 1);
+    probe(rt, xy, 8, px);
+    pass &= check("uncommitted texels: draw refused", near_(px[6], 0xff00ff00), 1);
+    t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+    table[16] = 6u | (6u << 3) | (6u << 6); /* clamp to border */
+    pass &= check("border clamp S#: list executes", run(&bad, tex), 1);
+    probe(rt, xy, 8, px);
+    pass &= check("border clamp S#: draw refused", near_(px[6], 0xff00ff00), 1);
+    s_sharp(table + 16, 0);
+
+    /* Render to texture: draw into the first target, then sample it from a second target with a
+     * full-screen rectangle; every pixel is the first target's texel times the constant. */
+    object* rt2 = 0;
+    pass &= check("second render target", ((committed_fn)SLOT(dev, 127))(dev, props, 8, &td, 0, 0, 0, 0, 0, resource_iid, (void**)&rt2) == 0 && rt2, 1);
+    if (!rt2) finish(0, 0);
+    rtv2_handle = rtv_handle + 128;
+    ((void (*)(object*, const void*, const void*, unsigned long long))SLOT(dev, 20))(dev, rt2, rtv, rtv2_handle);
+    pass &= check("first pass executes", run(&t, tex), 1);
+    unsigned a_px[8], a_xy[16] = {2, 2, 29, 29, 9, 9, 13, 17, 22, 10, 10, 22, 18, 18, 23, 23};
+    pass &= check("first target readable", probe(rt, a_xy, 8, a_px) == 0, 1);
+    vertex* full = (vertex*)(mem + 0x100);
+    const vertex f0 = {-1, 1, 0, {0, 0, 0, 255}, 0, 0}, f1 = {-1, -1, 0, {0, 255, 0, 255}, 0, 0},
+                 f2 = {1, -1, 0, {255, 255, 0, 255}, 0, 0};
+    full[0] = f0; full[1] = f1; full[2] = f2;
+    const unsigned long long rt_va = ((handle_fn)SLOT(rt, 11))(rt);
+    t_sharp(table + 8, rt_va, SZ, SZ, SEL_RGBA);
+    job second = {1, (unsigned long long)table, (unsigned long long)full, 1, {1, 0, 0, 1}};
+    second.second_target = 1;
+    pass &= check("second pass samples the first target", run(&second, tex), 1);
+    probe(rt2, a_xy, 8, px);
+    int chained = 1;
+    for (int i = 0; i < 8; ++i) {
+        float c[4];
+        channels(a_px[i], c, 0);
+        chained &= near_(px[i], shade(c));
+    }
+    pass &= check("render-to-texture: second target = first target x constant", chained, 1);
+    /* Sampling the target being drawn is refused. */
+    second.second_target = 0;
+    second.clear_rgba[0] = 0; second.clear_rgba[1] = 1;
+    pass &= check("feedback loop: list executes", run(&second, tex), 1);
+    probe(rt, a_xy, 8, px);
+    pass &= check("feedback loop: draw refused", near_(px[2], 0xff00ff00), 1);
     finish(1, pass);
 }
