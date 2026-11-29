@@ -284,7 +284,7 @@ add_test(NAME wine_xgameruntime_stop
 add_test(NAME wine_xgameruntime_slot_stub
          COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
                  "${_rt_src}/xgameruntime/expected-xgr-slot.txt" "${_xg_out}/xgr_slot.exe"
-                 "harness-stub: xgameruntime.dll!task-queue[slot 16 offset 0x0000000000000080] called (unimplemented)")
+                 "harness-stub: xgameruntime.dll!task-queue[slot 20 offset 0x00000000000000a0] called (unimplemented)")
 set(_xg_env_refuse "XGR_QUERY=refuse" "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture")
 set(_xg_env_stop "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture")
 if(HARNESS_PE_WINE)
