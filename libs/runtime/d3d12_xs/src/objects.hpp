@@ -78,6 +78,32 @@ void rdna_reset(CommandList* list);
 void rdna_destroy(CommandList* list);
 void rdna_pipeline_bound(CommandList* list, const void* final_pipeline);
 bool graphics_bridge_pipeline_bound(const CommandList* list);
+// Where a stage reads a descriptor from (xsh_rdna_source, ABI 5): kind 0 the user SGPRs, 1 a table
+// whose 32-bit address is in an SGPR, 2 a 64-bit table address in an SGPR pair, 3 literal dwords.
+struct DescriptorRef {
+    uint32_t kind, sgpr, offset;
+    int32_t index_sgpr;
+    uint32_t index_shift, dwords;
+    uint32_t literal[8];
+};
+struct TextureRef {
+    DescriptorRef image, sampler;
+};
+// xsh_texture_view / xsh_sampler_state (ABI 6).
+struct TextureView {
+    uint64_t address;
+    uint32_t format, texel_bytes, width, height;
+    uint32_t swizzle[4];
+};
+struct SamplerState {
+    uint32_t mag_filter, min_filter, mipmap_mode;
+    uint32_t address[3];
+    float min_lod, max_lod, lod_bias;
+    uint32_t base_level_only;
+};
+// The translator's decoders; false with the refused field in `message`.
+bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
+bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes);
 // One RDNA2 draw (graphics.cpp): see the section comment there. `cache` is the caller's two
 // pipeline slots (non-rect, rect list).
 struct RdnaDraw {
@@ -94,6 +120,12 @@ struct RdnaDraw {
     alignas(4) uint8_t push[128];
     uint32_t vertex_count, instances, first_vertex, first_instance;
     void** cache;
+    // The pixel shader's one texture (ps_textures == 1): either a render-target resource's image
+    // (texture_image != 0) or linear texels copied from guest memory when the list executes.
+    uint64_t texture_image, texture_buffer, texture_offset;
+    void* texture_owner;
+    TextureView texture;
+    SamplerState sampler;
 };
 bool graphics_rdna_draw(CommandList* list, const RdnaDraw& draw);
 bool graphics_rdna_draw_immediate(const RdnaDraw& draw, uint32_t mode); // diagnostic: execute now and wait
@@ -106,6 +138,7 @@ struct FinalStages {
     const uint32_t *vs, *ps;
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
+    TextureRef ps_texture; // valid when ps_textures == 1
     void** cache; // two pipeline slots owned by the final pipeline
 };
 // The translated stages of a final graphics pipeline (translating them on first use); false when
@@ -173,6 +206,9 @@ struct ImageRef {
 // False when `resource` is not one of our 2D textures, or its format/sample count has no
 // mapping yet (logged once per resource).
 bool resource_image(const void* resource, ImageRef* out);
+// The render-target resource whose memory starts at `address` and whose image holds its contents
+// (it has been used as a target), with a reference added; null when none.
+void* resource_rendered_at(uint64_t address, ImageRef* out);
 bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba);
 bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
 bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
