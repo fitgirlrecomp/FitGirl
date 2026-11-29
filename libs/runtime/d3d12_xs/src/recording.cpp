@@ -33,7 +33,7 @@ Recording* recording_create(CommandAllocator* allocator) {
     if (!r)
         return nullptr;
     ref(allocator, 1);
-    *r = {1, allocator, allocator->generation, 0, true, false, nullptr, nullptr, 0};
+    *r = {1, allocator, allocator->generation, 0, true, false, nullptr, nullptr, 0, nullptr};
     return r;
 }
 void recording_retain(Recording* r) {
@@ -48,6 +48,7 @@ void recording_release(Recording* r) {
         ref(entry->object, 2);
         HeapFree(GetProcessHeap(), 0, entry);
     }
+    late_bindings_free(r->late);
     ref(r->allocator, 2);
     HeapFree(GetProcessHeap(), 0, r);
 }
