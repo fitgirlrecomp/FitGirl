@@ -1,5 +1,6 @@
 // D3D12 objects of d3d12_xs.dll other than the device (one .cpp per object kind).
 #pragma once
+#include <rt/texture_layout.hpp>
 
 #include <stdint.h>
 
@@ -107,6 +108,7 @@ struct TextureView {
     uint64_t address;
     uint32_t format, texel_bytes, width, height;
     uint32_t swizzle[4];
+    uint32_t levels;
 };
 struct SamplerState {
     uint32_t mag_filter, min_filter, mipmap_mode;
@@ -114,6 +116,19 @@ struct SamplerState {
     float min_lod, max_lod, lod_bias;
     uint32_t base_level_only;
 };
+// The layer's linear layout of a sampled texture in guest memory; false for a format it lacks.
+inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) {
+    uint32_t dxgi = 0; // VkFormat -> DXGI_FORMAT of the formats describe_texture returns
+    switch (view.format) {
+    case VK_FORMAT_R8_UNORM: dxgi = 61; break;
+    case VK_FORMAT_R32_SFLOAT: dxgi = 41; break;
+    case VK_FORMAT_R8G8B8A8_UNORM: dxgi = 28; break;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: dxgi = 2; break;
+    default: return false;
+    }
+    *out = {3 /* TEXTURE2D */, view.width, view.height, 1, static_cast<uint16_t>(view.levels), dxgi};
+    return true;
+}
 // The translator's decoders; false with the refused field in `message`.
 bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
 bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes);

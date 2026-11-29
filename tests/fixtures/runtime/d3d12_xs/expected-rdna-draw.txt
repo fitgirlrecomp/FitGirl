@@ -55,6 +55,13 @@ T# rewritten after Close: executes observed=1 expected=1 ok
 the descriptor in memory at submission is used observed=1 expected=1 ok
 descriptor emptied after Close: executes observed=1 expected=1 ok
 an unusable late descriptor keeps the recorded one observed=1 expected=1 ok
+mip memory observed=1 expected=1 ok
+derivatives select mip level 2 observed=1 expected=1 ok
+sampler max LOD 0 keeps level 0 observed=1 expected=1 ok
+sampler min LOD 3 forces level 3 observed=1 expected=1 ok
+a T# with one level samples level 0 observed=1 expected=1 ok
+impossible mip range: list executes observed=1 expected=1 ok
+impossible mip range: draw refused observed=1 expected=1 ok
 tiled T#: list executes observed=1 expected=1 ok
 tiled T#: draw refused observed=1 expected=1 ok
 uncommitted texels: list executes observed=1 expected=1 ok

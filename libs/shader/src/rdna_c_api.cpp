@@ -67,7 +67,8 @@ XSH_API uint32_t xsh_describe_texture(const uint32_t* d, xsh_texture_view* out, 
             return XSH_ERROR_UNSUPPORTED;
         }
         *out = {r->address,  r->format,     r->texel_bytes, r->width, r->height,
-                {r->swizzle[0], r->swizzle[1], r->swizzle[2], r->swizzle[3]}};
+                {r->swizzle[0], r->swizzle[1], r->swizzle[2], r->swizzle[3]},
+                r->levels};
         copy_message("", message, message_bytes);
         return XSH_OK;
     } catch (...) {
