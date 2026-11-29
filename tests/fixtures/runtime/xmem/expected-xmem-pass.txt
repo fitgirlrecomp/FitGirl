@@ -42,4 +42,5 @@ x17 new page replaces slot 0 observed=1 expected=1 ok
 x17 slot 1 still shows the freed allocation's page observed=1 expected=1 ok
 x17 unmapped and freed observed=1 expected=1 ok
 x15 XMemAllocDefault 100 bytes: zeroed observed=1 expected=1 ok
+x18 XMemAlloc without title hooks: default allocator, zeroed observed=1 expected=1 ok
 result PASS

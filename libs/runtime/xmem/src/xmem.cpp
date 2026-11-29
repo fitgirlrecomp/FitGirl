@@ -8,9 +8,17 @@
 // Implemented:   XMemVirtualAlloc, XMemIsToolsMemAvailable, XMemAllocatePhysicalPages,
 //                XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter,
 //                XMemAllocDefault, XMemFreeDefault.
+//                XMemAlloc, XMemFree.
 // Diagnostic stubs (they log "harness-stub: ... called (unimplemented)" and exit with 86,
-// the same contract as cmake/StubDll.cmake): XMemAlloc, XMemFree,
-// XMemGetWorkingSetStatistics, XMemTransferMemory, XMemVirtualQuery.
+// the same contract as cmake/StubDll.cmake): XMemGetWorkingSetStatistics,
+// XMemTransferMemory, XMemVirtualQuery.
+//
+// XMemAlloc(size, attributes) / XMemFree(address, attributes): the allocation entry points that
+// dispatch to the title's allocation hooks when it exports __XMemAllocationHooks__ ({alloc,
+// free, ...}; this title does, d3d12_xs uses the same hooks), else to XMemAllocDefault /
+// XMemFreeDefault. A hook that calls back into XMemAlloc / XMemFree on the same thread gets the
+// default allocator instead of recursing (per-thread re-entry flag). The title's own call (boot
+// s12, after the audio set-up) is XMemAlloc(0x60000, 0xf0814000).
 //
 // XMemAllocDefault(size, attributes) / XMemFreeDefault(address, attributes): the system
 // allocator a title's XMem hook falls back to (this title's hook chain ends there, e.g. its
@@ -92,6 +100,11 @@ __declspec(dllimport) void* VirtualAlloc2(HANDLE, void*, size_t, DWORD, DWORD, E
 __declspec(dllimport) void* MapViewOfFile3(HANDLE, HANDLE, void*, uint64_t, size_t, DWORD, DWORD,
                                            ExtendedParameter*, DWORD);
 __declspec(dllimport) BOOL UnmapViewOfFile2(HANDLE, void*, DWORD);
+__declspec(dllimport) void* GetModuleHandleW(const wchar_t*);
+__declspec(dllimport) void* GetProcAddress(void*, const char*);
+__declspec(dllimport) DWORD TlsAlloc();
+__declspec(dllimport) void* TlsGetValue(DWORD);
+__declspec(dllimport) BOOL TlsSetValue(DWORD, void*);
 }
 
 namespace {
@@ -497,8 +510,88 @@ BOOL XMemMapPhysicalPagesScatter(void* const* addresses, size_t n, const uint64_
     return 1;
 }
 
-RT_STUB("xmem.dll", XMemAlloc)
-RT_STUB("xmem.dll", XMemFree)
+void* XMemAllocDefault(size_t size, uint64_t attributes);
+void XMemFreeDefault(void* address, uint64_t attributes);
+
+namespace {
+struct Hooks {
+    void* (*alloc)(size_t, uint64_t);
+    void (*free)(void*, uint64_t);
+};
+constinit const Hooks* g_hooks = nullptr;
+constinit int g_hooks_state = 0; // 0 not looked, 1 looking, 2 done
+constinit DWORD g_reentry_slot = 0xffffffff;
+
+const Hooks* title_hooks() {
+    if (__atomic_load_n(&g_hooks_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_hooks_state, &expected, 1, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            g_reentry_slot = TlsAlloc();
+            const auto* h = static_cast<const Hooks*>(
+                GetProcAddress(GetModuleHandleW(nullptr), "__XMemAllocationHooks__"));
+            g_hooks = h != nullptr && h->alloc != nullptr && h->free != nullptr ? h : nullptr;
+            Line()
+                .str("xmem: title allocation hooks ")
+                .str(g_hooks != nullptr ? "found" : "absent (XMemAllocDefault)")
+                .kv("at", reinterpret_cast<uint64_t>(h))
+                .emit();
+            __atomic_store_n(&g_hooks_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_hooks_state, __ATOMIC_ACQUIRE) != 2)
+                __builtin_ia32_pause();
+        }
+    }
+    return g_hooks;
+}
+
+// True when this thread is already inside a hook called from XMemAlloc / XMemFree.
+bool reentered() {
+    return g_reentry_slot != 0xffffffff && TlsGetValue(g_reentry_slot) != nullptr;
+}
+void set_reentered(bool on) {
+    if (g_reentry_slot != 0xffffffff)
+        TlsSetValue(g_reentry_slot, on ? reinterpret_cast<void*>(1) : nullptr);
+}
+} // namespace
+
+void* XMemAlloc(size_t size, uint64_t attributes) {
+    static constinit uint64_t calls = 0;
+    const Hooks* h = title_hooks();
+    const bool through_hook = h != nullptr && !reentered();
+    void* p;
+    if (through_hook) {
+        set_reentered(true);
+        p = h->alloc(size, attributes);
+        set_reentered(false);
+    } else {
+        p = XMemAllocDefault(size, attributes);
+    }
+    const uint64_t n = bump(&calls);
+    if (should_log(n, 32) || p == nullptr)
+        Line()
+            .str("xmem: XMemAlloc #")
+            .dec(n)
+            .kv("size", size)
+            .kv("attributes", attributes)
+            .str(through_hook ? " (title hook)" : " (default)")
+            .kv("result", reinterpret_cast<uint64_t>(p))
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
+    return p;
+}
+
+void XMemFree(void* address, uint64_t attributes) {
+    const Hooks* h = title_hooks();
+    if (h != nullptr && !reentered()) {
+        set_reentered(true);
+        h->free(address, attributes);
+        set_reentered(false);
+        return;
+    }
+    XMemFreeDefault(address, attributes);
+}
+
 void* XMemAllocDefault(size_t size, uint64_t attributes) {
     static constinit uint64_t calls = 0;
     const uint64_t n = bump(&calls);

@@ -238,7 +238,7 @@ add_test(NAME wine_xmem_dll_control_fault_fails
 add_test(NAME wine_xmem_dll_stub_exits
          COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
                  "${_xm_src}/expected-xmem-stub.txt" "${_rt_out}/xmem-stub/xmem_stub.exe"
-                 "harness-stub: xmem.dll!XMemAlloc called (unimplemented), return address 0x")
+                 "harness-stub: xmem.dll!XMemVirtualQuery called (unimplemented), return address 0x")
 set(_xm_tests wine_placeholder_contract wine_placeholder_control_plain_fails wine_xmem_dll
     wine_xmem_dll_control_fault_fails wine_xmem_dll_stub_exits)
 set_tests_properties(${_xm_tests} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix

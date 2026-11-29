@@ -22,6 +22,8 @@ __declspec(dllimport) BOOL XMemFreePhysicalPages(u64, const u64*);
 __declspec(dllimport) void* XMemMapPhysicalPages(void*, u64, const u64*);
 __declspec(dllimport) BOOL XMemMapPhysicalPagesScatter(void* const*, u64, const u64*);
 __declspec(dllimport) void* XMemAlloc(u64, u64);
+__declspec(dllimport) void XMemFree(void*, u64);
+__declspec(dllimport) u64 XMemVirtualQuery(void*, void*, u64);
 __declspec(dllimport) void* XMemAllocDefault(u64, u64);
 __declspec(dllimport) void XMemFreeDefault(void*, u64);
 
@@ -49,9 +51,9 @@ static int ok(const char* label, int condition) { return check(label, condition 
 
 void start(void) {
 #ifdef XMEM_CALL_STUB
-    put("calling the XMemAlloc stub\n");
+    put("calling the XMemVirtualQuery stub\n");
     flush();
-    XMemAlloc(0x1234, 0x5678);
+    XMemVirtualQuery((void*)0x1234, 0, 0);
     put("stub returned\n");
     finish(1, 0);
 #endif
@@ -165,5 +167,10 @@ void start(void) {
     unsigned* small = XMemAllocDefault(100, 0);
     pass &= ok("x15 XMemAllocDefault 100 bytes: zeroed", small && small[0] == 0 && small[24] == 0);
     if (small) XMemFreeDefault(small, 0);
+    /* The fixture exports no __XMemAllocationHooks__: XMemAlloc / XMemFree use the default
+     * allocator (with the title's hooks they go through them; boot s12). */
+    unsigned* via = XMemAlloc(0x60000, 0xf0814000ull);
+    pass &= ok("x18 XMemAlloc without title hooks: default allocator, zeroed", via && via[0] == 0 && via[0x60000 / 4 - 1] == 0);
+    if (via) { via[7] = 0x77; XMemFree(via, 0xf0814000ull); }
     finish(1, pass);
 }

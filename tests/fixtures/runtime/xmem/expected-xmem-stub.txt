@@ -1,1 +1,1 @@
-calling the XMemAlloc stub
+calling the XMemVirtualQuery stub
