@@ -17,15 +17,8 @@ struct Owned {
     std::vector<uint32_t> words;
     std::string entry_point, message;
     std::vector<xsh_rdna_texture> textures;
+    std::vector<xsh_rdna_node> nodes;
 };
-
-xsh_rdna_source convert(const shader::rdna::DescriptorSource& d) {
-    xsh_rdna_source o{static_cast<uint32_t>(d.kind), d.sgpr, d.offset, d.index_sgpr, d.index_shift,
-                      d.dwords, {}};
-    for (unsigned i = 0; i < 8; ++i)
-        o.literal[i] = d.literal[i];
-    return o;
-}
 
 void copy_message(const std::string& m, char* out, size_t bytes) {
     if (out == nullptr || bytes == 0)
@@ -38,6 +31,30 @@ void copy_message(const std::string& m, char* out, size_t bytes) {
 } // namespace
 
 extern "C" {
+
+XSH_API uint32_t xsh_rdna_evaluate(const xsh_rdna_node* nodes, uint32_t node_count,
+                                   const int32_t* roots, uint32_t root_count,
+                                   const uint32_t* user_sgprs, uint32_t user_count,
+                                   xsh_read_dword read, void* context, uint32_t* out) {
+    if (nodes == nullptr || roots == nullptr || user_sgprs == nullptr || read == nullptr ||
+        out == nullptr || node_count > 4096 || root_count > 16 || user_count > 128)
+        return XSH_ERROR_ARGUMENT;
+    try {
+        std::vector<shader::rdna::ExprNode> list;
+        list.reserve(node_count);
+        for (uint32_t i = 0; i < node_count; ++i)
+            list.push_back({nodes[i].op, nodes[i].a, nodes[i].b, nodes[i].c, nodes[i].d, nodes[i].imm});
+        const shader::rdna::ReadDword reader = [&](uint64_t address, uint32_t* value) {
+            return read(context, address, value) != 0;
+        };
+        return shader::rdna::evaluate(list, std::span<const int32_t>(roots, root_count),
+                                      std::span<const uint32_t>(user_sgprs, user_count), reader, out)
+                   ? XSH_OK
+                   : XSH_ERROR_TRANSLATION;
+    } catch (...) {
+        return XSH_ERROR_INTERNAL;
+    }
+}
 
 XSH_API uint32_t xsh_describe_texture(const uint32_t* d, xsh_texture_view* out, char* message,
                                       size_t message_bytes) {
@@ -136,8 +153,14 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                     o->result.depth = io.depth;
                     o->result.kills = io.kills;
                     o->result.push_words = io.push_words;
-                    for (const auto& t : io.textures)
-                        o->textures.push_back({convert(t.image), convert(t.sampler)});
+                    for (const auto& t : io.textures) {
+                        xsh_rdna_texture x{};
+                        std::memcpy(x.image, t.image, sizeof x.image);
+                        std::memcpy(x.sampler, t.sampler, sizeof x.sampler);
+                        o->textures.push_back(x);
+                    }
+                    for (const auto& n : io.nodes)
+                        o->nodes.push_back({n.op, n.a, n.b, n.c, n.d, n.imm});
                     o->result.base.status = XSH_OK;
                 }
             }
@@ -153,6 +176,8 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
         o->result.base.entry_point = o->entry_point.c_str();
         o->result.texture_count = static_cast<uint32_t>(o->textures.size());
         o->result.textures = o->textures.data();
+        o->result.node_count = static_cast<uint32_t>(o->nodes.size());
+        o->result.nodes = o->nodes.data();
     }
     o->result.base.message = o->message.c_str();
     return &o->result;

@@ -14,6 +14,8 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <utility>
 #include <optional>
 #include <span>
 #include <string>
@@ -60,30 +62,50 @@ struct SamplerState {
 // reduction (filter_mode blend), no degamma, no coordinate truncation, no secondary LOD bias.
 std::expected<SamplerState, std::string> describe_sampler(std::span<const uint32_t, 4> s);
 
-// Where a descriptor comes from, in terms of the stage's user SGPRs.
-struct DescriptorSource {
-    enum class Kind : uint8_t { user_sgprs, table32, table64, literal };
-    Kind kind = Kind::user_sgprs;
-    uint32_t sgpr = 0;   // user_sgprs: first SGPR of the descriptor; table32: SGPR with the
-                         // table's address (upper 32 bits 0); table64: first SGPR of the pair;
-                         // literal: unused
-    uint32_t offset = 0; // table: constant byte offset
-    int index_sgpr = -1; // table: + (s[index_sgpr] << index_shift), when >= 0
-    uint32_t index_shift = 0;
-    uint32_t dwords = 0; // 8 (T#) or 4 (S#)
-    uint32_t literal[8] = {}; // literal: the descriptor's dwords, built by the code from constants
-    bool operator==(const DescriptorSource&) const = default;
+// A scalar value the program computes from its user SGPRs, constants and memory, as a node of an
+// expression: operands `a`..`d` are indices of earlier nodes (-1: unused). Scalar instructions
+// only, so a value is the same for every lane of a draw and the CPU can compute it.
+struct ExprNode {
+    enum Op : uint32_t {
+        constant,    // imm
+        user,        // user SGPR number imm
+        load,        // dword at (a | b << 32) + c + imm (s_load: c is the register offset)
+        buffer_load, // dword at offset c + imm of the buffer whose V# dwords 0..2 are a, b, d
+        add, sub, mul, shl, lshr, ashr, and_, or_, xor_,
+        bfm,         // ((1 << (a & 31)) - 1) << (b & 31)
+        bfe_u        // unsigned bit field of a: offset b & 31, width (b >> 16) & 127
+    };
+    uint32_t op = constant;
+    int32_t a = -1, b = -1, c = -1, d = -1;
+    uint32_t imm = 0;
+    bool operator==(const ExprNode&) const = default;
 };
-// The address of the descriptor for the given user SGPR values; nullopt for user_sgprs.
-std::optional<uint64_t> descriptor_address(const DescriptorSource& src,
-                                           std::span<const uint32_t> user_sgprs);
 
+// A sampled (image, sampler) pair: the nodes of the T#'s 8 dwords and the S#'s 4 dwords.
 struct TextureBinding {
-    DescriptorSource image, sampler;
+    int32_t image[8] = {};
+    int32_t sampler[4] = {};
     bool operator==(const TextureBinding&) const = default;
 };
-// One entry per distinct (T#, S#) pair sampled, in program order of first use.
-std::expected<std::vector<TextureBinding>, std::string>
-find_texture_bindings(std::span<const Inst> program, uint32_t user_sgprs);
+constexpr uint32_t kMaxTextureBindings = 8;
+
+struct BindingSet {
+    std::vector<ExprNode> nodes;
+    std::vector<TextureBinding> bindings; // distinct pairs, in program order of first use
+    std::vector<std::pair<uint32_t, uint32_t>> sites; // (image_sample byte offset, binding)
+};
+// Finds the descriptors of every reachable image_sample by dataflow over the program's blocks: a
+// register is traceable where every path computed the same expression. Refused (with the sample
+// and register): a descriptor that is not traceable, indirect jumps, more than
+// kMaxTextureBindings pairs.
+std::expected<BindingSet, std::string> find_texture_bindings(std::span<const Inst> program,
+                                                             uint32_t user_sgprs);
+
+// Reads one dword of guest memory; false when it cannot.
+using ReadDword = std::function<bool(uint64_t address, uint32_t* out)>;
+// Evaluates the nodes `roots` for the given user SGPR values. False when a node refers outside
+// the list, a user SGPR is missing or a read fails. A buffer load past the V#'s records reads 0.
+bool evaluate(std::span<const ExprNode> nodes, std::span<const int32_t> roots,
+              std::span<const uint32_t> user_sgprs, const ReadDword& read, uint32_t* out);
 
 } // namespace shader::rdna

@@ -65,11 +65,12 @@ struct StageInterface {
     bool depth = false;            // fragment: MRTZ depth export (FragDepth)
     bool kills = false;            // fragment: may discard (EXP with VM and the lane's EXEC clear)
     uint32_t push_words = 0;       // push constant words read (push_offset + user_sgprs)
-    // Sampled textures: at most one (T#, S#) pair, bound by the runtime as set 0 binding 0
-    // (VkImageView from describe_texture of the T#, its dst_sel as the component mapping) and
-    // binding 1 (VkSampler from describe_sampler of the S#); where to read the descriptors at
-    // draw time is given in terms of this stage's user SGPRs.
+    // Sampled textures: pair i is bound by the runtime as set 0 binding 2 i (VkImageView from
+    // describe_texture of its T#, dst_sel as the component mapping) and 2 i + 1 (VkSampler from
+    // describe_sampler of its S#). The descriptors' dwords are expressions over this stage's user
+    // SGPRs and memory (resource.hpp evaluate).
     std::vector<TextureBinding> textures;
+    std::vector<ExprNode> nodes;
 };
 struct StageResult {
     std::vector<uint32_t> spirv;

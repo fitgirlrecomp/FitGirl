@@ -38,6 +38,17 @@ textured draw with linear filter executes observed=1 expected=1 ok
 bilinear sampling matches the oracle observed=1 expected=1 ok
 texel written between Close and Execute observed=1 expected=1 ok
 texels are read when the list executes observed=1 expected=1 ok
+two-texture pipeline observed=1 expected=1 ok
+two textures: draw executes observed=1 expected=1 ok
+image 0, point sampler, times the second texture observed=1 expected=1 ok
+image index 2: draw executes observed=1 expected=1 ok
+the image index in the constant buffer selects the texture observed=1 expected=1 ok
+multi pixel 2 got -12048350 want -16766958
+control: the previous image no longer matches observed=1 expected=1 ok
+sampler index 1: draw executes observed=1 expected=1 ok
+the sampler index selects the linear sampler observed=1 expected=1 ok
+empty descriptor: list executes observed=1 expected=1 ok
+empty descriptor: draw refused observed=1 expected=1 ok
 tiled T#: list executes observed=1 expected=1 ok
 tiled T#: draw refused observed=1 expected=1 ok
 uncommitted texels: list executes observed=1 expected=1 ok
