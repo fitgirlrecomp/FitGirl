@@ -180,6 +180,7 @@ struct RdnaDraw {
     struct Texture {
         uint64_t image, buffer, offset;
         void* owner;
+        bool null_texture; // an all-zero T#: a 1x1 view whose swizzle is all zero, no texel copy
         TextureView view;
         SamplerState sampler;
     } textures[kMaxTextures];

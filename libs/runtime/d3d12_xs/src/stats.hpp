@@ -45,6 +45,7 @@ enum Counter : unsigned {
     kDescriptorsStale,     // ... that changed but kept the recorded descriptors
     kPresents,             // queue slot 35 present requests (recorded; no display output yet)
     kFrameEventWaits,      // device slot 80 calls (frame event wait, ASSUMED)
+    kNullTextures,         // all-zero T#s bound as a texture that samples 0 (hypothesis)
     kCount
 };
 

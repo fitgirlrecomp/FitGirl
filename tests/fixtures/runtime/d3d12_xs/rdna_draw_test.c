@@ -491,7 +491,9 @@ void start(void) {
         index[0] = 0; index[1] = 6; /* an empty table entry */
         pass &= check("empty descriptor: list executes", run(&bad_index, multi), 1);
         probe(rt, xy, 8, px);
-        pass &= check("empty descriptor: draw refused", near_(px[6], 0xff00ff00), 1);
+        /* An all-zero T# is a null descriptor: it samples 0, so the product is 0 (alpha too);
+         * outside the rectangle the clear color stays. */
+        pass &= check("empty descriptor: sampled as zero", px[6] == 0 && near_(px[0], 0xff00ff00), 1);
         /* Descriptor visibility: what changes between Close and Execute is what the GPU uses. */
         index[0] = 0; index[1] = 0;
         mj.late_texel = &index[1]; mj.late_value = 2;
@@ -505,7 +507,14 @@ void start(void) {
         t_sharp(table + 0x100 / 4, (unsigned long long)(mem + 0x3400), 4, 4, SEL_RGBA);
         mj.late_texel = &index[1]; mj.late_value = 6; /* an empty entry at submission */
         pass &= check("descriptor emptied after Close: executes", run(&mj, multi), 1);
+        probe(rt, xy, 8, px);
+        pass &= check("a descriptor emptied before submission samples zero", px[6] == 0, 1);
+        index[1] = 0;
+        mj.late_texel = &table[0x100 / 4 + 3]; /* entry 0 made tiled (unsupported) after Close */
+        mj.late_value = table[0x100 / 4 + 3] | (9u << 20);
+        pass &= check("descriptor made unsupported after Close: executes", run(&mj, multi), 1);
         pass &= check("an unusable late descriptor keeps the recorded one", multi_matches(probe, rt, images[0], 0, second), 1);
+        t_sharp(table + 0x100 / 4, (unsigned long long)(mem + 0x3400), 4, 4, SEL_RGBA);
         mj.late_texel = 0;
 
         index[0] = 0; index[1] = 0;
