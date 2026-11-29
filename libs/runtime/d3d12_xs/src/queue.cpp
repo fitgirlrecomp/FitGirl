@@ -213,7 +213,80 @@ HRESULT queue_wait_x(Object* self, void* fence, uint64_t value) {
 
 } // namespace
 
+// Console slot 31 (boot s12, exe+0x140f2cc7f): (count, entries, pool, a, 0), made by the title
+// next to its own XMemMapPhysicalPagesScatter calls. `pool` is the address registered through
+// device slot 74 (the 6.5 GB page pool). Each 24-byte entry is {VA, runs, runs*}; a run is
+// {kind, pool page, pages} in 64 KiB pages (layout read from the title's code and its data):
+// kind 1 maps `pages` pool pages from `pool page` at VA, kind 2 (pool page 0) unmaps `pages` pages
+// at VA. A GPU page-mapping update (ASSUMED; no public reference); the VAs seen are GPU-only (not
+// the CPU views the title maps itself).
+// This layer's GPU sees title memory only through on-demand imports of CPU mappings, so it cannot
+// show these GPU-only mappings yet: they are recorded (counted), and a later GPU access to such a
+// VA finds no CPU mapping and its draw / dispatch is refused as "not importable" instead of
+// reading wrong memory. A range a live import already covers stops with a diagnostic (the import
+// would keep the old pages). Mirroring the mappings as CPU views of the pool's physical pages is
+// the missing piece.
+struct PageRun {
+    uint32_t kind, pool_page, pages;
+};
+struct PageMapping {
+    uint64_t va;
+    uint32_t runs, pad;
+    const PageRun* run;
+};
+static_assert(sizeof(PageRun) == 12 && sizeof(PageMapping) == 24);
+constinit uint64_t g_gpu_pages_mapped = 0, g_gpu_pages_unmapped = 0;
+
+HRESULT queue_update_page_mappings(Object* self, uint32_t count, const PageMapping* entries,
+                                   uint64_t pool, uint32_t a, uint32_t b) {
+    void* caller = __builtin_return_address(0);
+    static constinit uint64_t calls = 0;
+    if (count != 0 && entries == nullptr)
+        rt::stub("d3d12_xs.dll", "ID3D12CommandQueue slot 31 (null entries)", caller, count, 0, pool, a);
+    uint64_t mapped = 0, unmapped = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const PageMapping& e = entries[i];
+        if (e.runs == 0 || e.run == nullptr)
+            rt::stub("d3d12_xs.dll", "ID3D12CommandQueue slot 31 (entry without runs)", caller, i,
+                     e.va, e.runs, 0);
+        uint64_t va = e.va;
+        for (uint32_t r = 0; r < e.runs; ++r) {
+            const PageRun& run = e.run[r];
+            if (run.kind != 1 && run.kind != 2)
+                rt::stub("d3d12_xs.dll", "ID3D12CommandQueue slot 31 (run kind not examined)",
+                         caller, va, run.kind, run.pool_page, run.pages);
+            const uint64_t bytes = uint64_t{run.pages} << 16;
+            if (allocation_overlaps(va, bytes))
+                rt::stub("d3d12_xs.dll",
+                         "ID3D12CommandQueue slot 31 (remaps pages a GPU import still holds)",
+                         caller, va, bytes, run.kind, run.pool_page);
+            (run.kind == 1 ? mapped : unmapped) += run.pages;
+            va += bytes;
+        }
+    }
+    __atomic_add_fetch(&g_gpu_pages_mapped, mapped, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_gpu_pages_unmapped, unmapped, __ATOMIC_RELAXED);
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: ID3D12CommandQueue[31] GPU page mapping update #")
+            .dec(n)
+            .kv("entries", count)
+            .kv("mapped", mapped)
+            .kv("unmapped", unmapped)
+            .kv("first_va", count != 0 ? entries[0].va : 0)
+            .kv("pool", pool)
+            .kv("a", a)
+            .kv("b", b)
+            .kv("caller", reinterpret_cast<uint64_t>(caller))
+            .str(" (recorded; GPU-only mappings are not visible to this layer's GPU yet)")
+            .emit();
+    (void)self;
+    return kOk;
+}
+
 void queue_setup(void** vt) {
+    vt[31] = reinterpret_cast<void*>(&queue_update_page_mappings);
     vt[18] = reinterpret_cast<void*>(&queue_timestamp_frequency);
     vt[10] = reinterpret_cast<void*>(&execute_command_lists);
     vt[14] = reinterpret_cast<void*>(&queue_signal);

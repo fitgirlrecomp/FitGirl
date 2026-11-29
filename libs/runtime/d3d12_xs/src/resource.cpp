@@ -1419,6 +1419,17 @@ HRESULT register_memory_pool(uint64_t address, uint32_t pages, void* out, void* 
 // ---- On-demand imports of title memory and the descriptor arena ------------------------------------
 namespace d3d {
 
+// True when a live GPU allocation (an import of title memory) overlaps [va, va + bytes): the GPU
+// would still see the pages it imported, whatever the CPU mapping is now.
+bool allocation_overlaps(uint64_t va, uint64_t bytes) {
+    AcquireSRWLockExclusive(&g_import_lock);
+    bool overlap = false;
+    for (Allocation* a = g_allocations; a != nullptr && !overlap; a = a->next)
+        overlap = va < a->start + a->bytes && a->start < va + bytes;
+    ReleaseSRWLockExclusive(&g_import_lock);
+    return overlap;
+}
+
 // Makes [va, va + bytes) reachable by shaders: when no allocation covers it, imports the title's
 // committed memory around it (the whole VirtualAlloc allocation when that is 64 KiB aligned and
 // fully committed, else the 64 KiB pages around the range) as an allocation without resource
