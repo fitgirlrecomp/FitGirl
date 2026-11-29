@@ -55,3 +55,6 @@ EXPORTS
     TlsAlloc
     TlsGetValue
     TlsSetValue
+    CreateDirectoryW
+    GetFileAttributesW
+    GetEnvironmentVariableW

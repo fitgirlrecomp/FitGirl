@@ -301,7 +301,9 @@ HRESULT queue_get_port(const Object* self, Queue* queue, uint32_t port, Port** o
     *out = nullptr;
     if (!is_queue(queue) || port > 1)
         return kInvalidArg;
-    *out = &queue->port[port];
+    // A composite's port is the port it routes to (so a composite of a composite reaches the
+    // dispatching queue, and Manual ports are dispatched where the work actually waits).
+    *out = queue->target[port];
     return kOk;
 }
 
@@ -556,7 +558,19 @@ HRESULT async_begin(AsyncBlock* b, void* context, const void* identity, const ch
     b->internal[2] = 0;
     b->internal[3] = kFlagBegun;
     __atomic_store_n(&b->internal[0], reinterpret_cast<uintptr_t>(s), __ATOMIC_RELEASE);
-    (void)name;
+    static constinit uint64_t begun = 0;
+    const uint64_t n = rt::bump(&begun);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("xgameruntime: async begin #")
+            .dec(n)
+            .str(" ")
+            .str(name != nullptr ? name : "?")
+            .kv("block", reinterpret_cast<uint64_t>(b))
+            .kv("queue", reinterpret_cast<uint64_t>(q))
+            .kv("work_mode", mode_of(q->target[0]))
+            .kv("completion_mode", mode_of(q->target[1]))
+            .emit();
     const HRESULT hr = call_provider(s, kOpBegin);
     if (hr < 0) {
         // A failed Begin is the caller's error: the call ends without a completion callback.

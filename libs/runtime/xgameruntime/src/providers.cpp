@@ -147,6 +147,11 @@ constexpr Guid kAnalytics = guid("b884675d-b738-4a9c-815d-9a9a1e0c6c9b");
 // Accessibility (closed captions, high contrast, speech to text, speech synthesis): the area
 // name is a hypothesis from the reference study; asked for by the title after the HDR query
 // (boot s11). Every method is a diagnostic slot until the title's call sites confirm one.
+// Game saves (XGameSave.h by the reference study), asked for after the user (boot s13).
+constexpr Guid kGameSave = guid("704c3f58-e629-4cc2-b197-30511b996fe2");
+constexpr Guid kGameSaveIid = guid("1bfff3af-f14a-40a3-8e35-9ada906593f9");
+// The user provider's second interface (gamertags, by the reference study; asked for in boot s13).
+constexpr Guid kUserGamertagIid = guid("cef4fac0-7676-4a94-a119-4c43f9eb5b74");
 constexpr Guid kAccessibility = guid("3e241977-6237-41e9-8559-102c2d9983f1");
 constexpr Guid kAccessibilityIid = guid("d722b373-8c4d-4692-9e51-d6ad9b37aa7d");
 
@@ -160,6 +165,8 @@ constinit void* g_vt_storage[kSlots] = {};
 constinit void* g_vt_hdr[kSlots] = {};
 constinit void* g_vt_analytics[kSlots] = {};
 constinit void* g_vt_accessibility[kSlots] = {};
+constinit void* g_vt_gamesave[kSlots] = {};
+constinit void* g_vt_user_gamertag[kSlots] = {};
 
 constinit Object g_queue{g_vt_queue, "xgameruntime.dll", "task-queue", &kTaskQueue};
 constinit Object g_networking{g_vt_networking, "xgameruntime.dll", "networking", &kNetworkingIid};
@@ -170,6 +177,8 @@ constinit Object g_package{g_vt_package, "xgameruntime.dll", "package", &kPackag
 constinit Object g_analytics{g_vt_analytics, "xgameruntime.dll", "analytics", &kAnalytics};
 constinit Object g_hdr{g_vt_hdr, "xgameruntime.dll", "display-hdr", &kHdrIid};
 constinit Object g_storage{g_vt_storage, "xgameruntime.dll", "persistent-storage", &kStorageIid};
+constinit Object g_user_gamertag{g_vt_user_gamertag, "xgameruntime.dll", "user-gamertag", &kUserGamertagIid};
+constinit Object g_gamesave{g_vt_gamesave, "xgameruntime.dll", "game-save", &kGameSaveIid};
 constinit Object g_accessibility{g_vt_accessibility, "xgameruntime.dll", "accessibility",
                                  &kAccessibilityIid};
 
@@ -189,6 +198,8 @@ constinit Entry g_entries[] = {
     {&kHdr, &kHdrIid, &g_hdr},
     {&kAnalytics, &kAnalytics, &g_analytics},
     {&kAccessibility, &kAccessibilityIid, &g_accessibility},
+    {&kGameSave, &kGameSaveIid, &g_gamesave},
+    {&kUser, &kUserGamertagIid, &g_user_gamertag},
 };
 
 // ---- Networking ---------------------------------------------------------------------------
@@ -351,6 +362,88 @@ void user_close(const Object* self, User* user) {
         rt::stub("xgameruntime.dll", "XUserCloseHandle (not a user handle)",
                  __builtin_return_address(0), reinterpret_cast<uint64_t>(user), 0, 0, 0);
     __atomic_sub_fetch(&user->refs, 1, __ATOMIC_RELAXED);
+}
+
+// user-gamertag [3] XUserGetGamertag(user, XUserGamertagComponent, size_t bufferSize, char* buffer,
+// size_t* bufferUsed): (our handle, 0 = Classic, 16, ...) at the call site (boot s13). The
+// gamertag is layer-defined: XGR_USER_GAMERTAG (printable ASCII, at most 15 characters) or
+// "Player". Every component (Classic, Modern, ModernSuffix, UniqueModern; public XUser.h) gives
+// it; the suffix is empty. bufferUsed counts the NUL.
+HRESULT user_get_gamertag(const Object* self, const User* user, uint32_t component, size_t size,
+                          char* buffer, size_t* used) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 3, "XUserGetGamertag", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), component, size);
+    if (!is_user(user) || component > 3)
+        return kInvalidArg;
+    char tag[16] = "Player";
+    char env[32] = {};
+    const rt::DWORD n = GetEnvironmentVariableA("XGR_USER_GAMERTAG", env, sizeof env);
+    bool ok = n > 0 && n <= 15;
+    for (rt::DWORD i = 0; ok && i < n; ++i)
+        ok = env[i] >= 0x20 && env[i] < 0x7f;
+    if (ok)
+        for (rt::DWORD i = 0; i <= n; ++i)
+            tag[i] = env[i];
+    if (component == 2)
+        tag[0] = 0;
+    size_t len = 0;
+    while (tag[len] != 0)
+        ++len;
+    if (used != nullptr)
+        *used = len + 1;
+    if (buffer == nullptr || size < len + 1)
+        return static_cast<HRESULT>(0x8007007A); // E_NOT_SUFFICIENT_BUFFER
+    for (size_t i = 0; i <= len; ++i)
+        buffer[i] = tag[i];
+    return kOk;
+}
+
+// [13] XUserGetIsGuest(user, bool*): (our handle, a byte pointer) at the call site (boot s13). The
+// local user is not a guest.
+HRESULT user_get_is_guest(const Object* self, const User* user, bool* guest) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 13, "XUserGetIsGuest", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(guest));
+    if (guest == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *guest = false;
+    return kOk;
+}
+
+// [19] XUserGetAgeGroup(user, XUserAgeGroup*): (our handle, out pointer) at the call site (boot
+// s13). Layer-defined: Adult (3; public XUser.h: Unknown 0, Child 1, Teen 2, Adult 3).
+HRESULT user_get_age_group(const Object* self, const User* user, uint32_t* group) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 19, "XUserGetAgeGroup", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(group));
+    if (group == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *group = 3;
+    return kOk;
+}
+
+// [20] XUserCheckPrivilege(user, XUserPrivilegeOptions, XUserPrivilege, bool* hasPrivilege,
+// XUserPrivilegeDenyReason* reason): (our handle, 0, 185 = CrossPlay, ...) at the call site (boot
+// s13). Layer decision: there is no account policy here, so every privilege is granted (reason
+// None); online features then fail where they really do, at the network (no connectivity).
+HRESULT user_check_privilege(const Object* self, const User* user, uint32_t options,
+                             uint32_t privilege, bool* has, uint32_t* reason) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 20, "XUserCheckPrivilege (granted: no account policy)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(user), options, privilege);
+    if (has == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *has = true;
+    if (reason != nullptr)
+        *reason = 0;
+    return kOk;
 }
 
 HRESULT user_register_change(const Object* self, void* queue, void* context, void* callback,
@@ -882,10 +975,18 @@ HRESULT speech_enumerate_voices(const Object* self, void* context, const void* c
 
 } // namespace
 
+bool is_local_user(const void* user) {
+    return is_user(static_cast<const User*>(user));
+}
+uint64_t local_user_xuid() {
+    return user_xuid();
+}
+
 void setup_providers() {
     for (Entry& e : g_entries)
         init_vtable(e.object->vtable);
     setup_task_queue(g_vt_queue);
+    setup_gamesave(g_vt_gamesave);
     g_vt_networking[15] = reinterpret_cast<void*>(&connectivity_hint);
     g_vt_user[33] = reinterpret_cast<void*>(&user_register_change);
     g_vt_user[7] = reinterpret_cast<void*>(&user_add_async);
@@ -894,6 +995,10 @@ void setup_providers() {
     g_vt_user[9] = reinterpret_cast<void*>(&user_get_local_id);
     g_vt_user[3] = reinterpret_cast<void*>(&user_duplicate);
     g_vt_user[4] = reinterpret_cast<void*>(&user_close);
+    g_vt_user[13] = reinterpret_cast<void*>(&user_get_is_guest);
+    g_vt_user[19] = reinterpret_cast<void*>(&user_get_age_group);
+    g_vt_user[20] = reinterpret_cast<void*>(&user_check_privilege);
+    g_vt_user_gamertag[3] = reinterpret_cast<void*>(&user_get_gamertag);
     g_vt_title[3] = reinterpret_cast<void*>(&title_id);
     g_vt_system[3] = reinterpret_cast<void*>(&console_id);
     g_vt_analytics[3] = reinterpret_cast<void*>(&analytics_info);
@@ -913,15 +1018,17 @@ void setup_providers() {
     g_vt_accessibility[9] = reinterpret_cast<void*>(&speech_create);
 }
 
+// A provider may serve several interfaces (user: the main one and the gamertag one).
 Lookup find_provider(const void* provider, const void* iid) {
+    const char* known = nullptr;
     for (const Entry& e : g_entries) {
         if (!same(provider, *e.provider))
             continue;
-        if (!same(iid, *e.iid))
-            return {true, nullptr, e.object->name};
-        return {true, e.object, e.object->name};
+        if (same(iid, *e.iid))
+            return {true, e.object, e.object->name};
+        known = e.object->name;
     }
-    return {false, nullptr, nullptr};
+    return {known != nullptr, nullptr, known};
 }
 
 } // namespace xgr

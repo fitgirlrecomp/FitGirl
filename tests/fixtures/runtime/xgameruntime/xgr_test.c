@@ -244,7 +244,46 @@ void start(void) {
             pass &= ok("u3 a foreign handle is E_INVALIDARG", ((user_u64_fn)user->vtable[11])(user, &pass, &xuid) == (int)0x80070057);
             pass &= ok("u4 XUserDuplicateHandle gives the same user", ((user_dup_fn)user->vtable[3])(user, handle, &dup) == 0 && dup == handle);
             ((user_close_fn)user->vtable[4])(user, dup);
-            ((user_close_fn)user->vtable[4])(user, handle);
+            static const unsigned char gt_iid[16] = {0xc0, 0xfa, 0xf4, 0xce, 0x76, 0x76, 0x94, 0x4a,
+                                                     0xa1, 0x19, 0x4c, 0x43, 0xf9, 0xeb, 0x5b, 0x74};
+            object* gt = 0;
+            char tag[16] = {0};
+            unsigned long long tag_used = 0;
+            typedef int (*gamertag_fn)(object*, void*, unsigned, unsigned long long, char*, unsigned long long*);
+            pass &= ok("u5 gamertag interface served", query(user_provider, gt_iid, (void**)&gt) == 0 && gt != 0);
+            if (gt) {
+                pass &= ok("u5 classic gamertag", ((gamertag_fn)gt->vtable[3])(gt, handle, 0, 16, tag, &tag_used) == 0 && streq(tag, "Player") && tag_used == 7);
+                pass &= ok("u5 small buffer: E_NOT_SUFFICIENT_BUFFER with the size", ((gamertag_fn)gt->vtable[3])(gt, handle, 0, 4, tag, &tag_used) == (int)0x8007007A && tag_used == 7);
+            }
+            typedef int (*user_bool_fn)(object*, void*, unsigned char*);
+            typedef int (*user_u32_fn)(object*, void*, unsigned*);
+            typedef int (*privilege_fn)(object*, void*, unsigned, unsigned, unsigned char*, unsigned*);
+            unsigned char guest = 1, has = 0;
+            unsigned age = 0, reason = 9;
+            pass &= ok("u6 not a guest, adult", ((user_bool_fn)user->vtable[13])(user, handle, &guest) == 0 && guest == 0 &&
+                       ((user_u32_fn)user->vtable[19])(user, handle, &age) == 0 && age == 3);
+            pass &= ok("u6 privilege granted (no account policy)", ((privilege_fn)user->vtable[20])(user, handle, 0, 185, &has, &reason) == 0 && has == 1 && reason == 0);
+            static const unsigned char gs_provider[16] = {0x58, 0x3f, 0x4c, 0x70, 0x29, 0xe6, 0xc2, 0x4c,
+                                                          0xb1, 0x97, 0x30, 0x51, 0x1b, 0x99, 0x6f, 0xe2};
+            static const unsigned char gs_iid[16] = {0xaf, 0xf3, 0xff, 0x1b, 0x4a, 0xf1, 0xa3, 0x40,
+                                                     0x8e, 0x35, 0x9a, 0xda, 0x90, 0x65, 0x93, 0xf9};
+            typedef int (*gs_init_fn)(object*, void*, const char*, unsigned char, async_block*);
+            typedef int (*gs_result_fn)(object*, async_block*, void**);
+            typedef void (*gs_close_fn)(object*, void*);
+            object* gs = 0;
+            pass &= ok("s1 game-save provider served", query(gs_provider, gs_iid, (void**)&gs) == 0 && gs != 0);
+            if (gs) {
+                async_block sb = {uq, 0, 0, {0}};
+                void* save = 0;
+                pass &= ok("s2 a config id with a path separator is refused", ((gs_init_fn)gs->vtable[4])(gs, handle, "a\\b", 0, &sb) == (int)0x80070057);
+                pass &= ok("s2 a foreign user is refused", ((gs_init_fn)gs->vtable[4])(gs, &pass, "fixture", 0, &sb) == (int)0x80070057);
+                pass &= ok("s3 initialize: pending until the work port is dispatched",
+                           ((gs_init_fn)gs->vtable[4])(gs, handle, "fixture-config", 0, &sb) == 0 && ((get_status_fn)tq->vtable[3])(tq, &sb, 0) == E_PENDING);
+                pass &= ok("s3 folder created by DoWork, provider handed out",
+                           ((dispatch_fn)tq->vtable[16])(tq, uq, 0, 0) && ((get_status_fn)tq->vtable[3])(tq, &sb, 0) == 0 &&
+                           ((gs_result_fn)gs->vtable[5])(gs, &sb, &save) == 0 && save != 0);
+                if (save) ((gs_close_fn)gs->vtable[6])(gs, save);
+            }
             async_block nb = {0};
             pass &= ok("u2 XUserAddResult on a block never begun: E_INVALIDARG", ((user_result_fn)user->vtable[8])(user, &nb, &handle) == (int)0x80070057 && handle == 0);
         }
