@@ -111,6 +111,7 @@ struct Backend {
     PFN_vkGetImageMemoryRequirements image_memory_requirements = nullptr;
     PFN_vkBindImageMemory bind_image_memory = nullptr;
     PFN_vkCmdClearColorImage cmd_clear_color_image = nullptr;
+    PFN_vkCmdClearDepthStencilImage cmd_clear_depth_image = nullptr;
     PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
     PFN_vkUnmapMemory unmap_memory = nullptr;
     PFN_vkInvalidateMappedMemoryRanges invalidate_mapped_memory = nullptr;

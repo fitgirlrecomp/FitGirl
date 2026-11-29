@@ -763,6 +763,8 @@ VkFormat vk_format_of(uint32_t dxgi) {
     case 27:
     case 28: return VK_FORMAT_R8G8B8A8_UNORM;
     case 29: return VK_FORMAT_R8G8B8A8_SRGB;
+    case 39: return VK_FORMAT_D32_SFLOAT; // R32_TYPELESS: only used by depth resources (checked below)
+    case 40: return VK_FORMAT_D32_SFLOAT;
     case 41: return VK_FORMAT_R32_SFLOAT;
     case 54: return VK_FORMAT_R16_SFLOAT;
     case 61: return VK_FORMAT_R8_UNORM;
@@ -817,7 +819,7 @@ VkResult one_shot(F record) {
     return r;
 }
 
-void barrier_to_general(VkCommandBuffer cb, VkImage image) {
+void barrier_to_general(VkCommandBuffer cb, VkImage image, VkImageAspectFlags aspect) {
     VkImageMemoryBarrier2 ib{};
     ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -828,8 +830,7 @@ void barrier_to_general(VkCommandBuffer cb, VkImage image) {
     ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ib.image = image;
-    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
-                           VK_REMAINING_ARRAY_LAYERS};
+    ib.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     VkDependencyInfo di{};
     di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     di.imageMemoryBarrierCount = 1;
@@ -861,6 +862,11 @@ void create_image_backing(Resource* r) {
         return;
     }
     const VkFormat format = vk_format_of(r->desc.format);
+    const bool depth_resource = (r->desc.flags & 0x2) != 0; // ALLOW_DEPTH_STENCIL
+    if (format != VK_FORMAT_UNDEFINED && (format == VK_FORMAT_D32_SFLOAT) != depth_resource) {
+        image_refuse(r, "depth format without ALLOW_DEPTH_STENCIL, or the flag on a color format");
+        return;
+    }
     if (format == VK_FORMAT_UNDEFINED) {
         image_refuse(r, "DXGI format has no Vulkan mapping yet");
         return;
@@ -880,6 +886,8 @@ void create_image_backing(Resource* r) {
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (depth_resource)
+        ci.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if ((r->desc.flags & 0x1) != 0) // ALLOW_RENDER_TARGET
         ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if ((r->desc.flags & 0x4) != 0) // ALLOW_UNORDERED_ACCESS
@@ -915,7 +923,9 @@ void create_image_backing(Resource* r) {
     if (vr == VK_SUCCESS)
         vr = b.bind_image_memory(b.device, image, memory, 0);
     if (vr == VK_SUCCESS)
-        vr = one_shot([&](VkCommandBuffer cb) { barrier_to_general(cb, image); });
+        vr = one_shot([&](VkCommandBuffer cb) {
+            barrier_to_general(cb, image, depth_resource ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        });
     if (vr != VK_SUCCESS) {
         Line().str("d3d12_xs.dll: image backing failed").kv("VkResult", static_cast<uint32_t>(vr)).emit();
         if (memory != VK_NULL_HANDLE)

@@ -399,10 +399,10 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         return refuse("rect list with a vertex count other than 3", count);
     if (s->rtv_count != 1)
         return refuse("render target configuration", s->rtv_count, s->dsv);
-    // A bound depth-stencil view is IGNORED (no depth test or write): the pipeline's depth state
-    // is not decoded. Such draws are counted so that a frame using them is not mistaken for a
-    // verified one.
-    if (s->dsv != 0)
+    // A bound depth-stencil view without a depth state on the pipeline is IGNORED (no depth test or
+    // write): the console's depth state is not located. Such draws are counted so that a frame using
+    // them is not mistaken for a verified one.
+    if (s->dsv != 0 && !st.depth.set)
         stats::add(stats::kRdnaDrawsDepthIgnored);
     if (s->viewports != 1 || s->scissors != 1)
         return refuse("viewport / scissor not set");
@@ -460,6 +460,18 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     d.ps_bytes = st.ps_bytes;
     d.ps_textures = st.ps_textures;
     d.rect_list = rect;
+    if (s->dsv != 0 && st.depth.set && st.depth.test) {
+        HeapSlot ds{};
+        ImageRef depth{};
+        if (!heap_locate(s->dsv, &ds) || ds.canonical == nullptr ||
+            ds.canonical->kind != DescriptorKind::dsv ||
+            !resource_image(ds.canonical->resource, &depth) || depth.format != VK_FORMAT_D32_SFLOAT ||
+            depth.width != img.width || depth.height != img.height)
+            return refuse("depth-stencil view does not resolve to a D32 image of the target's size");
+        d.depth = st.depth;
+        d.depth_image = reinterpret_cast<uint64_t>(depth.image);
+        d.depth_owner = const_cast<void*>(ds.canonical->resource);
+    }
     if (!st.blend_ok)
         return refuse("blend state not supported");
     d.blend = st.blend;
