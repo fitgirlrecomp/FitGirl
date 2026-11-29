@@ -177,7 +177,7 @@ void start(void) {
 #ifdef XGR_CALL_SLOT
     put("calling an unimplemented slot\n");
     flush();
-    ((slot13_fn)tq->vtable[13])(tq, (void*)0x1111, (void*)0x2222, (void*)0x3333);
+    ((slot13_fn)tq->vtable[16])(tq, (void*)0x1111, (void*)0x2222, (void*)0x3333);
     put("slot returned\n");
     finish(1, 0);
 #endif
