@@ -25,6 +25,7 @@
 
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -102,7 +103,7 @@ std::vector<uint32_t> assemble(const std::string& path, bool wave64) {
 
 VkDeviceSize kBytes = 8192; // 1 MiB in --va mode
 // --va layout (byte offsets): device pages P0, P1, P2 and the page table
-constexpr uint32_t kP0 = 0, kP1 = 0x10000, kP2 = 0x20000, kVaTable = 0x40000;
+constexpr uint32_t kP0 = 0, kP1 = 0x10000, kVaTable = 0x40000;
 constexpr uint64_t kGuest = 0x300000000ull;
 constexpr uint32_t kVaSpecId = 100;
 // Image kernel layout (bytes from the buffer start).
@@ -119,11 +120,33 @@ void image_descriptor(uint32_t* d, uint64_t base, uint32_t width, uint32_t heigh
     d[3] = 4u | (5u << 3) | (6u << 6) | (7u << 9) | (9u << 28); // dst_sel R G B A, linear, type 2D
 }
 
+// Two results that are not bit-equal but accepted: both NaN (payloads are unspecified) with
+// nan_any, or float values within `ulp` units in the last place or `abs` absolute difference. A
+// value that is infinite or NaN on one side only is never accepted.
+bool float_close(uint32_t a, uint32_t b, bool nan_any, uint32_t ulp, double abs) {
+    float x, y;
+    std::memcpy(&x, &a, 4);
+    std::memcpy(&y, &b, 4);
+    if (x != x || y != y)
+        return nan_any && x != x && y != y;
+    if (std::isinf(x) || std::isinf(y))
+        return false;
+    if (abs > 0 && std::fabs(static_cast<double>(x) - y) <= abs)
+        return true;
+    if (ulp == 0 || (a >> 31) != (b >> 31))
+        return false;
+    const uint32_t d = a > b ? a - b : b - a;
+    return d <= ulp;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string path;
-    bool fault = false, wave64 = false, image_kernel = false, va_mode = false;
+    bool fault = false, wave64 = false, image_kernel = false, va_mode = false, float_inputs = false,
+         nan_any = false;
+    uint32_t tolerance_ulp = 0;
+    double tolerance_abs = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--fault")
@@ -132,6 +155,14 @@ int main(int argc, char** argv) {
             wave64 = true;
         else if (a == "--va")
             va_mode = true;
+        else if (a == "--float-inputs")
+            float_inputs = true;
+        else if (a == "--nan-any")
+            nan_any = true;
+        else if (a == "--tolerance-ulp" && i + 1 < argc)
+            tolerance_ulp = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--tolerance-abs" && i + 1 < argc)
+            tolerance_abs = std::atof(argv[++i]);
         else if (a == "--image-kernel")
             image_kernel = wave64 = true;
         else
@@ -304,6 +335,23 @@ int main(int argc, char** argv) {
         init[1] = static_cast<uint32_t>(data >> 32);
         for (size_t i = 64; i < 96; ++i) // the loads program's input: small integers
             init[i] = static_cast<uint32_t>(2 * (i - 64));
+        if (float_inputs) {
+            // dwords 64..95 (a) and 96..127 (b): special values first, then deterministic values in
+            // [-8, 8) with fractions; no lane has both operands zero, none is denormal.
+            const float a[12] = {0.0f, -0.0f, INFINITY, -INFINITY, NAN, 1.0f, -1.0f, 2.5f, 1e-3f, 100.0f, 3.0f, -7.25f};
+            const float b[12] = {1.0f, 2.0f, -3.0f, INFINITY, 0.5f, NAN, -1.0f, -0.0f, 0.75f, -100.0f, 3.0f, 0.0f};
+            uint32_t seed = 2463534242u;
+            for (unsigned k = 0; k < 64; ++k) {
+                float v;
+                if (k % 32 < 12) {
+                    v = k < 32 ? a[k] : b[k - 32];
+                } else {
+                    seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+                    v = static_cast<float>(static_cast<int32_t>(seed % 2048) - 1024) / 128.0f + 1.0f / 3.0f;
+                }
+                std::memcpy(&init[64 + k], &v, 4);
+            }
+        }
         push = {static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
     }
     std::memcpy(map, init.data(), kBytes);
@@ -422,12 +470,15 @@ int main(int argc, char** argv) {
             if (!r)
                 die(1, "interpreter: " + r.error().message);
         }
-    if (fault)
+    if (fault && (tolerance_ulp != 0 || tolerance_abs != 0 || nan_any)) // outside any tolerance
+        cpu[40] ^= 0x40000000u;
+    else if (fault)
         cpu[image_kernel ? kOut / 4 + 5 : va_mode ? (kP0 + 0x400) / 4 + 3 : 40] ^= 1u;
 
     size_t differ = 0;
     for (size_t i = 0; i < gpu.size(); ++i)
-        if (gpu[i] != cpu[i] && !(va_mode && i * 4 >= kVaTable)) { // (table + dummy page excluded)
+        if (gpu[i] != cpu[i] && !(va_mode && i * 4 >= kVaTable) &&
+            !float_close(gpu[i], cpu[i], nan_any, tolerance_ulp, tolerance_abs)) { // (table + dummy page excluded)
             if (differ++ < 8)
                 std::printf("dword %zu: GPU 0x%08x, interpreter 0x%08x\n", i, gpu[i], cpu[i]);
         }
@@ -440,20 +491,20 @@ int main(int argc, char** argv) {
     if (va_mode) {
         // Independent closed form (guest page 0 = P1, guest page 1 = P0, guest page 2 = P1):
         // the table region and the unmapped / invalid stores must leave everything else alone.
-        std::vector<uint32_t> want = va_init;
+        std::vector<uint32_t> expect = va_init;
         const uint32_t boundary_last = va_init[(kP1 + 0xfffc) / 4], boundary_first = va_init[kP0 / 4];
         for (uint32_t l = 0; l < 32; ++l) {
-            want[(kP1) / 4 + l] = 0xa5a50000u | l; // store through the alias page
-            want[(kP0 + 0x400) / 4 + l] = boundary_last;
-            want[(kP0 + 0x480) / 4 + l] = boundary_first;
-            want[(kP0 + 0x500) / 4 + l] = 0; // invalid address
-            want[(kP0 + 0x580) / 4 + l] = 0; // unmapped address
-            want[(kP0 + 0x600) / 4 + l] = 0xa5a50000u | l; // alias read back
+            expect[(kP1) / 4 + l] = 0xa5a50000u | l; // store through the alias page
+            expect[(kP0 + 0x400) / 4 + l] = boundary_last;
+            expect[(kP0 + 0x480) / 4 + l] = boundary_first;
+            expect[(kP0 + 0x500) / 4 + l] = 0; // invalid address
+            expect[(kP0 + 0x580) / 4 + l] = 0; // unmapped address
+            expect[(kP0 + 0x600) / 4 + l] = 0xa5a50000u | l; // alias read back
         }
         size_t bad = 0;
         for (size_t i = 0; i < gpu.size(); ++i)
-            if (i * 4 < kVaTable && gpu[i] != want[i] && bad++ < 8)
-                std::printf("closed form dword %zu: GPU 0x%08x, expected 0x%08x\n", i, gpu[i], want[i]);
+            if (i * 4 < kVaTable && gpu[i] != expect[i] && bad++ < 8)
+                std::printf("closed form dword %zu: GPU 0x%08x, expected 0x%08x\n", i, gpu[i], expect[i]);
         // The stores to the invalid and the unmapped address must have landed in the dummy page.
         const uint64_t dummy_off = va_table.dummy_device() - address;
         for (uint32_t l = 0; l < 32; ++l)
