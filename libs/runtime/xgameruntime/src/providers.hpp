@@ -1,6 +1,8 @@
 // Provider table of QueryApiImpl (providers.cpp).
 #pragma once
 
+#include <stdint.h>
+
 namespace rt::com {
 struct Object;
 }
@@ -19,5 +21,12 @@ struct Lookup {
 void setup_providers();
 
 Lookup find_provider(const void* provider, const void* iid);
+
+// The one local user (providers.cpp), for other areas.
+bool is_local_user(const void* user);
+uint64_t local_user_xuid();
+
+// Game saves (gamesave.cpp).
+void setup_gamesave(void** vt);
 
 } // namespace xgr

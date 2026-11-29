@@ -42,6 +42,15 @@ constexpr FormatInfo format_info(uint32_t f) {
         return {2, 1, false}; // B5G6R5, B5G5R5A1, B4G4R4A4
     if (f >= 87 && f <= 93)
         return {4, 1, false}; // B8G8R8A8/X8 family, R10G10B10_XR_BIAS_A2
+    // Xbox extensions (DirectXTex, MIT: XBOX_DXGI_FORMAT_*): 116 R10G10B10_7E3_A2_FLOAT and
+    // 117 R10G10B10_6E4_A2_FLOAT (32-bit packed); 118 D16_UNORM_S8_UINT and its views 119
+    // R16_UNORM_X8_TYPELESS / 120 X16_TYPELESS_G8_UINT. On the console the depth and stencil
+    // are separate planes (2 + 1 bytes); 4 bytes per element is an upper bound used for sizes
+    // here (HYPOTHESIS for the console's own size).
+    if (f == 116 || f == 117)
+        return {4, 1, false};
+    if (f >= 118 && f <= 120)
+        return {4, 1, f == 118};
     return {0, 0, false};
 }
 
