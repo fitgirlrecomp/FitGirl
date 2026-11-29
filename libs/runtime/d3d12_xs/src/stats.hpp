@@ -40,6 +40,7 @@ enum Counter : unsigned {
     kRdnaDrawsRefused,     // RDNA draws refused (reason logged)
     kFinalPipelines,       // console slot 55 final graphics pipelines (recorded, not executable)
     kClears,               // ClearRenderTargetView recorded (vkCmdClearColorImage)
+    kPresentsShown,        // render targets actually presented to a window swapchain
     kPresents,             // queue slot 35 present requests (recorded; no display output yet)
     kFrameEventWaits,      // device slot 80 calls (frame event wait, ASSUMED)
     kCount

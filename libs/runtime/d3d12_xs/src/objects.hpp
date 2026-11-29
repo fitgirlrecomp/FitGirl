@@ -216,6 +216,9 @@ struct ImageRef {
 };
 // False when `resource` is not one of our 2D textures, or its format/sample count has no
 // mapping yet (logged once per resource).
+// Presents the contents of a render-target resource into a window of this process (queue
+// present). False when nothing was shown. D3D12XS_PRESENT=0 disables it.
+bool present_render_target(const void* resource);
 bool resource_image(const void* resource, ImageRef* out);
 // The render-target resource whose memory starts at `address` and whose image holds its contents
 // (it has been used as a target), with a reference added; null when none.

@@ -151,8 +151,8 @@ void execute_command_lists_x(Object* self, uint32_t count, CommandList* const* l
 // The plane description the first call reached holds the 3840 x 2160 (0xf00 x 0x870) render
 // target resource (the one the barrier on list slot 146 transitions to RENDER_TARGET), scale
 // (1.0, 1.0) and the same extent. There is no swapchain or window yet: this RECORDS the request
-// (stats `presents`, log) and returns S_OK without producing output; no presented frame is
-// claimed anywhere.
+// and then presents the render target (presentation.cpp); `presents` counts requests,
+// `presents_shown` what reached a swapchain.
 HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, const void* extra) {
     static constinit uint64_t calls = 0;
     stats::add(stats::kPresents);
@@ -183,6 +183,10 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
         if (plane != nullptr)
             resource_dump_ppm(reinterpret_cast<const void*>(plane[0]), "frame");
     }
+    // Show the first plane's render target (the plane description starts with the resource).
+    if (entries != nullptr && count != 0 && entries[2] != 0)
+        present_render_target(
+            reinterpret_cast<const void*>(*reinterpret_cast<const uint64_t*>(entries[2])));
     (void)self;
     return kOk;
 }
