@@ -53,6 +53,15 @@ typedef struct { unsigned long long total, installed, launch; unsigned char laun
 typedef int (*register_fn)(object*, void*, void*, void (*)(void*, void*), u64*);
 typedef unsigned char (*unregister_fn)(object*, void*, u64, unsigned char);
 typedef void (*close_monitor_fn)(object*, void*);
+/* Accessibility provider {3e241977-6237-41e9-8559-102c2d9983f1}, iid {d722b373-8c4d-4692-9e51-d6ad9b37aa7d}. */
+static const unsigned char access_provider[16] = {0x77, 0x19, 0x24, 0x3e, 0x37, 0x62, 0xe9, 0x41,
+                                                  0x85, 0x59, 0x10, 0x2c, 0x2d, 0x99, 0x83, 0xf1};
+static const unsigned char access_iid[16] = {0x73, 0xb3, 0x22, 0xd7, 0x4d, 0x8c, 0x92, 0x46,
+                                             0x9e, 0x51, 0xd6, 0xad, 0x9b, 0x37, 0xaa, 0x7d};
+typedef int (*voices_fn)(object*, void*, void (*)(void*, const void*));
+typedef int (*synth_fn)(object*, void**);
+static int voices_seen = 0;
+static void voice_seen(void* context, const void* voice) { (void)context; (void)voice; ++voices_seen; }
 static void changed(void* context, void* monitor) { (void)context; (void)monitor; }
 typedef void (*progress_fn)(object*, void*, progress_t*);
 static int streq(const char* a, const char* b) { while (*a && *a == *b) a++, b++; return *a == *b; }
@@ -133,6 +142,15 @@ void start(void) {
     unsigned long long used = 0;
     pass &= ok("p6 persistent storage path from XGR_PERSISTENT_LOCAL_STORAGE", query(storage_provider, storage_iid, (void**)&st) == 0 && st &&
                ((strbuf_used_fn)st->vtable[4])(st, sizeof path, path, &used) == 0 && streq(path, "S:\\fixture") && used == 11);
+    object* acc = 0;
+    pass &= ok("a1 accessibility provider served", query(access_provider, access_iid, (void**)&acc) == 0 && acc != 0);
+    if (acc) {
+        void* synth = 0;
+        pass &= ok("a2 XSpeechSynthesizerCreate gives a handle", ((synth_fn)acc->vtable[9])(acc, &synth) == 0 && synth != 0);
+        pass &= ok("a2 null out pointer is E_POINTER", ((synth_fn)acc->vtable[9])(acc, 0) == (int)0x80004003);
+        pass &= ok("a3 no installed voice: callback not called", ((voices_fn)acc->vtable[8])(acc, (void*)0x1234, voice_seen) == 0 && voices_seen == 0);
+        pass &= ok("a3 null callback is E_INVALIDARG", ((voices_fn)acc->vtable[8])(acc, 0, 0) == (int)0x80070057);
+    }
 #ifdef XGR_CALL_SLOT
     put("calling an unimplemented slot\n");
     flush();

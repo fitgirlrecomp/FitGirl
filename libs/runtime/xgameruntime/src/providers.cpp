@@ -61,6 +61,13 @@
 //                   comes in rdx and is returned. Layer-defined values: family "Xbox", form
 //                   "Xbox Series X" (the console profile this layer emulates), OS 10.0.25398.0
 //                   (the build the title passes to InitializeApiImplEx2).
+//   accessibility [9] XSpeechSynthesizerCreate(XSpeechSynthesizerHandle*): one out pointer to a
+//                   title global (confirmed at the call site, boot s12). This layer has no
+//                   speech engine: the synthesizer exists but has no voice, so narration is
+//                   silent (the other speech methods are diagnostic slots until called).
+//   accessibility [8] XSpeechSynthesizerEnumerateInstalledVoices(context, callback): a title
+//                   global and a title function (confirmed at the call site): no voice is
+//                   installed, so the callback is not called.
 //   task queue [29] the runtime's debug check that the calling thread is not time-critical,
 //                   made at the start of every runtime API. There is nothing to check here,
 //                   so it does nothing (hypothesis from the reference study: no arguments,
@@ -116,6 +123,11 @@ constexpr Guid kHdr = guid("03f0fe74-fdd9-4e5c-b630-f9339c47acc5");
 constexpr Guid kHdrIid = guid("35f07670-706e-4bfb-9476-090798c5ebf3");
 // Asked for after the device is created (boot2-20261127T124701Z-cid1); provider == iid.
 constexpr Guid kAnalytics = guid("b884675d-b738-4a9c-815d-9a9a1e0c6c9b");
+// Accessibility (closed captions, high contrast, speech to text, speech synthesis): the area
+// name is a hypothesis from the reference study; asked for by the title after the HDR query
+// (boot s11). Every method is a diagnostic slot until the title's call sites confirm one.
+constexpr Guid kAccessibility = guid("3e241977-6237-41e9-8559-102c2d9983f1");
+constexpr Guid kAccessibilityIid = guid("d722b373-8c4d-4692-9e51-d6ad9b37aa7d");
 
 constinit void* g_vt_queue[kSlots] = {};
 constinit void* g_vt_networking[kSlots] = {};
@@ -126,6 +138,7 @@ constinit void* g_vt_package[kSlots] = {};
 constinit void* g_vt_storage[kSlots] = {};
 constinit void* g_vt_hdr[kSlots] = {};
 constinit void* g_vt_analytics[kSlots] = {};
+constinit void* g_vt_accessibility[kSlots] = {};
 
 constinit Object g_queue{g_vt_queue, "xgameruntime.dll", "task-queue", &kTaskQueue};
 constinit Object g_networking{g_vt_networking, "xgameruntime.dll", "networking", &kNetworkingIid};
@@ -136,6 +149,8 @@ constinit Object g_package{g_vt_package, "xgameruntime.dll", "package", &kPackag
 constinit Object g_analytics{g_vt_analytics, "xgameruntime.dll", "analytics", &kAnalytics};
 constinit Object g_hdr{g_vt_hdr, "xgameruntime.dll", "display-hdr", &kHdrIid};
 constinit Object g_storage{g_vt_storage, "xgameruntime.dll", "persistent-storage", &kStorageIid};
+constinit Object g_accessibility{g_vt_accessibility, "xgameruntime.dll", "accessibility",
+                                 &kAccessibilityIid};
 
 struct Entry {
     const Guid* provider;
@@ -152,6 +167,7 @@ constinit Entry g_entries[] = {
     {&kStorage, &kStorageIid, &g_storage},
     {&kHdr, &kHdrIid, &g_hdr},
     {&kAnalytics, &kAnalytics, &g_analytics},
+    {&kAccessibility, &kAccessibilityIid, &g_accessibility},
 };
 
 // ---- Task queue ---------------------------------------------------------------------------
@@ -731,6 +747,36 @@ bool is_packaged(const Object* self) {
     return true;
 }
 
+// ---- Accessibility ------------------------------------------------------------------------
+
+constexpr uint32_t kSynthesizerMagic = 0x48545953; // "SYTH"
+struct Synthesizer {
+    uint32_t magic;
+    uint32_t refs;
+};
+
+HRESULT speech_create(const Object* self, Synthesizer** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 9, "XSpeechSynthesizerCreate (no voice installed: silent)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(out));
+    if (out == nullptr)
+        return kPointer;
+    auto* s = static_cast<Synthesizer*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Synthesizer)));
+    if (s == nullptr)
+        return kOutOfMemory;
+    *s = Synthesizer{kSynthesizerMagic, 1};
+    *out = s;
+    return kOk;
+}
+
+HRESULT speech_enumerate_voices(const Object* self, void* context, const void* callback) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 8, "XSpeechSynthesizerEnumerateInstalledVoices (none installed)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(context),
+             reinterpret_cast<uint64_t>(callback));
+    return callback == nullptr ? kInvalidArg : kOk;
+}
+
 } // namespace
 
 void setup_providers() {
@@ -755,6 +801,8 @@ void setup_providers() {
     g_vt_storage[3] = reinterpret_cast<void*>(&storage_path_size);
     g_vt_storage[4] = reinterpret_cast<void*>(&storage_path);
     g_vt_hdr[4] = reinterpret_cast<void*>(&try_enable_hdr);
+    g_vt_accessibility[8] = reinterpret_cast<void*>(&speech_enumerate_voices);
+    g_vt_accessibility[9] = reinterpret_cast<void*>(&speech_create);
 }
 
 Lookup find_provider(const void* provider, const void* iid) {
