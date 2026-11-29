@@ -20,6 +20,11 @@ p5 another monitor cannot unregister this token observed=1 expected=1 ok
 p5 owner unregisters exactly once observed=1 expected=1 ok
 p5 close reclaims notification registrations observed=1 expected=1 ok
 p6 persistent storage path from XGR_PERSISTENT_LOCAL_STORAGE observed=1 expected=1 ok
+a1 accessibility provider served observed=1 expected=1 ok
+a2 XSpeechSynthesizerCreate gives a handle observed=1 expected=1 ok
+a2 null out pointer is E_POINTER observed=1 expected=1 ok
+a3 no installed voice: callback not called observed=1 expected=1 ok
+a3 null callback is E_INVALIDARG observed=1 expected=1 ok
 querying
 g4 QueryApiImpl refuses with REGDB_E_CLASSNOTREG observed=1 expected=1 ok
 g4 out pointer cleared observed=1 expected=1 ok
