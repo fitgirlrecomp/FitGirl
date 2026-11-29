@@ -1067,12 +1067,12 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 if (!c.active(lane))
                     continue;
                 const float uu = f(wave.v[in.vaddr][lane]) * static_cast<float>(t.width);
-                const float vv = f(wave.v[in.vaddr + 1][lane]) * static_cast<float>(t.height);
+                const float vv = f(wave.v[mimg_address(in, 1)][lane]) * static_cast<float>(t.height);
                 float lambda = 0;
                 if (implicit) {
                     const unsigned q = lane & ~3u;
                     auto coord = [&](unsigned l, unsigned k) {
-                        return f(wave.v[in.vaddr + k][l]) *
+                        return f(wave.v[mimg_address(in, k)][l]) *
                                static_cast<float>(k == 0 ? t.width : t.height);
                     };
                     const float dudx = coord(q + 1, 0) - coord(q, 0), dvdx = coord(q + 1, 1) - coord(q, 1);
@@ -1316,7 +1316,7 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 if (!c.active(lane))
                     continue;
                 const uint32_t x = wave.v[in.vaddr][lane];
-                const uint32_t y = in.dim == 1 ? wave.v[in.vaddr + 1][lane] : 0;
+                const uint32_t y = in.dim == 1 ? wave.v[mimg_address(in, 1)][lane] : 0;
                 const bool inside = x < t.width && y < t.height;
                 const uint64_t at = t.base + (uint64_t{y} * t.width + x) * bpp;
                 uint32_t ch[4] = {0, 0, 0, 0x3f800000};

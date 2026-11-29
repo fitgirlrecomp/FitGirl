@@ -102,7 +102,7 @@ struct Backend {
     PFN_vkCmdPushConstants cmd_push_constants = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkGetBufferDeviceAddress buffer_device_address_of = nullptr;
-    uint32_t max_image_dimension_2d = 0;
+    uint32_t max_image_dimension_2d = 0, max_image_array_layers = 0;
     uint32_t max_push_constants = 0; // VkPhysicalDeviceLimits::maxPushConstantsSize
     float timestamp_period = 0;      // ... ::timestampPeriod (ns per tick; 0: none)
     uint32_t timestamp_valid_bits = 0; // of the queue family used

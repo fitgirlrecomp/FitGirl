@@ -68,7 +68,7 @@ XSH_API uint32_t xsh_describe_texture(const uint32_t* d, xsh_texture_view* out, 
         }
         *out = {r->address,  r->format,     r->texel_bytes, r->width, r->height,
                 {r->swizzle[0], r->swizzle[1], r->swizzle[2], r->swizzle[3]},
-                r->levels};
+                r->levels, r->layers, r->arrayed ? 1u : 0u};
         copy_message("", message, message_bytes);
         return XSH_OK;
     } catch (...) {
@@ -158,6 +158,7 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                         xsh_rdna_texture x{};
                         std::memcpy(x.image, t.image, sizeof x.image);
                         std::memcpy(x.sampler, t.sampler, sizeof x.sampler);
+                        x.arrayed = t.arrayed ? 1u : 0u;
                         o->textures.push_back(x);
                     }
                     for (const auto& n : io.nodes)

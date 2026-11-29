@@ -74,6 +74,62 @@ TEST_CASE("rdna resource: T# to a Vulkan view") {
     CHECK_FALSE(describe_texture(mips).has_value());
 }
 
+TEST_CASE("rdna resource: 2D array T# and the 2D pitch field") {
+    auto t = tsharp(56, 16, 8, 0, 13);
+    t[4] = 4; // DEPTH: last layer 4
+    auto a = describe_texture(t);
+    REQUIRE_MESSAGE(a.has_value(), (a ? "" : a.error()));
+    CHECK(a->arrayed);
+    CHECK(a->layers == 5);
+    t[4] = 0; // a one-layer array is still an array
+    a = describe_texture(t);
+    REQUIRE(a.has_value());
+    CHECK(a->arrayed);
+    CHECK(a->layers == 1);
+    t[4] = 4u | (2u << 16); // BASE_ARRAY 2
+    auto based = describe_texture(t);
+    REQUIRE_FALSE(based.has_value());
+    CHECK(based.error().find("base array") != std::string::npos);
+    // 2D: DEPTH (and PITCH_MSB) hold pitch - 1; accepted only when the pitch is the width.
+    auto p = tsharp(56, 16, 8);
+    auto plain = describe_texture(p);
+    REQUIRE(plain.has_value());
+    CHECK_FALSE(plain->arrayed);
+    CHECK(plain->layers == 1);
+    p[4] = 15;
+    CHECK(describe_texture(p).has_value());
+    p[4] = 31;
+    auto wide = describe_texture(p);
+    REQUIRE_FALSE(wide.has_value());
+    CHECK(wide.error().find("pitch") != std::string::npos);
+    p[4] = 15u | (1u << 13); // PITCH_MSB set: pitch 8192 + 16
+    CHECK_FALSE(describe_texture(p).has_value());
+}
+
+TEST_CASE("rdna resource: dim 2D_ARRAY samples make arrayed bindings") {
+    auto w = rdna_test::assemble(R"(
+  image_sample_lz v[8:11], [v2, v3, v7], s[24:31], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+  image_sample_lz v[12:15], v[2:3], s[32:39], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+  s_endpgm
+)", true);
+    if (!w) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    auto p = decode(*w);
+    REQUIRE(p.has_value());
+    REQUIRE((*p)[0].nsa_dwords == 1);
+    CHECK(mimg_address((*p)[0], 0) == 2);
+    CHECK(mimg_address((*p)[0], 1) == 3);
+    CHECK(mimg_address((*p)[0], 2) == 7);
+    CHECK(mimg_address((*p)[1], 1) == 3); // contiguous: vaddr + k
+    auto b = find_texture_bindings(*p, 40);
+    REQUIRE_MESSAGE(b.has_value(), (b ? "" : b.error()));
+    REQUIRE(b->bindings.size() == 2);
+    CHECK(b->bindings[0].arrayed);
+    CHECK_FALSE(b->bindings[1].arrayed);
+}
+
 TEST_CASE("rdna resource: S# to a Vulkan sampler") {
     std::array<uint32_t, 4> s{};
     s[0] = 2u | (0u << 3) | (1u << 6); // clamp x edge, y wrap, z mirror

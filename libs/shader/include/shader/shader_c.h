@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 8u /* 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
+#define XSH_ABI_VERSION 9u /* 9: 2D array textures (xsh_rdna_texture.arrayed, xsh_texture_view.layers / arrayed); 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -116,6 +116,7 @@ typedef struct xsh_rdna_node {
 typedef struct xsh_rdna_texture {
     int32_t image[8];
     int32_t sampler[4];
+    uint32_t arrayed; /* ABI 9: sampled as a 2D array (bind a 2D array view) */
 } xsh_rdna_texture;
 
 typedef struct xsh_rdna_result {
@@ -155,6 +156,7 @@ typedef struct xsh_texture_view {
     uint32_t format, texel_bytes, width, height;
     uint32_t swizzle[4]; /* VkComponentSwizzle for R, G, B, A */
     uint32_t levels;     /* mip levels from 0 */
+    uint32_t layers, arrayed; /* ABI 9: array layers from 0; T# type 2D array */
 } xsh_texture_view;
 typedef struct xsh_sampler_state {
     uint32_t mag_filter, min_filter, mipmap_mode;

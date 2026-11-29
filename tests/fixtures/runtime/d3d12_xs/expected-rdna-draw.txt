@@ -63,6 +63,19 @@ a T# with one level samples level 0 observed=1 expected=1 ok
 mip filter none samples the base level despite min LOD 3 observed=1 expected=1 ok
 impossible mip range: list executes observed=1 expected=1 ok
 impossible mip range: draw refused observed=1 expected=1 ok
+array memory observed=1 expected=1 ok
+2D array pipeline observed=1 expected=1 ok
+slice 0 samples layer 0 observed=1 expected=1 ok
+slice 1 samples layer 1 observed=1 expected=1 ok
+slice 1.4 rounds to layer 1 observed=1 expected=1 ok
+slice 1.6 rounds to layer 2 observed=1 expected=1 ok
+slice 9 clamps to the last layer observed=1 expected=1 ok
+slice -4 clamps to layer 0 observed=1 expected=1 ok
+array T# with base array 1: refused observed=1 expected=1 ok
+2D T# sampled by a 2D array instruction: refused observed=1 expected=1 ok
+array T# sampled by a 2D instruction: refused observed=1 expected=1 ok
+2D T# with a custom pitch of 8 texels (width 4): refused observed=1 expected=1 ok
+2D T# whose pitch is its width: sampled observed=1 expected=1 ok
 depth texture observed=1 expected=1 ok
 DSV heap observed=1 expected=1 ok
 depth pipelines observed=1 expected=1 ok
