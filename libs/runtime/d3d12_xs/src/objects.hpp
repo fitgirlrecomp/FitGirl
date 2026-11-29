@@ -288,6 +288,7 @@ bool resource_image(const void* resource, ImageRef* out);
 void* resource_rendered_at(uint64_t address, ImageRef* out);
 bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba);
 bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
+bool allocation_overlaps(uint64_t va, uint64_t bytes);
 bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and
 // writes it as a binary PPM through dump_blob(kind, ...). False when it cannot (logged).
