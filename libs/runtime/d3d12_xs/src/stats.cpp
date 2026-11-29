@@ -45,6 +45,7 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "descriptors_stale_at_submit",
                                         "presents",
                                         "frame_event_waits"};
+static_assert(sizeof(kNames) / sizeof(kNames[0]) == kCount, "one name per counter, in enum order");
 } // namespace
 
 void add(Counter c, uint64_t n) {
@@ -55,12 +56,16 @@ uint64_t get(Counter c) {
     return __atomic_load_n(&g_counters[c], __ATOMIC_RELAXED);
 }
 
+// Several lines: rt::Line holds 512 bytes, and one line silently dropped the later counters.
 void print_summary() {
-    rt::Line l;
-    l.str("d3d12_xs.dll: stats");
-    for (unsigned i = 0; i < kCount; ++i)
-        l.str(" ").str(kNames[i]).str("=").dec(__atomic_load_n(&g_counters[i], __ATOMIC_RELAXED));
-    l.emit();
+    constexpr unsigned kPerLine = 8;
+    for (unsigned first = 0; first < kCount; first += kPerLine) {
+        rt::Line l;
+        l.str("d3d12_xs.dll: stats");
+        for (unsigned i = first; i < kCount && i < first + kPerLine; ++i)
+            l.str(" ").str(kNames[i]).str("=").dec(__atomic_load_n(&g_counters[i], __ATOMIC_RELAXED));
+        l.emit();
+    }
 }
 
 } // namespace d3d::stats
