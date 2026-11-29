@@ -41,6 +41,8 @@ enum Counter : unsigned {
     kFinalPipelines,       // console slot 55 final graphics pipelines (recorded, not executable)
     kClears,               // ClearRenderTargetView recorded (vkCmdClearColorImage)
     kPresentsShown,        // render targets actually presented to a window swapchain
+    kDescriptorsUpdated,   // textured draws rewritten at submission (descriptors changed)
+    kDescriptorsStale,     // ... that changed but kept the recorded descriptors
     kPresents,             // queue slot 35 present requests (recorded; no display output yet)
     kFrameEventWaits,      // device slot 80 calls (frame event wait, ASSUMED)
     kCount

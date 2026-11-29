@@ -29,11 +29,12 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
              reinterpret_cast<uint64_t>(lists));
     if (count == 0 || lists == nullptr)
         return;
-    VkCommandBufferSubmitInfo cbs[kMaxLists];
+    VkCommandBufferSubmitInfo cbs[2 * kMaxLists]; // each list may need a prologue
     Recording* ownership[kMaxLists];
     if (count > kMaxLists)
         rt::stub("d3d12_xs.dll", "ID3D12CommandQueue::ExecuteCommandLists(more than 256 lists)",
                  __builtin_return_address(0), count, 0, 0, 0);
+    uint32_t total = 0;
     for (uint32_t i = 0; i < count; ++i) {
         CommandList* l = lists[i];
         if (l == nullptr || l->meta.magic != kObjectMagic || l->recording)
@@ -41,13 +42,18 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
                      "ID3D12CommandQueue::ExecuteCommandLists(open or foreign list)",
                      __builtin_return_address(0), i, reinterpret_cast<uint64_t>(l), 0, 0);
         ownership[i] = l->ownership;
-        cbs[i] = VkCommandBufferSubmitInfo{};
-        cbs[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-        cbs[i].commandBuffer = l->cb;
+        if (const VkCommandBuffer prologue = rdna_refresh_descriptors(l)) {
+            cbs[total] = VkCommandBufferSubmitInfo{};
+            cbs[total].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbs[total++].commandBuffer = prologue;
+        }
+        cbs[total] = VkCommandBufferSubmitInfo{};
+        cbs[total].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cbs[total++].commandBuffer = l->cb;
     }
     VkSubmitInfo2 si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    si.commandBufferInfoCount = count;
+    si.commandBufferInfoCount = total;
     si.pCommandBufferInfos = cbs;
     stats::add(stats::kQueueSubmits);
     const VkResult r = submit_recordings(si, ownership, count);

@@ -18,6 +18,7 @@ struct Backend {
     uint32_t queue_family = 0;
     VkQueue queue = VK_NULL_HANDLE; // graphics + compute; D3D12 queues share it for now
     bool graphics = false;
+    bool update_after_bind = false; // sampled image and sampler descriptors
     bool geometry_shader = false; // geometryShader enabled (rect list emulation)
     VkPhysicalDeviceLimits limits{};
     bool timeline_semaphore = false;

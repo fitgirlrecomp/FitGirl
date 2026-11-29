@@ -41,6 +41,8 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "final_pipelines",
                                         "clears",
                                         "presents_shown",
+                                        "descriptors_updated_at_submit",
+                                        "descriptors_stale_at_submit",
                                         "presents",
                                         "frame_event_waits"};
 } // namespace
