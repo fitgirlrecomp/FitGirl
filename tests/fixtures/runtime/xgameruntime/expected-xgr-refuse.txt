@@ -9,6 +9,14 @@ t2 QueryInterface(other) is E_NOINTERFACE observed=1 expected=1 ok
 t3 XTaskQueueCreate(ThreadPool, Manual) observed=1 expected=1 ok
 t3 invalid dispatch mode is E_INVALIDARG observed=1 expected=1 ok
 t3 null out pointer is E_POINTER observed=1 expected=1 ok
+t4 process task queue exists observed=1 expected=1 ok
+t5 XTaskQueueDuplicateHandle gives the same queue observed=1 expected=1 ok
+t5 duplicating a non-queue is E_INVALIDARG observed=1 expected=1 ok
+t6 XTaskQueueGetPort work and completion are distinct observed=1 expected=1 ok
+t6 port 2 is E_INVALIDARG observed=1 expected=1 ok
+t7 composite over one work port (the title's call) observed=1 expected=1 ok
+t7 composite over a non-port is E_INVALIDARG observed=1 expected=1 ok
+t8 a queue a composite holds survives its handles' close observed=1 expected=1 ok
 p1 title id read from MicrosoftGame.Config observed=1 expected=1 ok
 p2 package identifier is the title id in hex observed=1 expected=1 ok
 p2 small buffer is E_NOT_SUFFICIENT_BUFFER observed=1 expected=1 ok
