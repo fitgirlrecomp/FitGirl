@@ -5,6 +5,9 @@
 // they are hypotheses until each area's methods are confirmed at the title's call sites.
 //
 // Implemented:
+//   task queue and XAsync: xasync.cpp (dispatch modes, XAsync state machine).
+//   user       [7]  XUserAddAsync(options, XAsyncBlock*), [8] XUserAddResult(block, XUserHandle*):
+//                   confirmed at the call sites (boot s13); one local user, signed in, offline.
 //   task queue [12] XTaskQueueCreate: confirmed at the title's call site (its queue wrapper
 //                   keeps the work and completion modes and passes &handle as the third
 //                   argument). The queue cannot run anything yet: every other task-queue
@@ -90,6 +93,7 @@
 //                   so it does nothing (hypothesis from the reference study: no arguments,
 //                   and the title ignores the result).
 #include "providers.hpp"
+#include "xasync.hpp"
 
 #include <rt/com.hpp>
 #include <rt/guid.hpp>
@@ -187,159 +191,6 @@ constinit Entry g_entries[] = {
     {&kAccessibility, &kAccessibilityIid, &g_accessibility},
 };
 
-// ---- Task queue ---------------------------------------------------------------------------
-
-// XTaskQueueDispatchMode (public GDK header XTaskQueue.h): Manual, ThreadPool,
-// SerializedThreadPool, Immediate.
-constexpr uint32_t kDispatchModes = 4;
-constexpr uint32_t kQueueMagic = 0x51554555; // "UEUQ"
-
-struct Queue;
-// XTaskQueuePort Work (0) and Completion (1): each queue owns one port object of each.
-constexpr uint32_t kPortMagic = 0x54524f50; // "PORT"
-struct Port {
-    uint32_t magic;
-    uint32_t index;
-    Queue* queue;
-};
-struct Queue {
-    uint32_t magic;
-    uint32_t work_mode;
-    uint32_t completion_mode;
-    uint32_t refs;
-    Port port[2];
-    Port* target[2]; // where work and completions go: its own ports, or a composite's ports
-};
-
-HRESULT queue_create(const Object* self, uint32_t work_mode, uint32_t completion_mode,
-                     Queue** out) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 12, "XTaskQueueCreate", &calls, __builtin_return_address(0), work_mode,
-             completion_mode, reinterpret_cast<uint64_t>(out));
-    if (out == nullptr)
-        return kPointer;
-    *out = nullptr;
-    if (work_mode >= kDispatchModes || completion_mode >= kDispatchModes)
-        return kInvalidArg;
-    auto* q = static_cast<Queue*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Queue)));
-    if (q == nullptr)
-        return kOutOfMemory;
-    *q = Queue{kQueueMagic, work_mode, completion_mode, 1, {{kPortMagic, 0, q}, {kPortMagic, 1, q}},
-               {&q->port[0], &q->port[1]}};
-    *out = q;
-    rt::Line()
-        .str("xgameruntime: task-queue created")
-        .kv("handle", reinterpret_cast<uint64_t>(q))
-        .kv("work", work_mode)
-        .kv("completion", completion_mode)
-        .emit();
-    return kOk;
-}
-
-extern Queue g_process_queue;
-constinit Queue g_process_queue{kQueueMagic, 1, 1, 1, // ThreadPool, ThreadPool; never freed
-                                {{kPortMagic, 0, &g_process_queue}, {kPortMagic, 1, &g_process_queue}},
-                                {&g_process_queue.port[0], &g_process_queue.port[1]}};
-
-// XTaskQueueCreateComposite(workPort, completionPort, XTaskQueueHandle*): a queue that owns no
-// dispatch of its own; its work and completions go to the given ports (the title passes one
-// queue's Work port for both, boot s12). The ports' queues get a reference each.
-HRESULT queue_create_composite(const Object* self, Port* work, Port* completion, Queue** out) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 13, "XTaskQueueCreateComposite", &calls, __builtin_return_address(0),
-             reinterpret_cast<uint64_t>(work), reinterpret_cast<uint64_t>(completion),
-             reinterpret_cast<uint64_t>(out));
-    if (out == nullptr)
-        return kPointer;
-    *out = nullptr;
-    if (work == nullptr || completion == nullptr || work->magic != kPortMagic ||
-        completion->magic != kPortMagic)
-        return kInvalidArg;
-    auto* q = static_cast<Queue*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Queue)));
-    if (q == nullptr)
-        return kOutOfMemory;
-    *q = Queue{kQueueMagic, work->queue->work_mode, completion->queue->completion_mode, 1,
-               {{kPortMagic, 0, q}, {kPortMagic, 1, q}}, {work, completion}};
-    __atomic_add_fetch(&work->queue->refs, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&completion->queue->refs, 1, __ATOMIC_RELAXED);
-    *out = q;
-    rt::Line()
-        .str("xgameruntime: composite task-queue created")
-        .kv("handle", reinterpret_cast<uint64_t>(q))
-        .kv("work_port_of", reinterpret_cast<uint64_t>(work->queue))
-        .kv("completion_port_of", reinterpret_cast<uint64_t>(completion->queue))
-        .emit();
-    return kOk;
-}
-
-// XTaskQueueCloseHandle(queue): drops one reference; the last one frees the queue (a composite
-// then drops its references on its ports' queues). The process queue is never freed.
-void queue_release_ref(Queue* q) {
-    if (q == nullptr || q == &g_process_queue)
-        return;
-    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) != 0)
-        return;
-    Queue* targets[2] = {q->target[0]->queue, q->target[1]->queue};
-    q->magic = 0;
-    HeapFree(GetProcessHeap(), 0, q);
-    for (Queue* t : targets)
-        if (t != q)
-            queue_release_ref(t);
-}
-
-void queue_close(const Object* self, Queue* queue) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 17, "XTaskQueueCloseHandle", &calls, __builtin_return_address(0),
-             reinterpret_cast<uint64_t>(queue));
-    if (queue == nullptr || queue->magic != kQueueMagic)
-        rt::stub("xgameruntime.dll", "XTaskQueueCloseHandle (not a queue)",
-                 __builtin_return_address(0), reinterpret_cast<uint64_t>(queue), 0, 0, 0);
-    queue_release_ref(queue);
-}
-
-HRESULT queue_get_port(const Object* self, Queue* queue, uint32_t port, Port** out) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 14, "XTaskQueueGetPort", &calls, __builtin_return_address(0),
-             reinterpret_cast<uint64_t>(queue), port, reinterpret_cast<uint64_t>(out));
-    if (out == nullptr)
-        return kPointer;
-    *out = nullptr;
-    if (queue == nullptr || queue->magic != kQueueMagic || port > 1)
-        return kInvalidArg;
-    *out = &queue->port[port];
-    return kOk;
-}
-
-HRESULT queue_duplicate(const Object* self, Queue* queue, Queue** out) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 15, "XTaskQueueDuplicateHandle", &calls, __builtin_return_address(0),
-             reinterpret_cast<uint64_t>(queue), reinterpret_cast<uint64_t>(out));
-    if (out == nullptr)
-        return kPointer;
-    *out = nullptr;
-    if (queue == nullptr || queue->magic != kQueueMagic)
-        return kInvalidArg;
-    __atomic_add_fetch(&queue->refs, 1, __ATOMIC_RELAXED);
-    *out = queue;
-    return kOk;
-}
-
-bool process_queue(const Object* self, Queue** out) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 25, "XTaskQueueGetCurrentProcessTaskQueue", &calls, __builtin_return_address(0),
-             reinterpret_cast<uint64_t>(out));
-    if (out == nullptr)
-        return false;
-    __atomic_add_fetch(&g_process_queue.refs, 1, __ATOMIC_RELAXED);
-    *out = &g_process_queue;
-    return true;
-}
-
-void check_thread(const Object* self) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 29, "check-thread (no-op)", &calls, __builtin_return_address(0));
-}
-
 // ---- Networking ---------------------------------------------------------------------------
 
 // XNetworkingConnectivityHint (public GDK header XNetworking.h), 16 bytes.
@@ -376,6 +227,51 @@ struct Registration {
 constexpr unsigned kMaxRegistrations = 64;
 constinit Registration g_user_changes[kMaxRegistrations] = {};
 constinit uint64_t g_next_token = 0;
+
+// XUserAddAsync(XUserAddOptions, XAsyncBlock*) [7] and XUserAddResult(XAsyncBlock*,
+// XUserHandle*) [8]: this layer has one local user, signed in and offline; adding the default
+// user (options 1 = AddDefaultUserSilently, 2 = AddDefaultUserAllowingUI, public XUser.h) gives
+// that user, without UI. The call completes inside Begin; the result is the handle.
+struct User {
+    uint32_t magic;
+    uint32_t refs;
+};
+constexpr uint32_t kUserMagic = 0x52535558; // "XUSR"
+constinit User g_local_user{kUserMagic, 1};
+
+HRESULT user_add_provider(uint32_t op, const AsyncProviderData* d) {
+    if (op == kOpBegin) {
+        async_complete(d->async, kOk, sizeof(User*));
+        return kOk;
+    }
+    if (op == kOpGetResult) {
+        __atomic_add_fetch(&g_local_user.refs, 1, __ATOMIC_RELAXED);
+        *static_cast<User**>(d->buffer) = &g_local_user;
+    }
+    return kOk;
+}
+
+HRESULT user_add_async(const Object* self, uint32_t options, AsyncBlock* block) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 7, "XUserAddAsync", &calls, __builtin_return_address(0), options,
+             reinterpret_cast<uint64_t>(block));
+    if (options != 1 && options != 2)
+        rt::stub("xgameruntime.dll", "XUserAddAsync (options not examined)",
+                 __builtin_return_address(0), options, reinterpret_cast<uint64_t>(block), 0, 0);
+    return async_begin(block, nullptr, reinterpret_cast<const void*>(&user_add_async),
+                       "XUserAddAsync", &user_add_provider);
+}
+
+HRESULT user_add_result(const Object* self, AsyncBlock* block, User** user) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 8, "XUserAddResult", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(block), reinterpret_cast<uint64_t>(user));
+    if (user == nullptr)
+        return kPointer;
+    *user = nullptr;
+    return async_get_result(block, reinterpret_cast<const void*>(&user_add_async), sizeof(User*),
+                            user, nullptr);
+}
 
 HRESULT user_register_change(const Object* self, void* queue, void* context, void* callback,
                              uint64_t* token) {
@@ -909,15 +805,11 @@ HRESULT speech_enumerate_voices(const Object* self, void* context, const void* c
 void setup_providers() {
     for (Entry& e : g_entries)
         init_vtable(e.object->vtable);
-    g_vt_queue[12] = reinterpret_cast<void*>(&queue_create);
-    g_vt_queue[29] = reinterpret_cast<void*>(&check_thread);
-    g_vt_queue[25] = reinterpret_cast<void*>(&process_queue);
-    g_vt_queue[15] = reinterpret_cast<void*>(&queue_duplicate);
-    g_vt_queue[14] = reinterpret_cast<void*>(&queue_get_port);
-    g_vt_queue[13] = reinterpret_cast<void*>(&queue_create_composite);
-    g_vt_queue[17] = reinterpret_cast<void*>(&queue_close);
+    setup_task_queue(g_vt_queue);
     g_vt_networking[15] = reinterpret_cast<void*>(&connectivity_hint);
     g_vt_user[33] = reinterpret_cast<void*>(&user_register_change);
+    g_vt_user[7] = reinterpret_cast<void*>(&user_add_async);
+    g_vt_user[8] = reinterpret_cast<void*>(&user_add_result);
     g_vt_title[3] = reinterpret_cast<void*>(&title_id);
     g_vt_system[3] = reinterpret_cast<void*>(&console_id);
     g_vt_analytics[3] = reinterpret_cast<void*>(&analytics_info);
