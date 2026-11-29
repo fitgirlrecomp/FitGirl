@@ -18,11 +18,21 @@
 //    uint32 src_row_pitch, uint32 x)
 // with linear source data; x is the source slice pitch (first call: row pitch 0x100, 0x80 rows,
 // x = 0x8000). Here the data is copied into the layer's linear layout (rt/texture_layout.hpp),
-// the layout d3d12_xs reads back, instead of the console's AMD tiling. Other methods are
-// diagnostic slots.
+// the layout d3d12_xs reads back, instead of the console's AMD tiling.
+//
+// Method 10 (vtable +0x50): the computer's form of D3D12 GetResourceTiling, as the title calls it
+// (exe+0x140344283, boot s12): (this, UINT* numTiles, D3D12_PACKED_MIP_INFO*, D3D12_TILE_SHAPE*,
+// UINT* numSubresourceTilings (in: 16), UINT firstSubresourceTiling (0),
+// D3D12_SUBRESOURCE_TILING*); the title reads the packed-mip counts and every tiling entry.
+// Answered with the public D3D12 rules (rt/texture_tiling.hpp: 64 KiB tiles, standard shapes;
+// which mips are packed is implementation-defined, so that part is a hypothesis). LIMITATION:
+// this layer stores textures linearly, so a tile index is not a rectangle of that memory: a
+// tiled texture's contents placed by tile cannot be sampled correctly yet.
+// Other methods are diagnostic slots.
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
 #include <rt/texture_layout.hpp>
+#include <rt/texture_tiling.hpp>
 
 extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
@@ -111,6 +121,49 @@ HRESULT computer_copy_into_subresource(Computer* c, void* memory, uint32_t plane
     return kOk;
 }
 
+HRESULT computer_resource_tiling(Computer* c, uint32_t* num_tiles, rt::PackedMipInfo* packed,
+                                 rt::TileShape* shape, uint32_t* num_tilings, uint32_t first,
+                                 rt::SubresourceTiling* tilings) {
+    rt::ResourceTiling r{};
+    const bool ok = rt::resource_tiling(c->shape, &r);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 32) || !ok)
+        Line()
+            .str("xg_xs.dll: GetResourceTiling #")
+            .dec(n)
+            .kv("dim", c->shape.dimension)
+            .kv("width", c->shape.width)
+            .kv("height", c->shape.height)
+            .kv("depth_or_array", c->shape.depth_or_array_size)
+            .kv("mips", c->shape.mip_levels)
+            .kv("format", c->shape.format)
+            .kv("tiles", r.total_tiles)
+            .kv("standard_mips", r.packed.standard_mips)
+            .kv("packed_mips", r.packed.packed_mips)
+            .kv("packed_tiles", r.packed.tiles_for_packed_mips)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(ok ? "" : " (not describable: stop)")
+            .emit();
+    if (!ok)
+        rt::stub("xg_xs.dll", "GetResourceTiling (format or dimension not described)",
+                 __builtin_return_address(0), c->shape.dimension, c->shape.format, 0, 0);
+    if (num_tiles != nullptr)
+        *num_tiles = r.total_tiles;
+    if (packed != nullptr)
+        *packed = r.packed;
+    if (shape != nullptr)
+        *shape = r.shape;
+    if (num_tilings != nullptr) {
+        const uint32_t subresources = r.mips * r.slices;
+        uint32_t written = 0;
+        for (uint32_t i = 0; tilings != nullptr && i < *num_tilings && first + i < subresources; ++i, ++written)
+            rt::subresource_tiling(c->shape, r, first + i, &tilings[i]);
+        *num_tilings = written;
+    }
+    return kOk;
+}
+
 } // namespace
 
 extern "C" {
@@ -187,6 +240,7 @@ HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
         g_vt_computer[1] = reinterpret_cast<void*>(&computer_add_ref);
         g_vt_computer[2] = reinterpret_cast<void*>(&computer_release);
         g_vt_computer[8] = reinterpret_cast<void*>(&computer_copy_into_subresource);
+        g_vt_computer[10] = reinterpret_cast<void*>(&computer_resource_tiling);
     });
     *c = Computer{{g_vt_computer, "xg_xs.dll", "XGTextureAddressComputer", &kComputerIid}, 1, shape};
     *out = c;

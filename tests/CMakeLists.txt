@@ -26,6 +26,7 @@ add_executable(harness_tests
     test_xmem.cpp
     test_runtime_guid.cpp
     test_apu_heap.cpp
+    test_texture_tiling.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
     test_spirv_contract.cpp
