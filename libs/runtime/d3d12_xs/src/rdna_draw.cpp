@@ -16,6 +16,7 @@
 #include <rt/diag.hpp>
 
 #include "objects.hpp"
+#include "recording.hpp"
 #include "stats.hpp"
 #include "vk_backend.hpp"
 
@@ -230,22 +231,27 @@ struct Sampled {
     }
 };
 
-// Resolves texture pair `i` of the pixel stage into `out`; the reason when it cannot, else null.
-// Descriptors are evaluated at record time (LIMITATION: see the submit check in recording).
-const char* resolve_texture(CommandList* l, const FinalStages& st, uint32_t i, const uint32_t* user,
-                            VkImage target, RdnaDraw::Texture& out, void** held, char* why,
-                            uint32_t why_bytes) {
-    constexpr uint32_t kUser = 13; // user SGPRs the draw provides
-    uint32_t t_sharp[8] = {}, s_sharp[4] = {};
-    const TextureRef& ref = st.ps_texture_refs[i];
-    if (!evaluate_descriptor(st.ps_nodes, st.ps_node_count, ref.image, 8, user, kUser,
-                             &read_guest_dword, l, t_sharp) ||
-        !evaluate_descriptor(st.ps_nodes, st.ps_node_count, ref.sampler, 4, user, kUser,
-                             &read_guest_dword, l, s_sharp))
-        return "T# / S# cannot be evaluated from the user SGPRs and memory";
-    if (!describe_texture(t_sharp, &out.view, why, why_bytes))
+constexpr uint32_t kUser = 13; // user SGPRs the draw provides
+
+struct DescriptorWords {
+    uint32_t t[8], s[4];
+};
+
+bool evaluate_pair(CommandList* l, const ExprNode* nodes, uint32_t node_count, const TextureRef& ref,
+                   const uint32_t* user, DescriptorWords& out) {
+    return evaluate_descriptor(nodes, node_count, ref.image, 8, user, kUser, &read_guest_dword, l,
+                               out.t) &&
+           evaluate_descriptor(nodes, node_count, ref.sampler, 4, user, kUser, &read_guest_dword, l,
+                               out.s);
+}
+
+// Turns evaluated descriptors into what the draw binds; the reason when it cannot, else null.
+const char* resolve_texture(CommandList* l, const DescriptorWords& words, VkImage target,
+                            RdnaDraw::Texture& out, void** held, char* why, uint32_t why_bytes) {
+    out = {};
+    if (!describe_texture(words.t, &out.view, why, why_bytes))
         return why[0] != 0 ? why : "T# refused";
-    if (!describe_sampler(s_sharp, &out.sampler, why, why_bytes))
+    if (!describe_sampler(words.s, &out.sampler, why, why_bytes))
         return why[0] != 0 ? why : "S# refused";
     ImageRef source{};
     *held = resource_rendered_at(out.view.address, &source);
@@ -269,6 +275,76 @@ const char* resolve_texture(CommandList* l, const FinalStages& st, uint32_t i, c
     out.offset = offset;
     return nullptr;
 }
+
+} // namespace
+
+// What a textured draw needs to be re-checked when its list is submitted.
+struct LateBinding {
+    LateBinding* next;
+    VkDescriptorSet set;
+    VkImage target;
+    uint32_t count, node_count;
+    uint32_t user[kUser];
+    TextureRef refs[kMaxTextures];
+    DescriptorWords words[kMaxTextures];
+    ExprNode nodes[1]; // node_count entries (allocated past the struct)
+};
+
+void late_bindings_free(LateBinding* head) {
+    while (head != nullptr) {
+        LateBinding* next = head->next;
+        HeapFree(GetProcessHeap(), 0, head);
+        head = next;
+    }
+}
+
+VkCommandBuffer rdna_refresh_descriptors(CommandList* l) {
+    VkCommandBuffer prologue = VK_NULL_HANDLE;
+    for (LateBinding* b = l->ownership->late; b != nullptr; b = b->next) {
+        DescriptorWords now[kMaxTextures];
+        bool changed = false, ok = true;
+        for (uint32_t i = 0; ok && i < b->count; ++i) {
+            ok = evaluate_pair(l, b->nodes, b->node_count, b->refs[i], b->user, now[i]);
+            for (unsigned k = 0; ok && k < 8; ++k)
+                changed |= now[i].t[k] != b->words[i].t[k];
+            for (unsigned k = 0; ok && k < 4; ++k)
+                changed |= now[i].s[k] != b->words[i].s[k];
+        }
+        if (ok && !changed)
+            continue;
+        // A set that an earlier submission may still be reading cannot be rewritten.
+        const char* reason = !ok                                   ? "descriptors no longer readable"
+                             : !vkb::get().update_after_bind       ? "update-after-bind unavailable"
+                             : __atomic_load_n(&l->ownership->pending, __ATOMIC_ACQUIRE) != 0
+                                 ? "the list is still executing"
+                                 : nullptr;
+        RdnaDraw::Texture textures[kMaxTextures];
+        Sampled sampled;
+        char why[96] = {};
+        for (uint32_t i = 0; reason == nullptr && i < b->count; ++i)
+            reason = resolve_texture(l, now[i], b->target, textures[i], &sampled.resource[i], why,
+                                     sizeof why);
+        if (reason == nullptr && prologue == VK_NULL_HANDLE)
+            prologue = graphics_prologue(l);
+        if (reason == nullptr && (prologue == VK_NULL_HANDLE ||
+                                  !graphics_write_textures(l, prologue, b->set, textures, b->count)))
+            reason = "the new textures could not be created";
+        if (reason != nullptr) {
+            // The draw keeps what it was recorded with: wrong if the title relied on the change.
+            stats::add(stats::kDescriptorsStale);
+            Line().str("d3d12_xs.dll: descriptors changed after recording but the recorded ones are kept: ").str(reason).emit();
+            continue;
+        }
+        stats::add(stats::kDescriptorsUpdated);
+        for (uint32_t i = 0; i < b->count; ++i)
+            b->words[i] = now[i];
+    }
+    if (prologue != VK_NULL_HANDLE && vkb::get().end_command_buffer(prologue) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return prologue;
+}
+
+namespace {
 
 // DrawInstanced on a final RDNA2 graphics pipeline. The shader ABI is the one decoded from the
 // first title pipeline pair (PS c4ec50ad3da88a5a, VS 66479e9f045dd1aa): VS user SGPRs s[0:1] = the
@@ -402,20 +478,48 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     push[2] = 0;
     push[16 + 8] = static_cast<uint32_t>(table_va);
     Sampled sampled;
-    for (uint32_t i = 0; i < st.ps_textures; ++i) {
-        char why[96] = {};
-        const char* reason = resolve_texture(l, st, i, push + 16, img.image, d.textures[i],
-                                             &sampled.resource[i], why, sizeof why);
-        if (reason != nullptr)
-            return refuse(reason, i, st.ps_textures);
+    LateBinding* late = nullptr;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (st.ps_textures != 0) {
+        late = static_cast<LateBinding*>(HeapAlloc(
+            GetProcessHeap(), 8, sizeof(LateBinding) + st.ps_node_count * sizeof(ExprNode)));
+        if (late == nullptr)
+            return refuse("out of memory");
+        late->target = img.image;
+        late->count = st.ps_textures;
+        late->node_count = st.ps_node_count;
+        __builtin_memcpy(late->user, push + 16, sizeof late->user);
+        __builtin_memcpy(late->refs, st.ps_texture_refs, st.ps_textures * sizeof(TextureRef));
+        __builtin_memcpy(late->nodes, st.ps_nodes, st.ps_node_count * sizeof(ExprNode));
+        for (uint32_t i = 0; i < st.ps_textures; ++i) {
+            char why[96] = {};
+            const char* reason =
+                evaluate_pair(l, late->nodes, late->node_count, late->refs[i], late->user, late->words[i])
+                    ? resolve_texture(l, late->words[i], img.image, d.textures[i], &sampled.resource[i],
+                                      why, sizeof why)
+                    : "T# / S# cannot be evaluated from the user SGPRs and memory";
+            if (reason != nullptr) {
+                refuse(reason, i, st.ps_textures);
+                late_bindings_free(late);
+                return;
+            }
+        }
+        d.set_out = &set;
     }
     d.vertex_count = count;
     d.instances = instances;
     d.first_vertex = first;
     d.first_instance = first_instance;
     d.cache = st.cache;
-    if (!graphics_rdna_draw(l, d))
+    if (!graphics_rdna_draw(l, d)) {
+        late_bindings_free(late);
         return refuse("pipeline creation or recording failed");
+    }
+    if (late != nullptr) {
+        late->set = set;
+        late->next = l->ownership->late;
+        l->ownership->late = late;
+    }
     stats::add(stats::kRdnaDrawsRecorded);
     {
         static constinit int mode = 0; // 0 unknown, 1 off, 2 on

@@ -210,6 +210,10 @@ bool create() {
     VkPhysicalDeviceVulkan12Features enable12{};
     enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enable12.timelineSemaphore = f12.timelineSemaphore;
+    // Textured draws rewrite their descriptor set at submission when the title changed the
+    // descriptors after recording.
+    enable12.descriptorBindingSampledImageUpdateAfterBind = f12.descriptorBindingSampledImageUpdateAfterBind;
+    b.update_after_bind = f12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
     enable12.bufferDeviceAddress = f12.bufferDeviceAddress;
     // Translated shaders declare the VulkanMemoryModel capability (dxil-spirv) and use 8/16-bit
     // storage and int64 for raw addressing: enable what the device has.

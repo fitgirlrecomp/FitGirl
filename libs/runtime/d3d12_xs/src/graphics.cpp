@@ -16,7 +16,7 @@ namespace d3d {
 namespace {
 using namespace rt::com;
 constexpr HRESULT fail = static_cast<HRESULT>(0x80004005);
-enum Kind { pipeline_kind, image_kind, sampler_kind, pool_kind };
+enum Kind { pipeline_kind, image_kind, sampler_kind, pool_kind, commands_kind };
 struct Gpu {
     Object header;
     uint32_t refs;
@@ -30,6 +30,7 @@ struct Gpu {
     VkDeviceMemory memory;
     VkSampler sampler;
     VkDescriptorPool pool;
+    VkCommandPool commands;
     XrgPipelineDesc desc;
     XrgImageDesc image_desc;
     bool borrowed; // image: the VkImage and its memory belong to `root` (a title resource)
@@ -52,6 +53,8 @@ uint32_t release(Gpu* p) {
             b.destroy_descriptor_set_layout(b.device, p->set_layout, nullptr);
         if (p->pool)
             b.destroy_descriptor_pool(b.device, p->pool, nullptr);
+        if (p->commands)
+            b.destroy_command_pool(b.device, p->commands, nullptr);
         if (p->sampler)
             b.destroy_sampler(b.device, p->sampler, nullptr);
         if (p->view)
@@ -920,6 +923,17 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
         sl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         sl.bindingCount = 2 * d.ps_textures;
         sl.pBindings = bindings;
+        VkDescriptorBindingFlags flags[2 * kMaxTextures];
+        for (auto& f : flags)
+            f = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo fi{};
+        fi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        fi.bindingCount = sl.bindingCount;
+        fi.pBindingFlags = flags;
+        if (b.update_after_bind) {
+            sl.pNext = &fi;
+            sl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        }
         r = b.create_descriptor_set_layout(b.device, &sl, nullptr, &p->set_layout);
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &p->set_layout;
@@ -1087,7 +1101,7 @@ static VkSampler sampler_for(const SamplerState& s) {
 // from the imported guest buffer, recorded here (before the render pass), so the data read is what
 // the memory holds when the list executes. For a render target resource: a view of its image
 // (GENERAL layout). Null on failure; the returned object stays alive with the recording.
-static Gpu* texture_image(CommandList* l, const RdnaDraw::Texture& t) {
+static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Texture& t) {
     const auto& b = vkb::get();
     Gpu* image = make(image_kind);
     if (!image)
@@ -1156,38 +1170,56 @@ static Gpu* texture_image(CommandList* l, const RdnaDraw::Texture& t) {
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b.cmd_pipeline_barrier(l->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 1, &ib);
         VkBufferImageCopy copy{};
         copy.bufferOffset = t.offset;
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {t.view.width, t.view.height, 1};
-        b.cmd_copy_buffer_to_image(l->cb, reinterpret_cast<VkBuffer>(t.buffer), image->image,
+        b.cmd_copy_buffer_to_image(cb, reinterpret_cast<VkBuffer>(t.buffer), image->image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        b.cmd_pipeline_barrier(l->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                &ib);
     }
     return image;
 }
 
+bool graphics_write_textures(CommandList* l, VkCommandBuffer cb, VkDescriptorSet set,
+                             const RdnaDraw::Texture* textures, uint32_t count) {
+    const auto& b = vkb::get();
+    if (count == 0 || count > kMaxTextures)
+        return false;
+    VkDescriptorImageInfo infos[2 * kMaxTextures]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        infos[2 * i + 1].sampler = sampler_for(textures[i].sampler);
+        Gpu* image = infos[2 * i + 1].sampler ? texture_image(l, cb, textures[i]) : nullptr;
+        if (!image)
+            return false;
+        infos[2 * i].imageView = image->view;
+        infos[2 * i].imageLayout = textures[i].image ? VK_IMAGE_LAYOUT_GENERAL
+                                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    VkWriteDescriptorSet writes[2 * kMaxTextures]{};
+    for (uint32_t i = 0; i < 2 * count; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = (i & 1) ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[i].pImageInfo = &infos[i];
+    }
+    b.update_descriptor_sets(b.device, 2 * count, writes, 0, nullptr);
+    return true;
+}
+
 // The descriptor set of a textured draw, with everything it refers to held by the recording.
 static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDraw& d) {
     const auto& b = vkb::get();
-    VkDescriptorImageInfo infos[2 * kMaxTextures]{};
-    for (uint32_t i = 0; i < d.ps_textures; ++i) {
-        infos[2 * i + 1].sampler = sampler_for(d.textures[i].sampler);
-        Gpu* image = infos[2 * i + 1].sampler ? texture_image(l, d.textures[i]) : nullptr;
-        if (!image)
-            return VK_NULL_HANDLE;
-        infos[2 * i].imageView = image->view;
-        infos[2 * i].imageLayout = d.textures[i].image ? VK_IMAGE_LAYOUT_GENERAL
-                                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
     Gpu* pool = make(pool_kind);
     if (!pool)
         return VK_NULL_HANDLE;
@@ -1195,6 +1227,7 @@ static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDra
                                     {VK_DESCRIPTOR_TYPE_SAMPLER, d.ps_textures}};
     VkDescriptorPoolCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ci.flags = b.update_after_bind ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0;
     ci.maxSets = 1;
     ci.poolSizeCount = 2;
     ci.pPoolSizes = sizes;
@@ -1210,19 +1243,35 @@ static VkDescriptorSet textured_set(CommandList* l, Gpu* pipeline, const RdnaDra
     }
     const bool held = r == VK_SUCCESS && hold(l, pool);
     release(pool);
-    if (!held)
+    return held && graphics_write_textures(l, l->cb, set, d.textures, d.ps_textures) ? set : VK_NULL_HANDLE;
+}
+
+VkCommandBuffer graphics_prologue(CommandList* l) {
+    const auto& b = vkb::get();
+    Gpu* p = make(commands_kind);
+    if (!p)
         return VK_NULL_HANDLE;
-    VkWriteDescriptorSet writes[2 * kMaxTextures]{};
-    for (uint32_t i = 0; i < 2 * d.ps_textures; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = set;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = (i & 1) ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        writes[i].pImageInfo = &infos[i];
+    VkCommandPoolCreateInfo pi{};
+    pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pi.queueFamilyIndex = b.queue_family;
+    VkCommandBuffer cb{};
+    VkResult r = b.create_command_pool(b.device, &pi, nullptr, &p->commands);
+    if (r == VK_SUCCESS) {
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = p->commands;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        r = b.allocate_command_buffers(b.device, &ai, &cb);
     }
-    b.update_descriptor_sets(b.device, 2 * d.ps_textures, writes, 0, nullptr);
-    return set;
+    if (r == VK_SUCCESS) {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        r = b.begin_command_buffer(cb, &bi);
+    }
+    const bool held = r == VK_SUCCESS && hold(l, p);
+    release(p);
+    return held ? cb : VK_NULL_HANDLE;
 }
 
 static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const RdnaDraw& d,
@@ -1295,6 +1344,8 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
         set = textured_set(l, cached, d);
         if (!set)
             return false;
+        if (d.set_out)
+            *d.set_out = set;
     }
     record_rdna_draw(l->cb, cached, target, d, set);
     return true;

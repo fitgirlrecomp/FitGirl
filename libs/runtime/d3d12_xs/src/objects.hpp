@@ -135,6 +135,7 @@ struct RdnaDraw {
     alignas(4) uint8_t push[128];
     uint32_t vertex_count, instances, first_vertex, first_instance;
     void** cache;
+    VkDescriptorSet* set_out; // receives the draw's texture set (may be null)
     // The pixel shader's textures (ps_textures of them). Each is either a render-target resource's
     // image (image != 0) or linear texels copied from guest memory when the list executes.
     struct Texture {
@@ -144,6 +145,15 @@ struct RdnaDraw {
         SamplerState sampler;
     } textures[kMaxTextures];
 };
+// Writes `count` textures into a draw's set, recording any texel copies into `cb`; every object
+// is held by the list's recording.
+bool graphics_write_textures(CommandList* list, VkCommandBuffer cb, VkDescriptorSet set,
+                             const RdnaDraw::Texture* textures, uint32_t count);
+// A begun command buffer owned by the list's recording, to run before the list; null on failure.
+VkCommandBuffer graphics_prologue(CommandList* list);
+// Re-evaluates the textured draws of a closed list at submission: D3D12 allows descriptors to
+// change until then. Returns a command buffer to submit before the list, or null when none.
+VkCommandBuffer rdna_refresh_descriptors(CommandList* list);
 bool graphics_rdna_draw(CommandList* list, const RdnaDraw& draw);
 bool graphics_rdna_draw_immediate(const RdnaDraw& draw, uint32_t mode); // diagnostic: execute now and wait
 void graphics_release_pipeline(void* gpu);

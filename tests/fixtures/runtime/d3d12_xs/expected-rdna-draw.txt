@@ -49,6 +49,12 @@ sampler index 1: draw executes observed=1 expected=1 ok
 the sampler index selects the linear sampler observed=1 expected=1 ok
 empty descriptor: list executes observed=1 expected=1 ok
 empty descriptor: draw refused observed=1 expected=1 ok
+index changed after Close: executes observed=1 expected=1 ok
+the image selected at submission is sampled observed=1 expected=1 ok
+T# rewritten after Close: executes observed=1 expected=1 ok
+the descriptor in memory at submission is used observed=1 expected=1 ok
+descriptor emptied after Close: executes observed=1 expected=1 ok
+an unusable late descriptor keeps the recorded one observed=1 expected=1 ok
 tiled T#: list executes observed=1 expected=1 ok
 tiled T#: draw refused observed=1 expected=1 ok
 uncommitted texels: list executes observed=1 expected=1 ok

@@ -466,6 +466,22 @@ void start(void) {
         pass &= check("empty descriptor: list executes", run(&bad_index, multi), 1);
         probe(rt, xy, 8, px);
         pass &= check("empty descriptor: draw refused", near_(px[6], 0xff00ff00), 1);
+        /* Descriptor visibility: what changes between Close and Execute is what the GPU uses. */
+        index[0] = 0; index[1] = 0;
+        mj.late_texel = &index[1]; mj.late_value = 2;
+        pass &= check("index changed after Close: executes", run(&mj, multi), 1);
+        pass &= check("the image selected at submission is sampled", multi_matches(probe, rt, images[2], 0, second), 1);
+        index[1] = 0;
+        mj.late_texel = &table[0x100 / 4]; /* T# dword 0 of entry 0: the address, >> 8 */
+        mj.late_value = (unsigned)(((unsigned long long)(mem + 0x3500)) >> 8);
+        pass &= check("T# rewritten after Close: executes", run(&mj, multi), 1);
+        pass &= check("the descriptor in memory at submission is used", multi_matches(probe, rt, images[1], 0, second), 1);
+        t_sharp(table + 0x100 / 4, (unsigned long long)(mem + 0x3400), 4, 4, SEL_RGBA);
+        mj.late_texel = &index[1]; mj.late_value = 6; /* an empty entry at submission */
+        pass &= check("descriptor emptied after Close: executes", run(&mj, multi), 1);
+        pass &= check("an unusable late descriptor keeps the recorded one", multi_matches(probe, rt, images[0], 0, second), 1);
+        mj.late_texel = 0;
+
         index[0] = 0; index[1] = 0;
         t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
         s_sharp(table + 16, 0);
