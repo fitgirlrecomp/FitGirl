@@ -1,0 +1,150 @@
+// Crash diagnostics: a vectored exception handler that logs the first access violations with the
+// registers and the first 8 qwords behind each register that points to readable memory, and
+// says when such a pointer is one of our live resources or a released one (tombstone mode). It
+// only logs: the exception goes on to the title's and Wine's handlers unchanged.
+#include <rt/diag.hpp>
+
+#include "objects.hpp"
+
+extern "C" {
+struct MemInfo {
+    void* base;
+    void* allocation_base;
+    rt::DWORD allocation_protect;
+    uint16_t partition;
+    size_t region_size;
+    rt::DWORD state, protect, type;
+};
+__declspec(dllimport) size_t VirtualQuery(const void*, MemInfo*, size_t);
+__declspec(dllimport) void* AddVectoredExceptionHandler(uint32_t, long (*)(void*));
+__declspec(dllimport) rt::BOOL VirtualProtect(void*, size_t, rt::DWORD, rt::DWORD*);
+__declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+__declspec(dllimport) rt::DWORD GetCurrentThreadId();
+}
+
+namespace d3d {
+namespace {
+
+using rt::Line;
+
+bool readable(uint64_t p, size_t bytes) {
+    MemInfo m{};
+    if (p < 0x10000 || VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof m) != sizeof m)
+        return false;
+    const rt::DWORD prot = m.protect & 0xff;
+    const bool ok_prot = prot == 0x02 || prot == 0x04 || prot == 0x08 || prot == 0x20 ||
+                         prot == 0x40 || prot == 0x80;
+    return m.state == 0x1000 && ok_prot && (m.protect & 0x100) == 0 &&
+           p + bytes <= reinterpret_cast<uint64_t>(m.base) + m.region_size;
+}
+
+constinit uint32_t g_reported = 0;
+
+// D3D12XS_RESOURCE_WATCH=1 (with D3D12XS_RESOURCE_POOL=1): resource pages are read-only; a write
+// into an object's header (the first 40 bytes: vtable, names, iid, magic, which nothing writes
+// after creation) is logged with the writer; then the page is made writable for one instruction
+// (trap flag) and read-only again. Writes elsewhere in the object pass silently the same way.
+constinit int g_watch = 0;
+constinit void* g_unprotected = nullptr; // the page to protect again after the single step
+constinit rt::DWORD g_unprotected_thread = 0;
+constinit uint32_t g_header_writes = 0;
+
+long watch(const uint8_t* rec, uint8_t* ctx) {
+    const uint32_t code = *reinterpret_cast<const uint32_t*>(rec);
+    auto& rip = *reinterpret_cast<uint64_t*>(ctx + 0xf8);
+    auto& eflags = *reinterpret_cast<uint32_t*>(ctx + 0x44);
+    if (code == 0x80000004u && g_unprotected != nullptr &&
+        g_unprotected_thread == GetCurrentThreadId()) { // single step after the write
+        rt::DWORD old = 0;
+        VirtualProtect(g_unprotected, 0x1000, 0x02, &old);
+        g_unprotected = nullptr;
+        eflags &= ~0x100u;
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    if (code != 0xc0000005u)
+        return 0;
+    const auto* info = reinterpret_cast<const uint64_t*>(rec + 0x20);
+    const uint64_t page = info[1] & ~uint64_t{0xfff};
+    if (info[0] != 1 || !resource_is_live(reinterpret_cast<const void*>(page)))
+        return 0;
+    if (info[1] - page < 40 && __atomic_fetch_add(&g_header_writes, 1, __ATOMIC_RELAXED) < 8) {
+        const auto* sp = reinterpret_cast<const uint64_t*>(*reinterpret_cast<const uint64_t*>(ctx + 0x98));
+        Line l;
+        l.str("d3d12_xs.dll: resource-watch WRITE INTO A RESOURCE HEADER")
+            .kv("resource", page).kv("offset", info[1] - page).kv("writer_rip", rip)
+            .kv("thread", GetCurrentThreadId()).str(" stack:");
+        for (unsigned i = 0; i < 12; ++i)
+            l.str(" ").hex(sp[i]);
+        l.emit();
+    }
+    rt::DWORD old = 0;
+    VirtualProtect(reinterpret_cast<void*>(page), 0x1000, 0x04, &old);
+    g_unprotected = reinterpret_cast<void*>(page);
+    g_unprotected_thread = GetCurrentThreadId();
+    eflags |= 0x100u; // trap after this one instruction
+    return -1;
+}
+
+long handler(void* pointers) {
+    auto* const* ep = static_cast<void* const*>(pointers);
+    const auto* rec = static_cast<const uint8_t*>(ep[0]);
+    auto* ctx = static_cast<uint8_t*>(ep[1]);
+    if (g_watch == 2) {
+        const long w = watch(rec, ctx);
+        if (w != 0)
+            return w;
+    }
+    const uint32_t code = *reinterpret_cast<const uint32_t*>(rec);
+    if (code != 0xc0000005u || __atomic_fetch_add(&g_reported, 1, __ATOMIC_RELAXED) >= 4)
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    const auto* info = reinterpret_cast<const uint64_t*>(rec + 0x20);
+    auto reg = [&](unsigned off) { return *reinterpret_cast<const uint64_t*>(ctx + off); };
+    Line().str("d3d12_xs.dll: crash-diag access violation")
+        .kv("rip", reg(0xf8)).kv("kind", info[0]).kv("address", info[1]).emit();
+    static const struct { const char* name; unsigned off; } regs[] = {
+        {"rax", 0x78}, {"rcx", 0x80}, {"rdx", 0x88}, {"rbx", 0x90}, {"rsi", 0xa8}, {"rdi", 0xb0},
+        {"r8", 0xb8},  {"r9", 0xc0},  {"r13", 0xe0}, {"r14", 0xe8}};
+    for (const auto& r : regs) {
+        const uint64_t v = reg(r.off);
+        Line l;
+        l.str("d3d12_xs.dll: crash-diag ").str(r.name).kv("value", v);
+        if (resource_is_live(reinterpret_cast<const void*>(v)))
+            l.str(" (a live ID3D12Resource of ours)");
+        if (readable(v, 64)) {
+            l.str(" ->");
+            const auto* q = reinterpret_cast<const uint64_t*>(v);
+            for (unsigned i = 0; i < 8; ++i)
+                l.str(" ").hex(q[i]);
+            const uint64_t vt = q[0];
+            if (readable(vt, 8 * 12))
+                l.str(" | [0][11]=").hex(reinterpret_cast<const uint64_t*>(vt)[11]);
+        }
+        l.emit();
+        if (resource_is_live(reinterpret_cast<const void*>(v)) && readable(v - 128, 128)) {
+            Line b;
+            b.str("d3d12_xs.dll: crash-diag   128 bytes before it:");
+            const auto* q = reinterpret_cast<const uint64_t*>(v - 128);
+            for (unsigned i = 0; i < 16; ++i)
+                b.str(" ").hex(q[i]);
+            b.emit();
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+void crash_diag_setup() {
+    char v[4] = {};
+    g_watch = GetEnvironmentVariableA("D3D12XS_RESOURCE_WATCH", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+    AddVectoredExceptionHandler(1, &handler);
+}
+
+void resource_watch_protect(void* page) {
+    if (g_watch != 2)
+        return;
+    rt::DWORD old = 0;
+    VirtualProtect(page, 0x1000, 0x02 /* PAGE_READONLY */, &old);
+}
+
+} // namespace d3d

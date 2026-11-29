@@ -254,6 +254,12 @@ void live_add(Resource* r) {
         }
     Line().str("d3d12_xs.dll: more than 8192 live resources: not tracked for VA lookup").emit();
 }
+bool live_contains(const void* p) {
+    for (Resource* s : g_live)
+        if (s != nullptr && s == p)
+            return true;
+    return false;
+}
 void live_remove(Resource* r) {
     for (auto& s : g_live)
         if (s == r)
@@ -534,8 +540,55 @@ uint32_t resource_add_ref(Resource* r) {
     return __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED);
 }
 
+// D3D12XS_RESOURCE_POOL=1 (diagnostic): each resource object gets its own committed pages
+// (VirtualAlloc) instead of a process-heap block, so a write through a stale pointer into the
+// process heap cannot land in one, and a write that follows the object shows it is aimed at it.
+bool resource_pool() {
+    static constinit int state = 0;
+    if (state == 0) {
+        char v[4] = {};
+        state = GetEnvironmentVariableA("D3D12XS_RESOURCE_POOL", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+        if (state == 2)
+            Line().str("d3d12_xs.dll: resource objects in their own pages (D3D12XS_RESOURCE_POOL)").emit();
+    }
+    return state == 2;
+}
+void* resource_object_alloc(size_t bytes) {
+    return resource_pool() ? VirtualAlloc(nullptr, bytes, 0x3000, 0x04)
+                           : HeapAlloc(GetProcessHeap(), 0, bytes);
+}
+void resource_object_free(void* p) {
+    if (resource_pool())
+        VirtualFree(p, 0, 0x8000);
+    else
+        HeapFree(GetProcessHeap(), 0, p);
+}
+
+// D3D12XS_RESOURCE_TOMBSTONES=1 (diagnostic): a released resource's memory is not freed; its
+// vtable becomes one whose every slot (AddRef and Release too) is a diagnostic stop, so a use
+// after release stops with the object and slot instead of running whatever reused the memory.
+// It leaks every released resource object (its GPU memory is still released).
+constinit void* g_vt_dead_resource[kSlots] = {};
+bool tombstones() {
+    static constinit int state = 0; // 0 unread, 1 off, 2 on
+    if (state == 0) {
+        char v[4] = {};
+        state = GetEnvironmentVariableA("D3D12XS_RESOURCE_TOMBSTONES", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+        if (state == 2) {
+            init_vtable(g_vt_dead_resource, "ID3D12Resource (RELEASED: use after release)");
+            for (unsigned i = 0; i < 3; ++i)
+                g_vt_dead_resource[i] = rt::com::diagnostic_slot(i);
+            Line().str("d3d12_xs.dll: resource tombstones ON (released resources are kept, poisoned)").emit();
+        }
+    }
+    return state == 2;
+}
+
 uint32_t resource_release(Resource* r) {
     const uint32_t left = __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
+    if (left > 0x7fffffffu)
+        rt::stub("d3d12_xs.dll", "ID3D12Resource::Release below zero", __builtin_return_address(0),
+                 reinterpret_cast<uint64_t>(r), left, 0, 0);
     if (left == 0) {
         AcquireSRWLockExclusive(&g_import_lock);
         live_remove(r);
@@ -554,7 +607,17 @@ uint32_t resource_release(Resource* r) {
             title_hooks()->free(reinterpret_cast<void*>(r->address), kCommittedAttributes);
         else if (r->owned)
             VirtualFree(reinterpret_cast<void*>(r->address), 0, 0x8000);
-        HeapFree(GetProcessHeap(), 0, r);
+        if (tombstones()) {
+            static constinit uint64_t kept = 0;
+            const uint64_t n = rt::bump(&kept);
+            if (rt::should_log(n, 64))
+                Line().str("d3d12_xs.dll: resource released (tombstone) #").dec(n)
+                    .kv("resource", reinterpret_cast<uint64_t>(r))
+                    .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
+            r->header.vtable = g_vt_dead_resource;
+        } else {
+            resource_object_free(r);
+        }
     }
     return left;
 }
@@ -576,7 +639,21 @@ HRESULT resource_map(Resource* r, uint32_t subresource, const void* read_range, 
 
 void resource_unmap(Resource*, uint32_t, const void*) {}
 
-ResourceDesc* resource_get_desc(ResourceDesc* ret, Resource* r) {
+// Slot 10, GetDesc: D3D12_RESOURCE_DESC by value. The title's call (exe+0x14501f7fc, boot s13)
+// passes the resource in rcx and its return buffer in rdx (the member-function order; the
+// device's by-value methods are called the other way round, see d3d12_xs.cpp). This function
+// had them swapped: it copied the title's uninitialised buffer over the resource object (the
+// vtable included), and the title's next call through that resource jumped into stack data.
+ResourceDesc* resource_get_desc(Resource* r, ResourceDesc* ret) {
+    if (r == nullptr || r->header.vtable != g_vt_resource) {
+        const auto* other = reinterpret_cast<const Resource*>(ret);
+        rt::stub("d3d12_xs.dll",
+                 other != nullptr && other->header.vtable == g_vt_resource
+                     ? "ID3D12Resource::GetDesc (arguments in the other order)"
+                     : "ID3D12Resource::GetDesc (not a resource)",
+                 __builtin_return_address(0), reinterpret_cast<uint64_t>(r),
+                 reinterpret_cast<uint64_t>(ret), 0, 0);
+    }
     *ret = r->desc;
     return ret;
 }
@@ -1249,7 +1326,7 @@ static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
         (desc->dimension == 1 && (!desc->width || address > UINT64_MAX - desc->width)))
         return kInvalidArg;
     (void)clear_value;
-    auto* r = static_cast<Resource*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Resource)));
+    auto* r = static_cast<Resource*>(resource_object_alloc(sizeof(Resource)));
     if (r == nullptr)
         return kOutOfMemory;
     *r = Resource{{g_vt_resource, "d3d12_xs.dll", "ID3D12Resource(placed)", &kResourceIid},
@@ -1293,6 +1370,8 @@ static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
             .kv("state", initial_state)
             .kv("buffer_bytes_total", total)
             .emit();
+    if (resource_pool())
+        resource_watch_protect(r);
     *out = r;
     return kOk;
 }
@@ -1638,4 +1717,8 @@ void* resource_rendered_at(uint64_t address, ImageRef* out) {
 bool resource_render_target(const void* resource, ImageRef* out) {
     return resource_image(resource, out);
 }
+bool resource_is_live(const void* p) {
+    return live_contains(p);
+}
+
 } // namespace d3d

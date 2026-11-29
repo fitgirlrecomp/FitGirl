@@ -19,6 +19,7 @@ set(_d3_args
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/commandlist.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/rdna_draw.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/resource.cpp"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/src/crash_diag.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/descriptor_heap.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/queue.cpp"

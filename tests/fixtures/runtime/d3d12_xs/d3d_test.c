@@ -27,7 +27,7 @@ typedef struct { unsigned dim; unsigned long long align, width; unsigned height;
 typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned, const void*, const void*, void**);
 typedef unsigned long long (*gpuva_fn)(object*);
 typedef int (*map_fn)(object*, unsigned, const void*, void**);
-typedef res_desc* (*getdesc_fn)(res_desc*, object*);
+typedef res_desc* (*getdesc_fn)(object*, res_desc*); /* the title's order: this, return buffer */
 /* {696442be-a72e-4059-bc79-5b5c98040fad} */
 static const unsigned char resource_iid[16] = {0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40,
                                                0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad};
@@ -40,6 +40,7 @@ typedef int (*list_reset_fn)(object*, object*, void*);
 typedef int (*heap_create_fn)(object*, const unsigned*, const void*, void**);
 typedef unsigned long long (*handle_fn)(object*);
 typedef unsigned* (*heapdesc_fn)(unsigned*, object*);
+typedef unsigned* (*heapdesc_this_first_fn)(object*, unsigned*);
 /* {8efb471d-616c-4f49-90f7-127bb763fa51} */
 static const unsigned char heap_iid[16] = {0x1d, 0x47, 0xfb, 0x8e, 0x6c, 0x61, 0x49, 0x4f,
                                            0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51};
@@ -134,8 +135,12 @@ void start(void) {
         pass &= ok("v15 GetGPUVirtualAddress is the address", ((gpuva_fn)res->vtable[11])(res) == at);
         pass &= ok("v15 Map returns the address", ((map_fn)res->vtable[8])(res, 0, 0, &mapped) == 0 && mapped == (void*)backing);
         res_desc back = {0};
-        pass &= ok("v15 GetDesc (return buffer first) copies the desc",
-                   ((getdesc_fn)res->vtable[10])(&back, res) == &back && back.dim == 1 && back.width == sizeof backing && back.layout == 1);
+        pass &= ok("v15 GetDesc (this, return buffer) copies the desc",
+                   ((getdesc_fn)res->vtable[10])(res, &back) == &back && back.dim == 1 && back.width == sizeof backing && back.layout == 1);
+        /* Regression (boot s13): GetDesc with its arguments swapped overwrote the resource object;
+         * the object must still answer afterwards. */
+        pass &= ok("v15 the resource is intact after GetDesc", ((gpuva_fn)res->vtable[11])(res) == at &&
+                   ((getdesc_fn)res->vtable[10])(res, &back) == &back && back.width == sizeof backing);
         pass &= ok("v15 resource Release -> 0", ((refcount_fn)res->vtable[2])(res) == 0);
     }
     unsigned hd[8] = {0, 1024, 1, 1, 0, 0, 0, 0}; /* console desc: address 0 -> the heap allocates */
@@ -149,6 +154,10 @@ void start(void) {
         unsigned back[4] = {9, 9, 9, 9};
         ((heapdesc_fn)heap->vtable[8])(back, heap);
         pass &= ok("v16 GetDesc copies the desc", back[0] == 0 && back[1] == 1024 && back[2] == 1);
+        unsigned back2[4] = {9, 9, 9, 9};
+        ((heapdesc_this_first_fn)heap->vtable[8])(heap, back2);
+        pass &= ok("v16 GetDesc in the other order copies it too, heap intact",
+                   back2[1] == 1024 && ((handle_fn)heap->vtable[9])(heap) == cpu);
         pass &= ok("v16 heap Release -> 0", ((refcount_fn)heap->vtable[2])(heap) == 0);
     }
     /* Console desc with the title's own memory: the heap must start exactly there. */

@@ -313,6 +313,24 @@ HRESULT wait_frame_event(const Object* self, uint32_t type, uint32_t timeout_ms,
     return kOk;
 }
 
+// Device slot 81 (exe+0x142482710, boot s13): (frame token kept 4 frames earlier, 0x11100,
+// UINT* count (in: 6), records*), 32-byte records the title walks when the call succeeds with a
+// count > 0 (type 0x10000 or 0x1000 at +0, a byte at +8, a value at +0x18). Read as a query of a
+// past frame's statistics / events (name and record meaning ASSUMED; no public reference). This
+// layer records no per-frame statistics, so it answers S_OK with no records; the title then skips
+// them.
+HRESULT frame_statistics(const Object* self, uint64_t token, uint32_t flags, uint32_t* count,
+                         void* records) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 81, "frame statistics query (none recorded)", &calls,
+             __builtin_return_address(0), token, flags, count != nullptr ? *count : 0);
+    (void)records;
+    if (count == nullptr)
+        return kPointer;
+    *count = 0;
+    return kOk;
+}
+
 uint32_t descriptor_increment(const Object* self, uint32_t type) {
     static constinit uint64_t calls = 0;
     log_call(self, 15, "GetDescriptorHandleIncrementSize", &calls, __builtin_return_address(0),
@@ -620,6 +638,7 @@ void setup() {
     init_vtable(g_vt_device);
     g_vt_device[6] = reinterpret_cast<void*>(&d3d::object_set_name);
     g_vt_device[36] = reinterpret_cast<void*>(&device_create_fence);
+    d3d::crash_diag_setup();
     d3d::fence_setup();
     g_vt_device[9] = reinterpret_cast<void*>(&device_create_allocator);
     d3d::allocator_setup();
@@ -652,6 +671,7 @@ void setup() {
     g_vt_device[78] = reinterpret_cast<void*>(&set_frame_interval);
     g_vt_device[79] = reinterpret_cast<void*>(&schedule_frame_event);
     g_vt_device[80] = reinterpret_cast<void*>(&wait_frame_event);
+    g_vt_device[81] = reinterpret_cast<void*>(&frame_statistics);
     d3d::list_setup();
     g_vt_device[8] = reinterpret_cast<void*>(&create_command_queue);
     g_vt_device[48] = reinterpret_cast<void*>(&create_command_queue_x);
