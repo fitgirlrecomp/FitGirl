@@ -33,7 +33,7 @@ Recording* recording_create(CommandAllocator* allocator) {
     if (!r)
         return nullptr;
     ref(allocator, 1);
-    *r = {1, allocator, allocator->generation, 0, true, false, nullptr};
+    *r = {1, allocator, allocator->generation, 0, true, false, nullptr, nullptr, 0};
     return r;
 }
 void recording_retain(Recording* r) {
