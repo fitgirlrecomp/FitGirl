@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 6u /* 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
+#define XSH_ABI_VERSION 7u /* 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -103,22 +103,19 @@ typedef struct xsh_rdna_options {
     uint32_t va_table_spec_id; /* SpecId of the 64-bit guest-VA page table address (0: identity) */
 } xsh_rdna_options;
 
-/* Where a descriptor comes from, in terms of the stage's user SGPRs (rdna::DescriptorSource). */
-enum xsh_rdna_desc_kind {
-    XSH_DESC_USER_SGPRS = 0,
-    XSH_DESC_TABLE32 = 1,
-    XSH_DESC_TABLE64 = 2,
-    XSH_DESC_LITERAL = 3 /* built by the code from constants: `literal` holds the dwords */
-};
-typedef struct xsh_rdna_source {
-    uint32_t kind; /* enum xsh_rdna_desc_kind */
-    uint32_t sgpr, offset;
-    int32_t index_sgpr; /* -1: none */
-    uint32_t index_shift, dwords;
-    uint32_t literal[8]; /* XSH_DESC_LITERAL: the descriptor's dwords */
-} xsh_rdna_source;
+/* A value a stage computes from its user SGPRs, constants and memory (rdna::ExprNode): `a`..`d`
+ * are indices of earlier nodes (-1: unused). */
+typedef struct xsh_rdna_node {
+    uint32_t op;
+    int32_t a, b, c, d;
+    uint32_t imm;
+} xsh_rdna_node;
+/* One (image, sampler) pair: the nodes of the T#'s 8 dwords and the S#'s 4. Pair i is set 0
+ * bindings 2 i (sampled image) and 2 i + 1 (sampler). */
+#define XSH_MAX_TEXTURES 8
 typedef struct xsh_rdna_texture {
-    xsh_rdna_source image, sampler;
+    int32_t image[8];
+    int32_t sampler[4];
 } xsh_rdna_texture;
 
 typedef struct xsh_rdna_result {
@@ -132,11 +129,22 @@ typedef struct xsh_rdna_result {
     uint32_t push_words;  /* push constant words read */
     uint32_t texture_count;
     const xsh_rdna_texture* textures;
+    uint32_t node_count;
+    const xsh_rdna_node* nodes;
 } xsh_rdna_result;
 
 XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                                             const xsh_rdna_options* options);
 XSH_API void xsh_rdna_result_free(xsh_rdna_result* result);
+
+/* ABI 7: the values of the nodes `roots` (at most 16) for the given user SGPRs. `read` returns
+ * non-zero and the dword at a guest address, or zero when it cannot. XSH_OK, or an error status
+ * (bad node list, missing user SGPR, failed read). */
+typedef int (*xsh_read_dword)(void* context, uint64_t address, uint32_t* out);
+XSH_API uint32_t xsh_rdna_evaluate(const xsh_rdna_node* nodes, uint32_t node_count,
+                                   const int32_t* roots, uint32_t root_count,
+                                   const uint32_t* user_sgprs, uint32_t user_count,
+                                   xsh_read_dword read, void* context, uint32_t* out);
 
 /* ABI 6: RDNA2 image (T#, 8 dwords) and sampler (S#, 4 dwords) descriptors as what a Vulkan image
  * view and sampler need (libs/shader/src/rdna/resource.hpp: the supported subset). Values are

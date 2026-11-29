@@ -668,7 +668,8 @@ private:
     }
     std::expected<void, std::string> emit_image(const Inst& in, std::string_view n);
     std::expected<void, std::string> emit_sample(const Inst& in, std::string_view n);
-    uint32_t t_image_ = 0, t_sampled_ = 0, image_var_ = 0, sampler_var_ = 0, t_sampler_ = 0;
+    uint32_t t_image_ = 0, t_sampled_ = 0, t_sampler_ = 0;
+    uint32_t image_var_[kMaxTextureBindings] = {}, sampler_var_[kMaxTextureBindings] = {};
     uint32_t m31_(uint32_t v) { return op2(m_.t_u32, OpBitwiseAnd, v, m_.u32(31)); }
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
         if (in.format != Format::vop3)
@@ -846,6 +847,7 @@ private:
     std::set<size_t> interp_p1_; // p1 instructions of accepted interpolation pairs
 public:
     StageInterface io_;
+    std::map<uint32_t, uint32_t> sample_sites_; // image_sample byte offset -> texture pair
 
 private:
     uint32_t local_id_ = 0, group_id_ = 0, lane_var_ = 0, push_ = 0, push_type_ = 0;
@@ -1411,7 +1413,11 @@ std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::st
         return std::unexpected("image_sample (implicit LOD) outside a pixel shader");
     if (in.dmask == 0)
         return std::unexpected(std::string(n) + " with dmask 0");
-    if (image_var_ == 0) {
+    const auto site = sample_sites_.find(in.offset);
+    if (site == sample_sites_.end() || site->second >= kMaxTextureBindings)
+        return std::unexpected(std::string(n) + " without a texture binding");
+    const uint32_t pair = site->second;
+    if (t_image_ == 0) {
         if (m_.t_vec4f == 0) {
             m_.t_vec4f = m_.id();
             m_.put_global(OpTypeVector, m_.t_vec4f, {F, 4});
@@ -1426,16 +1432,18 @@ std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::st
         m_.put_global(26 /* OpTypeSampler */, t_sampler_, {});
         t_sampled_ = m_.id();
         m_.put_global(27 /* OpTypeSampledImage */, t_sampled_, {t_image_});
-        image_var_ = m_.global_var(0 /* UniformConstant */, t_image_);
-        sampler_var_ = m_.global_var(0, t_sampler_);
-        put(m_.decorations, OpDecorate, {image_var_, 34 /* DescriptorSet */, 0});
-        put(m_.decorations, OpDecorate, {image_var_, 33 /* Binding */, 0});
-        put(m_.decorations, OpDecorate, {sampler_var_, 34, 0});
-        put(m_.decorations, OpDecorate, {sampler_var_, 33, 1});
-        interface_.push_back(image_var_);
-        interface_.push_back(sampler_var_);
     }
-    const uint32_t img = load(t_image_, image_var_), smp = load(t_sampler_, sampler_var_);
+    if (image_var_[pair] == 0) {
+        image_var_[pair] = m_.global_var(0 /* UniformConstant */, t_image_);
+        sampler_var_[pair] = m_.global_var(0, t_sampler_);
+        put(m_.decorations, OpDecorate, {image_var_[pair], 34 /* DescriptorSet */, 0});
+        put(m_.decorations, OpDecorate, {image_var_[pair], 33 /* Binding */, 2 * pair});
+        put(m_.decorations, OpDecorate, {sampler_var_[pair], 34, 0});
+        put(m_.decorations, OpDecorate, {sampler_var_[pair], 33, 2 * pair + 1});
+        interface_.push_back(image_var_[pair]);
+        interface_.push_back(sampler_var_[pair]);
+    }
+    const uint32_t img = load(t_image_, image_var_[pair]), smp = load(t_sampler_, sampler_var_[pair]);
     const uint32_t si = m_.id();
     put(cur(), 86 /* OpSampledImage */, {t_sampled_, si, img, smp});
     const uint32_t coord = m_.id();
@@ -2103,14 +2111,14 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
     auto textures = find_texture_bindings(program, options.user_sgprs);
     if (!textures)
         return std::unexpected(textures.error());
-    if (textures->size() > 1)
-        return std::unexpected(std::to_string(textures->size()) +
-                               " sampled textures: one (T#, S#) binding pair supported");
     Translator t(program, options);
+    for (const auto& [offset, index] : textures->sites)
+        t.sample_sites_[offset] = index;
     auto words = t.run();
     if (!words)
         return std::unexpected(words.error());
-    t.io_.textures = std::move(*textures);
+    t.io_.textures = std::move(textures->bindings);
+    t.io_.nodes = std::move(textures->nodes);
     return StageResult{std::move(*words), t.io_};
 }
 

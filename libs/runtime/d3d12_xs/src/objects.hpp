@@ -85,17 +85,23 @@ struct BlendState {
 // RT0 of a public D3D12_BLEND_DESC; false when a value is outside the supported subset (logic
 // ops, alpha to coverage, dual-source factors, unknown enums).
 bool blend_from_d3d12(const uint32_t* desc, BlendState* out);
-// Where a stage reads a descriptor from (xsh_rdna_source, ABI 5): kind 0 the user SGPRs, 1 a table
-// whose 32-bit address is in an SGPR, 2 a 64-bit table address in an SGPR pair, 3 literal dwords.
-struct DescriptorRef {
-    uint32_t kind, sgpr, offset;
-    int32_t index_sgpr;
-    uint32_t index_shift, dwords;
-    uint32_t literal[8];
+// xsh_rdna_node / xsh_rdna_texture (ABI 7).
+struct ExprNode {
+    uint32_t op;
+    int32_t a, b, c, d;
+    uint32_t imm;
 };
 struct TextureRef {
-    DescriptorRef image, sampler;
+    int32_t image[8];
+    int32_t sampler[4];
 };
+constexpr uint32_t kMaxTextures = 8;
+// Reads one guest dword for the evaluator; non-zero on success.
+using ReadDwordFn = int (*)(void* context, uint64_t address, uint32_t* out);
+// The translator's evaluator; false when a value cannot be computed.
+bool evaluate_descriptor(const ExprNode* nodes, uint32_t node_count, const int32_t* roots,
+                         uint32_t root_count, const uint32_t* user, uint32_t user_count,
+                         ReadDwordFn read, void* context, uint32_t* out);
 // xsh_texture_view / xsh_sampler_state (ABI 6).
 struct TextureView {
     uint64_t address;
@@ -129,12 +135,14 @@ struct RdnaDraw {
     alignas(4) uint8_t push[128];
     uint32_t vertex_count, instances, first_vertex, first_instance;
     void** cache;
-    // The pixel shader's one texture (ps_textures == 1): either a render-target resource's image
-    // (texture_image != 0) or linear texels copied from guest memory when the list executes.
-    uint64_t texture_image, texture_buffer, texture_offset;
-    void* texture_owner;
-    TextureView texture;
-    SamplerState sampler;
+    // The pixel shader's textures (ps_textures of them). Each is either a render-target resource's
+    // image (image != 0) or linear texels copied from guest memory when the list executes.
+    struct Texture {
+        uint64_t image, buffer, offset;
+        void* owner;
+        TextureView view;
+        SamplerState sampler;
+    } textures[kMaxTextures];
 };
 bool graphics_rdna_draw(CommandList* list, const RdnaDraw& draw);
 bool graphics_rdna_draw_immediate(const RdnaDraw& draw, uint32_t mode); // diagnostic: execute now and wait
@@ -147,7 +155,9 @@ struct FinalStages {
     const uint32_t *vs, *ps;
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
-    TextureRef ps_texture; // valid when ps_textures == 1
+    const TextureRef* ps_texture_refs; // ps_textures entries
+    const ExprNode* ps_nodes;
+    uint32_t ps_node_count;
     BlendState blend;
     bool blend_ok; // false: the pipeline's blend state is not supported
     void** cache; // two pipeline slots owned by the final pipeline
