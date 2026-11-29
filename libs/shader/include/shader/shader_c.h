@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 5u /* 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
+#define XSH_ABI_VERSION 6u /* 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -137,6 +137,26 @@ typedef struct xsh_rdna_result {
 XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                                             const xsh_rdna_options* options);
 XSH_API void xsh_rdna_result_free(xsh_rdna_result* result);
+
+/* ABI 6: RDNA2 image (T#, 8 dwords) and sampler (S#, 4 dwords) descriptors as what a Vulkan image
+ * view and sampler need (libs/shader/src/rdna/resource.hpp: the supported subset). Values are
+ * Vulkan enum values. Return XSH_OK, or an error status with the refused field named in
+ * `message` (truncated to message_bytes; may be null). */
+typedef struct xsh_texture_view {
+    uint64_t address; /* texel data of mip 0: linear rows of `width` texels */
+    uint32_t format, texel_bytes, width, height;
+    uint32_t swizzle[4]; /* VkComponentSwizzle for R, G, B, A */
+} xsh_texture_view;
+typedef struct xsh_sampler_state {
+    uint32_t mag_filter, min_filter, mipmap_mode;
+    uint32_t address[3]; /* VkSamplerAddressMode u, v, w */
+    float min_lod, max_lod, lod_bias;
+    uint32_t base_level_only;
+} xsh_sampler_state;
+XSH_API uint32_t xsh_describe_texture(const uint32_t* descriptor, xsh_texture_view* out,
+                                      char* message, size_t message_bytes);
+XSH_API uint32_t xsh_describe_sampler(const uint32_t* descriptor, xsh_sampler_state* out,
+                                      char* message, size_t message_bytes);
 
 #ifdef __cplusplus
 }

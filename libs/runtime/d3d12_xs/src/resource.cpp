@@ -1589,6 +1589,30 @@ bool arena_alloc(Recording* recording, uint64_t bytes, uint8_t** host, uint64_t*
     return ok;
 }
 
+void* resource_rendered_at(uint64_t address, ImageRef* out) {
+    Resource* found = nullptr;
+    AcquireSRWLockExclusive(&g_import_lock);
+    for (auto* r : g_live) {
+        if (r == nullptr || r->address != address || r->image_state != 1 || (r->desc.flags & 0x1) == 0)
+            continue;
+        // Never resurrect a resource whose last reference is being released.
+        uint32_t refs = __atomic_load_n(&r->refs, __ATOMIC_ACQUIRE);
+        while (refs != 0 && !__atomic_compare_exchange_n(&r->refs, &refs, refs + 1, false,
+                                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        }
+        if (refs != 0) {
+            found = r;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_import_lock);
+    if (found != nullptr && !resource_image(found, out)) {
+        resource_release(found);
+        return nullptr;
+    }
+    return found;
+}
+
 // The borrowed image of a title texture, with the owner that keeps it alive.
 bool resource_render_target(const void* resource, ImageRef* out) {
     return resource_image(resource, out);
