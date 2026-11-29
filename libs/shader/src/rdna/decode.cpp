@@ -321,6 +321,22 @@ std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> w
                 return fail("DPP / SDWA dword past the end");
             in.extra = words[at + length];
             ++length;
+            if (in.sdwa && (in.format == Format::vop1 || in.format == Format::vop2)) {
+                const uint32_t x = in.extra;
+                in.src[0] = static_cast<uint16_t>((x & 0xff) + (((x >> 23) & 1) ? 0 : op::kVgpr));
+                if (in.format == Format::vop2 && ((x >> 31) & 1))
+                    in.src[1] = static_cast<uint16_t>(in.src[1] - op::kVgpr); // src1 is an SGPR
+                in.dst_sel = static_cast<uint8_t>((x >> 8) & 7);
+                in.dst_unused = static_cast<uint8_t>((x >> 11) & 3);
+                in.clamp = ((x >> 13) & 1) != 0;
+                in.omod = static_cast<uint8_t>((x >> 14) & 3);
+                in.sdwa_sel[0] = static_cast<uint8_t>((x >> 16) & 7);
+                in.sdwa_sext[0] = ((x >> 19) & 1) != 0;
+                in.sdwa_sel[1] = static_cast<uint8_t>((x >> 24) & 7);
+                in.sdwa_sext[1] = ((x >> 27) & 1) != 0;
+                in.neg = static_cast<uint8_t>(((x >> 20) & 1) | (((x >> 28) & 1) << 1));
+                in.abs = static_cast<uint8_t>(((x >> 21) & 1) | (((x >> 29) & 1) << 1));
+            }
         }
         if (literal) {
             if (at + length >= words.size())

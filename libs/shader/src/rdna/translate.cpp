@@ -204,9 +204,10 @@ private:
 
 // Compare kind (same encoding idea as the interpreter, independently written): relation, type.
 struct Cmp {
-    int rel;  // 0 lt 1 eq 2 le 3 gt 4 ne 5 ge
+    int rel;  // 0 lt 1 eq 2 le 3 gt 4 ne 5 ge; f32 only: 6 ordered, 7 unordered
     int type; // 0 u32 1 i32 2 f32
     bool x;
+    bool negated = false; // f32 nlt .. nge: !(ordered relation)
 };
 bool parse_cmp(std::string_view n, Cmp* c) {
     bool x = false;
@@ -218,6 +219,16 @@ bool parse_cmp(std::string_view n, Cmp* c) {
         return false;
     static constexpr std::string_view kRel[] = {"lt", "eq", "le", "gt", "ne", "ge"};
     static constexpr std::string_view kType[] = {"u32", "i32", "f32"};
+    static constexpr std::string_view kNeg[] = {"nlt", "neq", "nle", "ngt", "nlg", "nge"};
+    for (int r = 0; r < 6; ++r)
+        if (n == std::string(kNeg[r]) + "_f32") {
+            *c = {r, 2, x, true};
+            return true;
+        }
+    if (n == "o_f32" || n == "u_f32") {
+        *c = {n == "o_f32" ? 6 : 7, 2, x, false};
+        return true;
+    }
     for (int t = 0; t < 3; ++t)
         for (int r = 0; r < 6; ++r) {
             const std::string_view rel = (t == 2 && r == 4) ? std::string_view("lg") : kRel[r];
@@ -672,7 +683,7 @@ private:
     uint32_t image_var_[kMaxTextureBindings] = {}, sampler_var_[kMaxTextureBindings] = {};
     uint32_t m31_(uint32_t v) { return op2(m_.t_u32, OpBitwiseAnd, v, m_.u32(31)); }
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
-        if (in.format != Format::vop3)
+        if (in.format != Format::vop3 && !in.sdwa)
             return x;
         if ((in.abs >> i) & 1)
             x = op2(m_.t_u32, OpBitwiseAnd, x, m_.u32(0x7fffffff));
@@ -680,8 +691,85 @@ private:
             x = op2(m_.t_u32, OpBitwiseXor, x, m_.u32(0x80000000));
         return x;
     }
+    // SDWA operand / destination selection (as the interpreter, interp.cpp sdwa_src / sdwa_dst).
+    uint32_t sdwa_src(const Inst& in, unsigned i, uint32_t x) {
+        if (!in.sdwa || in.sdwa_sel[i] >= 6)
+            return x;
+        const uint32_t T = m_.t_u32;
+        const unsigned sel = in.sdwa_sel[i];
+        const unsigned bits = sel < 4 ? 8 : 16, shift = sel < 4 ? 8 * sel : 16 * (sel - 4);
+        // extract with a left shift then a logical / arithmetic right shift
+        const uint32_t up = op2(T, OpShiftLeftLogical, x, m_.u32(32 - bits - shift));
+        return op2(T, in.sdwa_sext[i] ? OpShiftRightArithmetic : OpShiftRightLogical, up,
+                   m_.u32(32 - bits));
+    }
+    uint32_t sdwa_dst(const Inst& in, uint32_t old, uint32_t r) {
+        const uint32_t T = m_.t_u32, B = m_.t_bool;
+        const unsigned bits = in.dst_sel < 4 ? 8 : 16,
+                       shift = in.dst_sel < 4 ? 8 * in.dst_sel : 16 * (in.dst_sel - 4);
+        const uint32_t field = ((1u << bits) - 1) << shift;
+        const uint32_t v = op2(T, OpBitwiseAnd, op2(T, OpShiftLeftLogical, r, m_.u32(shift)), m_.u32(field));
+        if (in.dst_unused == 2)
+            return op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, old, m_.u32(~field)), v);
+        if (in.dst_unused == 1) {
+            const uint32_t negative = op2(B, OpINotEqual,
+                                          op2(T, OpBitwiseAnd, r, m_.u32(1u << (bits - 1))), m_.u32(0));
+            const uint32_t above = shift + bits >= 32 ? 0u : ~0u << (shift + bits);
+            return select(T, negative, op2(T, OpBitwiseOr, v, m_.u32(above)), v);
+        }
+        return v;
+    }
+    // AMD transcendental and fract results with their special values made explicit (Vulkan leaves
+    // log2 of x <= 0, division by 0 and the like undefined). Precision is the device's: these are
+    // approximate, unlike the rest of the VALU.
+    uint32_t transcendental(std::string_view n, uint32_t x) {
+        const uint32_t F = m_.t_f32, B = m_.t_bool, T = m_.t_u32;
+        auto c = [&](uint32_t bits) { return m_.f32(bits); };
+        const uint32_t ax = glsl(F, 4 /* FAbs */, {x});
+        const uint32_t is_nan = op1(B, 156 /* OpIsNan */, x);
+        const uint32_t is_inf = op2(B, OpFOrdEqual, ax, c(0x7f800000));
+        const uint32_t is_zero = op2(B, OpFOrdEqual, ax, c(0));
+        const uint32_t sign = op2(T, OpBitwiseAnd, as_u(x), m_.u32(0x80000000));
+        auto with_sign = [&](uint32_t magnitude_bits) {
+            return as_f(op2(T, OpBitwiseOr, sign, m_.u32(magnitude_bits)));
+        };
+        const uint32_t qnan = c(0x7fc00000);
+        uint32_t r;
+        if (n == "v_rcp_f32") {
+            // Vulkan's division is accurate for |y| in [2^-126, 2^126]: scale larger values.
+            const uint32_t big = op2(B, OpFOrdGreaterThan, ax, c(0x7e800000)); // 2^126
+            const uint32_t num = select(F, big, c(0x3e800000), c(0x3f800000)); // 0.25, 1
+            const uint32_t den = select(F, big, op2(F, OpFMul, x, c(0x3e800000)), x);
+            r = op2(F, OpFDiv, num, den);
+            r = select(F, is_inf, with_sign(0), r);
+            r = select(F, is_zero, with_sign(0x7f800000), r);
+        } else if (n == "v_sqrt_f32") {
+            r = glsl(F, 31 /* Sqrt */, {x});
+            r = select(F, op2(B, OpFOrdLessThan, x, c(0)), qnan, r);
+            r = select(F, op2(B, OpFOrdEqual, x, c(0x7f800000)), x, r);
+            r = select(F, is_zero, x, r); // keeps -0
+        } else if (n == "v_exp_f32") {
+            r = glsl(F, 29 /* Exp2 */, {x});
+            r = select(F, op2(B, OpFOrdGreaterThanEqual, x, c(0x43000000)), c(0x7f800000), r); // 128
+            r = select(F, op2(B, OpFOrdEqual, x, c(0xff800000)), c(0), r);
+        } else if (n == "v_log_f32") {
+            r = glsl(F, 30 /* Log2 */, {x});
+            r = select(F, op2(B, OpFOrdLessThan, x, c(0)), qnan, r);
+            r = select(F, op2(B, OpFOrdEqual, x, c(0x7f800000)), x, r);
+            r = select(F, is_zero, c(0xff800000), r);
+        } else if (n == "v_fract_f32") {
+            r = glsl(F, kGlslFMin, {op2(F, OpFSub, x, glsl(F, 8 /* Floor */, {x})), c(0x3f7fffff)});
+            r = select(F, is_inf, qnan, r);
+        } else { // v_sin_f32 / v_cos_f32: the argument is in revolutions
+            const uint32_t t = op2(F, OpFSub, x, glsl(F, 2 /* RoundEven */, {x})); // [-0.5, 0.5]
+            const uint32_t a = op2(F, OpFMul, t, c(0x40c90fdb)); // 2 pi
+            r = glsl(F, n == "v_sin_f32" ? 13 /* Sin */ : 14 /* Cos */, {a});
+            r = select(F, is_inf, qnan, r);
+        }
+        return select(F, is_nan, qnan, r);
+    }
     uint32_t vop3_fdst(const Inst& in, uint32_t fx) { // float result -> float result
-        if (in.format != Format::vop3)
+        if (in.format != Format::vop3 && !in.sdwa)
             return fx;
         static constexpr uint32_t kMul[4] = {0, 0x40000000, 0x40800000, 0x3f000000};
         if (in.omod != 0)
@@ -859,9 +947,13 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
     (void)block;
     if (in.name == nullptr)
         return std::unexpected("unknown opcode");
-    if (in.dpp || in.sdwa)
+    if (in.dpp || (in.sdwa && in.format != Format::vop1 && in.format != Format::vop2))
         return std::unexpected(std::string("DPP / SDWA not supported: ") + in.name);
     const std::string_view n = in.name;
+    if (in.sdwa && (in.dst_unused == 3 || in.sdwa_sel[0] == 7 || in.sdwa_sel[1] == 7 ||
+                    in.dst_sel == 7 || n.find("_co") != std::string_view::npos ||
+                    n.find("lane") != std::string_view::npos || n == "v_cndmask_b32"))
+        return std::unexpected(std::string("SDWA form not supported: ") + in.name);
     static const std::set<std::string_view> kNops = {
         "s_setprio", "s_nop",           "s_waitcnt",  "s_inst_prefetch", "s_clause",
         "v_nop",     "s_waitcnt_vscnt", "s_code_end", "s_dcache_inv"};
@@ -1910,8 +2002,18 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         static constexpr uint16_t kF[6] = {OpFOrdLessThan,      OpFOrdEqual,
                                            OpFOrdLessThanEqual, OpFOrdGreaterThan,
                                            OpFOrdNotEqual,      OpFOrdGreaterThanEqual};
-        const uint32_t c = cmp.type == 2 ? op2(B, kF[cmp.rel], as_f(a), as_f(b))
-                                         : op2(B, (cmp.type == 0 ? kU : kS)[cmp.rel], a, b);
+        uint32_t c;
+        if (cmp.type == 2 && cmp.rel >= 6) {
+            const uint32_t na = op1(B, 156 /* OpIsNan */, as_f(a)),
+                           nb = op1(B, 156 /* OpIsNan */, as_f(b));
+            const uint32_t any = op2(B, OpLogicalOr, na, nb);
+            c = cmp.rel == 7 ? any : op1(B, OpLogicalNot, any);
+        } else {
+            c = cmp.type == 2 ? op2(B, kF[cmp.rel], as_f(a), as_f(b))
+                              : op2(B, (cmp.type == 0 ? kU : kS)[cmp.rel], a, b);
+            if (cmp.negated)
+                c = op1(B, OpLogicalNot, c);
+        }
         const uint32_t mask = ballot(op2(B, OpLogicalAnd, c, exec_bit()));
         if (cmp.x)
             store(sgpr(mask_half(op::kExecLo)), mask); // (half-absent: EXEC_HI stays 0)
@@ -1940,8 +2042,33 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
     if (in.dst < op::kVgpr)
         return std::unexpected(std::string("VALU destination is not a VGPR: ") + in.name);
     const uint16_t vd = static_cast<uint16_t>(in.dst - op::kVgpr);
-    const uint32_t x = vread(in.src[0]);
-    const uint32_t y = in.format == Format::vop1 ? 0 : vread(in.src[1]);
+    if (n == "v_lshrrev_b64") { // D.u64 = S1.u64 >> (S0 & 63)
+        const uint32_t U64 = m_.t_u64;
+        uint32_t lo, hi;
+        if (in.src[1] >= op::kVgpr) {
+            lo = vread(in.src[1]);
+            hi = vread(static_cast<uint16_t>(in.src[1] + 1));
+        } else if (in.src[1] < 106) {
+            lo = sread(in.src[1]);
+            hi = sread(static_cast<uint16_t>(in.src[1] + 1));
+        } else if (in.src[1] >= 240 && in.src[1] <= 248) {
+            return std::unexpected("v_lshrrev_b64 with a 64-bit float inline constant");
+        } else if (in.src[1] == op::kLiteral) { // 32-bit literal, zero-extended (llvm-mc encodes
+            lo = m_.u32(in.literal);            // 0xffffffff as a literal, -1 inline)
+            hi = m_.u32(0);
+        } else { // inline integer: sign-extended
+            lo = sread(in.src[1]);
+            hi = op2(T, OpShiftRightArithmetic, lo, m_.u32(31));
+        }
+        const uint32_t v = op2(U64, OpShiftRightLogical, addr64(lo, hi),
+                               op1(U64, OpUConvert, op2(T, OpBitwiseAnd, vread(in.src[0]), m_.u32(63))));
+        vwrite(vd, op1(T, OpUConvert, v), active);
+        vwrite(static_cast<uint16_t>(vd + 1),
+               op1(T, OpUConvert, op2(U64, OpShiftRightLogical, v, m_.u64(32))), active);
+        return {};
+    }
+    const uint32_t x = sdwa_src(in, 0, vread(in.src[0]));
+    const uint32_t y = in.format == Format::vop1 ? 0 : sdwa_src(in, 1, vread(in.src[1]));
     const uint32_t z = in.format == Format::vop3 || in.format == Format::vop3p ? vread(in.src[2]) : 0;
     if (in.format == Format::vop3p) {
         if (n != "v_fma_mix_f32" && n != "v_fma_mixlo_f16" && n != "v_fma_mixhi_f16")
@@ -2040,6 +2167,27 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         r = fres(glsl(F, kGlslFma, {fx(), fy(), as_f(load(T, vgpr(vd)))}));
     else if (n == "v_fma_f32")
         r = fres(glsl(F, kGlslFma, {fx(), fy(), fz()}));
+    else if (n == "v_fmamk_f32") // D = S0 * K + S1
+        r = fres(glsl(F, kGlslFma, {fx(), m_.f32(in.literal), fy()}));
+    else if (n == "v_fmaak_f32") // D = S0 * S1 + K
+        r = fres(glsl(F, kGlslFma, {fx(), fy(), m_.f32(in.literal)}));
+    else if (n == "v_rcp_f32" || n == "v_sqrt_f32" || n == "v_exp_f32" || n == "v_log_f32" ||
+             n == "v_fract_f32" || n == "v_sin_f32" || n == "v_cos_f32")
+        r = fres(transcendental(n, fx()));
+    else if (n == "v_max3_f32")
+        r = fres(glsl(F, kGlslFMax, {glsl(F, kGlslFMax, {fx(), fy()}), fz()}));
+    else if (n == "v_min3_f32")
+        r = fres(glsl(F, kGlslFMin, {glsl(F, kGlslFMin, {fx(), fy()}), fz()}));
+    else if (n == "v_med3_f32")
+        r = fres(glsl(F, kGlslFMax, {glsl(F, kGlslFMin, {fx(), fy()}),
+                                     glsl(F, kGlslFMin, {glsl(F, kGlslFMax, {fx(), fy()}), fz()})}));
+    else if (n == "v_bfi_b32")
+        r = op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, x, y), op2(T, OpBitwiseAnd, op1(T, OpNot, x), z));
+    else if (n.starts_with("v_cvt_f32_ubyte") && n.size() == 16 && n[15] >= '0' && n[15] <= '3')
+        r = fres(op1(F, OpConvertUToF,
+                     op2(T, OpBitwiseAnd,
+                         op2(T, OpShiftRightLogical, x, m_.u32(8u * static_cast<uint32_t>(n[15] - '0'))),
+                         m_.u32(0xff))));
     else if (n == "v_lshl_add_u32")
         r = op2(T, OpIAdd, op2(T, OpShiftLeftLogical, x, m31(y)), z);
     else if (n == "v_add3_u32")
@@ -2059,6 +2207,8 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         r = op2(T, OpBitwiseOr, op2(T, OpShiftLeftLogical, x, m31(y)), z);
     else
         return std::unexpected(std::string("not supported by the translator: ") + in.name);
+    if (in.sdwa && in.dst_sel < 6)
+        r = sdwa_dst(in, load(T, vgpr(vd)), r);
     vwrite(vd, r, active);
     return {};
 }

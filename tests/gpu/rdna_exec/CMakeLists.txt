@@ -46,3 +46,15 @@ add_test(NAME gpu_rdna_va_guest_control_fails
 set_tests_properties(gpu_rdna_va_guest_control_fails PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(gpu_rdna_va_guest gpu_rdna_va_guest_control_fails PROPERTIES SKIP_RETURN_CODE 77
                      TIMEOUT 120 RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+# Frequent title VALU ops: exact ones (NaN payloads unspecified), transcendental ones within Vulkan's
+# precision (rcp 2.5 ULP, sqrt 3, exp2 3 + 2|x| with |x| < 9, log2 2^-21 absolute near 1; sin / cos
+# 2^-11 absolute); special values exact. Controls: a perturbed reference outside the tolerance.
+set(_rx_props SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK gpu ENVIRONMENT "VK_LOADER_LAYERS_ENABLE=*validation*")
+add_test(NAME gpu_rdna_alu_exact COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/alu_exact.s" --float-inputs --nan-any)
+add_test(NAME gpu_rdna_alu_exact_control_fails COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/alu_exact.s" --float-inputs --nan-any --fault)
+add_test(NAME gpu_rdna_transcendental COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/transcendental.s" --float-inputs --nan-any --tolerance-ulp 24 --tolerance-abs 4.8e-7)
+add_test(NAME gpu_rdna_transcendental_control_fails COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/transcendental.s" --float-inputs --nan-any --tolerance-ulp 24 --tolerance-abs 4.8e-7 --fault)
+add_test(NAME gpu_rdna_trig COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/trig.s" --float-inputs --nan-any --tolerance-abs 4.9e-4)
+add_test(NAME gpu_rdna_trig_control_fails COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/trig.s" --float-inputs --nan-any --tolerance-abs 4.9e-4 --fault)
+set_tests_properties(gpu_rdna_alu_exact_control_fails gpu_rdna_transcendental_control_fails gpu_rdna_trig_control_fails PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(gpu_rdna_alu_exact gpu_rdna_alu_exact_control_fails gpu_rdna_transcendental gpu_rdna_transcendental_control_fails gpu_rdna_trig gpu_rdna_trig_control_fails PROPERTIES ${_rx_props})
