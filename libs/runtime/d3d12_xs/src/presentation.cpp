@@ -1,10 +1,15 @@
 // Synchronous bring-up interface for GPU-buffer -> Win32 Vulkan swapchain presentation.
 // This layer-owned API is distinct from the console command-list/swapchain ABI.
 #include "objects.hpp"
+#include "stats.hpp"
 
 extern "C" {
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+__declspec(dllimport) void* LoadLibraryA(const char*);
+__declspec(dllimport) void* GetProcAddress(void*, const char*);
+__declspec(dllimport) uint32_t GetCurrentProcessId();
+__declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
 }
 
 namespace d3d {
@@ -94,8 +99,10 @@ uint32_t memory_type(const vkb::Backend& b, uint32_t bits, VkMemoryPropertyFlags
     return UINT32_MAX;
 }
 
+// The source is either RGBA8 texels in guest memory (`address`) or, when `source_image` is set, an
+// RGBA8 image in VK_IMAGE_LAYOUT_GENERAL that is blitted directly.
 VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height,
-                 uint32_t* sample) {
+                 uint32_t* sample, VkImage source_image = VK_NULL_HANDLE) {
     const auto& b = vkb::get();
     if (!b.ready || !b.swapchain || !b.presentation_fences || !window || !sample || !width ||
         !height || uint64_t{width} * height > UINT32_MAX / 4)
@@ -145,9 +152,9 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkBuffer source{};
     uint64_t source_offset = 0;
-    if (!acquire_buffer_range(address, uint64_t{width} * height * 4, &source, &source_offset,
-                              &f.source_owner) ||
-        (source_offset & 3))
+    if (!source_image && (!acquire_buffer_range(address, uint64_t{width} * height * 4, &source,
+                                                &source_offset, &f.source_owner) ||
+                          (source_offset & 3)))
         return VK_ERROR_VALIDATION_FAILED_EXT;
 
 #define TRY(call)                                                                                  \
@@ -320,6 +327,7 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
     dependency.memoryBarrierCount = 1;
     dependency.pMemoryBarriers = &visibility;
     b.cmd_pipeline_barrier2(command, &dependency);
+    if (!source_image) {
     transition(f.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0,
                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkBufferImageCopy upload{};
@@ -330,6 +338,7 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
     transition(f.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    }
     transition(swap_images[index], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                0, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkImageBlit region{};
@@ -337,8 +346,9 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
     region.srcOffsets[1] = {static_cast<int32_t>(width), static_cast<int32_t>(height), 1};
     region.dstOffsets[1] = {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height),
                             1};
-    blit(command, f.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_images[index],
-         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+    blit(command, source_image ? source_image : f.image,
+         source_image ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         swap_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
     transition(swap_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -411,13 +421,90 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
         pixel = (pixel & 0xff00ff00u) | ((pixel & 0xffu) << 16) | ((pixel >> 16) & 0xffu);
     *sample = pixel;
     rt::Line()
-        .str("d3d12_xs.dll: synthetic buffer presented through Vulkan swapchain")
+        .str(source_image ? "d3d12_xs.dll: render target presented through Vulkan swapchain"
+                          : "d3d12_xs.dll: synthetic buffer presented through Vulkan swapchain")
         .kv("center_rgba", pixel)
         .emit();
     return VK_SUCCESS;
 #undef TRY
 }
+
+// ---- Presentation of a title render target ----------------------------------------------------
+// The console's present call names no window, so the layer presents into a visible top-level
+// window of this process (the one the title created). user32 is loaded at run time.
+struct WindowSearch {
+    uint32_t process;
+    void* window;
+};
+using EnumProc = int(__stdcall*)(void*, intptr_t);
+using EnumWindowsFn = int (*)(EnumProc, intptr_t);
+using WindowPidFn = uint32_t (*)(void*, uint32_t*);
+using VisibleFn = int (*)(void*);
+constinit WindowPidFn g_window_pid = nullptr;
+constinit VisibleFn g_window_visible = nullptr;
+int __stdcall find_window(void* window, intptr_t param) {
+    auto* s = reinterpret_cast<WindowSearch*>(param);
+    uint32_t pid = 0;
+    g_window_pid(window, &pid);
+    if (pid != s->process || !g_window_visible(window))
+        return 1;
+    s->window = window;
+    return 0;
+}
+void* process_window() {
+    void* user32 = LoadLibraryA("user32.dll");
+    if (user32 == nullptr)
+        return nullptr;
+    auto enumerate = reinterpret_cast<EnumWindowsFn>(GetProcAddress(user32, "EnumWindows"));
+    g_window_pid = reinterpret_cast<WindowPidFn>(GetProcAddress(user32, "GetWindowThreadProcessId"));
+    g_window_visible = reinterpret_cast<VisibleFn>(GetProcAddress(user32, "IsWindowVisible"));
+    if (!enumerate || !g_window_pid || !g_window_visible)
+        return nullptr;
+    WindowSearch s{GetCurrentProcessId(), nullptr};
+    enumerate(&find_window, reinterpret_cast<intptr_t>(&s));
+    return s.window;
+}
+constinit uint32_t g_shown = 0, g_last_pixel = 0;
 } // namespace
+
+bool present_render_target(const void* resource) {
+    char v[4] = {};
+    if (GetEnvironmentVariableA("D3D12XS_PRESENT", v, sizeof v) == 1 && v[0] == '0')
+        return false;
+    ImageRef image{};
+    // Only a resource that already has its image (it was cleared or drawn to) has contents.
+    uint64_t address = 0;
+    ResourceDesc desc{};
+    if (!resource_info(resource, &address, &desc))
+        return false;
+    void* held = resource_rendered_at(address, &image);
+    if (held == nullptr)
+        return false;
+    auto release = [&] {
+        auto* o = static_cast<Object*>(held);
+        reinterpret_cast<uint32_t (*)(Object*)>(o->vtable[2])(o);
+    };
+    void* window = image.format == VK_FORMAT_R8G8B8A8_UNORM ? process_window() : nullptr;
+    uint32_t pixel = 0;
+    const VkResult r = window != nullptr
+                           ? present(window, 0, image.width, image.height, &pixel, image.image)
+                           : VK_ERROR_INITIALIZATION_FAILED;
+    release();
+    if (r != VK_SUCCESS) {
+        static constinit uint64_t failed = 0;
+        if (rt::should_log(rt::bump(&failed), 8))
+            rt::Line()
+                .str("d3d12_xs.dll: render target not presented")
+                .kv("window", reinterpret_cast<uint64_t>(window))
+                .kv("VkResult", static_cast<uint32_t>(r))
+                .emit();
+        return false;
+    }
+    __atomic_store_n(&g_last_pixel, pixel, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_shown, 1, __ATOMIC_ACQ_REL);
+    stats::add(stats::kPresentsShown);
+    return true;
+}
 } // namespace d3d
 
 extern "C" rt::com::HRESULT XRuntimePresentBuffer(void* window, uint64_t address, uint32_t width,
@@ -431,4 +518,11 @@ extern "C" rt::com::HRESULT XRuntimePresentBuffer(void* window, uint64_t address
         return static_cast<rt::com::HRESULT>(0x80004005);
     }
     return rt::com::kOk;
+}
+
+// Test hook: render targets presented so far and the center pixel of the last one (RGBA8).
+extern "C" uint32_t XRuntimeLastPresent(uint32_t* center_rgba) {
+    if (center_rgba != nullptr)
+        *center_rgba = __atomic_load_n(&d3d::g_last_pixel, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&d3d::g_shown, __ATOMIC_ACQUIRE);
 }

@@ -880,6 +880,10 @@ if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_PYTHON3 AND HARNESS_HAVE
     endforeach()
     add_custom_target(d3d12_xs_rdna_fixture ALL DEPENDS ${_rd_outputs})
     add_dependencies(d3d12_xs_rdna_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_rdna_draw_validation COMMAND "${_vkval}" "${_wine_prefix}" clean
+             "${_rd_out}/rdna_draw_test.exe")
+    set_tests_properties(wine_d3d12_xs_rdna_draw_validation PROPERTIES SKIP_RETURN_CODE 77
+        RESOURCE_LOCK wineprefix TIMEOUT 300 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
 
 find_program(HARNESS_MINGW_CC NAMES x86_64-w64-mingw32-gcc-posix x86_64-w64-mingw32-gcc)

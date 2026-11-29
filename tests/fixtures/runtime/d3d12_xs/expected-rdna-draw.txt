@@ -60,4 +60,12 @@ default blend factor is one observed=1 expected=1 ok
 write mask red and blue observed=1 expected=1 ok
 unsupported blend factor: list executes observed=1 expected=1 ok
 unsupported blend factor: draw refused observed=1 expected=1 ok
+frame to present is drawn observed=1 expected=1 ok
+frame readable observed=1 expected=1 ok
+no window: nothing presented observed=1 expected=1 ok
+window created observed=1 expected=1 ok
+render target presented observed=1 expected=1 ok
+presented center 1083794995
+swapchain center shows the drawn rectangle, not the clear color observed=1 expected=1 ok
+a plane that is not a resource is not presented observed=1 expected=1 ok
 result PASS

@@ -506,5 +506,43 @@ void start(void) {
         probe(rt, a_xy, 8, px);
         pass &= check("unsupported blend factor: draw refused", near_(px[2], 0xff00ff00), 1);
     }
+
+    /* Present through the console queue call (slot 32): count, entries of 0x48 bytes whose third
+     * qword points at a plane description starting with the resource. The window is the process's
+     * own; the center of the swapchain must be the rectangle drawn just before. */
+    {
+        typedef unsigned (*last_fn)(unsigned*);
+        typedef int (*present_fn)(object*, unsigned, const unsigned long long*, const void*);
+        typedef void* (*window_fn)(DWORD, const unsigned short*, const unsigned short*, DWORD, int, int,
+                                   int, int, void*, void*, void*, void*);
+        typedef int (*destroy_fn)(void*);
+        last_fn last = (last_fn)GetProcAddress(dll, "XRuntimeLastPresent");
+        void* user32 = LoadLibraryW(L"user32.dll");
+        window_fn create_window = (window_fn)GetProcAddress(user32, "CreateWindowExW");
+        destroy_fn destroy_window = (destroy_fn)GetProcAddress(user32, "DestroyWindow");
+        if (!last || !create_window || !destroy_window) finish(0, 0);
+        unsigned long long plane[2] = {(unsigned long long)rt, 0};
+        unsigned long long entry[9] = {1, 1, (unsigned long long)plane};
+        job pj = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+        pass &= check("frame to present is drawn", run(&pj, fin), 1);
+        pass &= check("frame readable", probe(rt, a_xy, 8, px) == 0, 1);
+        unsigned sample = 0;
+        const unsigned before = last(&sample);
+        ((present_fn)SLOT(queue, 32))(queue, 1, entry, 0);
+        pass &= check("no window: nothing presented", last(&sample) == before, 1);
+        void* window = create_window(0, L"STATIC", L"rdna present", 0x90000000u /* popup, visible */,
+                                     0, 0, 128, 128, 0, 0, 0, 0);
+        pass &= check("window created", window != 0, 1);
+        ((present_fn)SLOT(queue, 32))(queue, 1, entry, 0);
+        pass &= check("render target presented", last(&sample) == before + 1, 1);
+        put("presented center "); put_int((long)sample); put("\n");
+        pass &= check("swapchain center shows the drawn rectangle, not the clear color",
+                      near_(sample, px[6]) && !near_(sample, px[0]), 1);
+        unsigned long long junk_plane[2] = {(unsigned long long)queue, 0};
+        unsigned long long junk[9] = {2, 1, (unsigned long long)junk_plane};
+        ((present_fn)SLOT(queue, 32))(queue, 1, junk, 0);
+        pass &= check("a plane that is not a resource is not presented", last(&sample) == before + 1, 1);
+        destroy_window(window);
+    }
     finish(1, pass);
 }
