@@ -256,6 +256,8 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, VkImag
     ImageRef source{};
     *held = resource_rendered_at(out.view.address, &source);
     if (*held != nullptr) {
+        if (out.view.levels != 1)
+            return "mipmapped sampling of a render target is not supported";
         if (source.image == target)
             return "the draw samples its own render target";
         if (source.width != out.view.width || source.height != out.view.height ||
@@ -265,7 +267,12 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, VkImag
         out.owner = *held;
         return nullptr;
     }
-    const uint64_t bytes = uint64_t{out.view.width} * out.view.height * out.view.texel_bytes;
+    // Guest memory holds the layer's linear layout (rt/texture_layout.hpp: what xg_xs writes), so
+    // the levels of a mipmapped texture are where that layout puts them.
+    rt::TextureShape shape{};
+    const uint64_t bytes = guest_texture_shape(out.view, &shape) ? rt::layout_bytes(shape) : 0;
+    if (bytes == 0)
+        return "no layout for this texture format";
     VkBuffer buffer = VK_NULL_HANDLE;
     uint64_t offset = 0;
     if (!va_import_guest(out.view.address, bytes, l->ownership) ||
