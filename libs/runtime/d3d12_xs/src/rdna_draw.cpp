@@ -462,7 +462,8 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         return refuse("root parameter 0 is not a descriptor table");
     for (uint32_t i = 0; i < 16; ++i)
         if (s->args[i].kind == 5)
-            return refuse("root constants set (their user SGPRs are not mapped yet)", i);
+            return refuse("root constants set (their user SGPRs are not mapped yet)", i,
+                          reinterpret_cast<uint64_t>(s->pso));
     const uint64_t table_va = s->args[0].value;
     if ((table_va >> 32) != 0)
         return refuse("pixel-shader table address does not fit 32 bits", table_va);

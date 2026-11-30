@@ -233,6 +233,37 @@ TEST_CASE("rdna translate: interpolation outside the supported pair pattern is r
     CHECK(r.error().find("barycentric") != std::string::npos);
 }
 
+TEST_CASE("rdna translate: flat reads between a p1 and its p2 are no use of the p1 result") {
+    // The shape of the title's f39fabe063eda276 (boot s14): v_interp_mov with P0 (VSRC field 2)
+    // between p1 v2 and p2 v2. The P0 selector was taken for a read of v2 and the program refused.
+    auto ok = program("s_mov_b32 m0, s12\n"
+                      "v_interp_p1_f32 v2, v0, attr0.x\n"
+                      "v_interp_mov_f32 v3, p0, attr1.y\n"
+                      "v_interp_mov_f32 v4, p0, attr1.z\n"
+                      "v_interp_p2_f32 v2, v1, attr0.x\n"
+                      "exp mrt0 v2, v3, v4, v2 done vm\ns_endpgm\n",
+                      true);
+    // Control: a real read of the p1 result before its p2 stays refused.
+    auto bad = program("s_mov_b32 m0, s12\n"
+                       "v_interp_p1_f32 v2, v0, attr0.x\n"
+                       "v_add_f32 v3, v2, v2\n"
+                       "v_interp_p2_f32 v2, v1, attr0.x\n"
+                       "exp mrt0 v2, v3, v3, v2 done vm\ns_endpgm\n",
+                       true);
+    if (!ok || !bad) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    ComputeOptions o;
+    o.stage = Stage::fragment;
+    o.wave_size = 64;
+    auto r = translate_stage(*ok, o);
+    CHECK_MESSAGE(r.has_value(), (r ? "" : r.error()));
+    auto b = translate_stage(*bad, o);
+    REQUIRE_FALSE(b.has_value());
+    CHECK(b.error().find("used before its p2") != std::string::npos);
+}
+
 TEST_CASE("rdna interp: v_cvt_pkrtz_f16_f32 rounds toward zero (independent expected values)") {
     // Expected words computed independently with exact rationals (largest f16 <= |x|):
     // (+Inf, NaN), (-0, 65519), (65504, 2^-24), (2^-25, -65535.99).
