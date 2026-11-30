@@ -7,7 +7,10 @@
      w0 0x4005cf00, w1 0x6c090102  header (meaning not decoded; checked)
      w2 0
      w3 COMPUTE_NUM_THREAD_X | COMPUTE_NUM_THREAD_Y << 16
-     w4 COMPUTE_NUM_THREAD_Z in the low 16 bits; bit 20 set on some pipelines (meaning unknown)
+     w4 COMPUTE_NUM_THREAD_Z in the low 16 bits; bit 20 set on some pipelines. HYPOTHESIS: bit 20
+        selects wave32 (as the DISPATCH_INITIATOR CS_W32_EN bit): in a 300-program sample, 161 of
+        173 programs with it have workgroups that are not a multiple of 64 threads, and 113 of
+        127 without it have multiples of 64 (boot s15). Not verified by execution.
      w5 COMPUTE_PGM_RSRC1
      w6 COMPUTE_PGM_RSRC2
    RSRC2 fields (AMD RDNA2 register reference): bit 0 SCRATCH_EN, bits 1-5 USER_SGPR, bits 7-9

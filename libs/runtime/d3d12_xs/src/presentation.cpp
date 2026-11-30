@@ -9,6 +9,8 @@ __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 __declspec(dllimport) void* LoadLibraryA(const char*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
 __declspec(dllimport) uint32_t GetCurrentProcessId();
+__declspec(dllimport) int QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) int QueryPerformanceFrequency(int64_t*);
 __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
 }
 
@@ -24,6 +26,9 @@ struct Win32SurfaceInfo {
 static_assert(sizeof(Win32SurfaceInfo) == 40);
 using CreateWin32Surface = VkResult(VKAPI_PTR*)(VkInstance, const Win32SurfaceInfo*,
                                                 const VkAllocationCallbacks*, VkSurfaceKHR*);
+
+// Diagnostic: the blocking step present() is in (null outside it), shown by the hang dump.
+constinit const char* volatile g_present_stage = nullptr;
 
 struct Frame {
     const vkb::Backend& b = vkb::get();
@@ -62,8 +67,10 @@ struct Frame {
             idle(b.device);
         ReleaseSRWLockExclusive(&b.queue_lock);
         // Queue/device idle does not retire presentation-engine semaphore references.
+        g_present_stage = "teardown: present fence wait";
         if (presented)
             wait_fences(b.device, 1, &present_done, VK_TRUE, UINT64_MAX);
+        g_present_stage = "teardown: destroy";
         if (present_done)
             destroy_fence(b.device, present_done, nullptr);
         if (pool)
@@ -88,6 +95,7 @@ struct Frame {
             using Release = uint32_t (*)(Object*);
             reinterpret_cast<Release>(source_owner->vtable[2])(source_owner);
         }
+        g_present_stage = nullptr;
     }
 };
 
@@ -109,6 +117,8 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
         return VK_ERROR_INITIALIZATION_FAILED;
     if (width > b.max_image_dimension_2d || height > b.max_image_dimension_2d)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    int64_t t_enter = 0;
+    QueryPerformanceCounter(&t_enter);
     Frame f;
     auto ip = [&](const char* name) {
         return b.get_instance_proc(b.instance, name);
@@ -165,7 +175,9 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
     } while (false)
     Win32SurfaceInfo surface{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, nullptr, 0,
                              GetModuleHandleW(nullptr), window};
+    g_present_stage = "create surface";
     TRY(create_surface(b.instance, &surface, nullptr, &f.surface));
+    g_present_stage = "surface queries";
     VkBool32 supported = VK_FALSE;
     TRY(support(b.physical, b.queue_family, f.surface, &supported));
     if (!supported)
@@ -224,7 +236,9 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
         caps.supportedCompositeAlpha & (0u - caps.supportedCompositeAlpha));
     swap.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     swap.clipped = VK_TRUE;
+    g_present_stage = "create swapchain";
     TRY(create_swapchain(b.device, &swap, nullptr, &f.swapchain));
+    g_present_stage = "create objects";
     TRY(images(b.device, f.swapchain, &count, nullptr));
     if (!count || count > 16)
         return VK_ERROR_TOO_MANY_OBJECTS;
@@ -290,8 +304,10 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     TRY(b.begin_command_buffer(command, &begin));
     uint32_t index = 0;
+    g_present_stage = "acquire";
     VkResult acquired =
         acquire(b.device, f.swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &index);
+    g_present_stage = "record";
     if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR)
         return acquired;
     f.has_image = true;
@@ -397,22 +413,28 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
     show.pWaitSemaphores = &f.ready;
     show.pSwapchains = &f.swapchain;
     show.pImageIndices = &index;
+    g_present_stage = "queue lock";
     AcquireSRWLockExclusive(&b.queue_lock);
+    g_present_stage = "submit";
     VkResult result = b.queue_submit2(b.queue, 1, &submit, VK_NULL_HANDLE);
     if (result == VK_SUCCESS) {
         f.submitted = true;
+        g_present_stage = "queue present";
         result = queue_present(b.queue, &show);
         // These engine errors still enqueue semaphore waits and the maintenance fence.
         f.presented = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
                       result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR ||
                       result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
     }
+    g_present_stage = "device idle";
     VkResult idle_result = f.idle(b.device);
     ReleaseSRWLockExclusive(&b.queue_lock);
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
         return result;
     TRY(idle_result);
+    g_present_stage = "present fence wait";
     TRY(f.wait_fences(b.device, 1, &f.present_done, VK_TRUE, UINT64_MAX));
+    g_present_stage = "readback";
     void* host = nullptr;
     TRY(b.map_memory(b.device, f.read_memory, 0, 4, 0, &host));
     uint32_t pixel = *static_cast<uint32_t*>(host);
@@ -420,10 +442,26 @@ VkResult present(void* window, uint64_t address, uint32_t width, uint32_t height
     if (chosen.format == VK_FORMAT_B8G8R8A8_UNORM)
         pixel = (pixel & 0xff00ff00u) | ((pixel & 0xffu) << 16) | ((pixel >> 16) & 0xffu);
     *sample = pixel;
+    // Timing (ms): since the first present, since the previous one, and inside this call. The
+    // title has a frame watchdog: frames that take too long make it give up (see rdna_draw.cpp).
+    static constinit int64_t freq = 0, first = 0, previous = 0;
+    int64_t now = 0;
+    QueryPerformanceCounter(&now);
+    if (freq == 0) {
+        QueryPerformanceFrequency(&freq);
+        first = previous = now;
+    }
+    const uint64_t since_first = static_cast<uint64_t>((now - first) * 1000 / freq),
+                   frame = static_cast<uint64_t>((now - previous) * 1000 / freq),
+                   inside = static_cast<uint64_t>((now - t_enter) * 1000 / freq);
+    previous = now;
     rt::Line()
         .str(source_image ? "d3d12_xs.dll: render target presented through Vulkan swapchain"
                           : "d3d12_xs.dll: synthetic buffer presented through Vulkan swapchain")
         .kv("center_rgba", pixel)
+        .kv("ms", since_first)
+        .kv("frame_ms", frame)
+        .kv("present_ms", inside)
         .emit();
     return VK_SUCCESS;
 #undef TRY
@@ -466,6 +504,8 @@ void* process_window() {
 }
 constinit uint32_t g_shown = 0, g_last_pixel = 0;
 } // namespace
+
+const char* present_stage() { return g_present_stage; }
 
 bool present_render_target(const void* resource) {
     char v[4] = {};

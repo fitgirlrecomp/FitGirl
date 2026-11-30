@@ -300,14 +300,17 @@ bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
 bool allocation_overlaps(uint64_t va, uint64_t bytes);
 bool resource_is_live(const void* p); // diagnostics only (no lock)
 void crash_diag_setup();
+void note_present(); // stall sampler: a present happened (crash_diag.cpp)
 uint32_t import_lock_owner(); // hang dump: thread id holding the import lock, 0 = free
 bool fence_value_promised(void* fence, uint64_t value, uint64_t* gpu, uint64_t* now);
-void rdna_trace_dump(); // diagnostic: re-read the inputs of the last recorded RDNA draws
+void rdna_trace_dump(const void* presented); // diagnostic: re-read the inputs of the last recorded RDNA draws
 void resource_watch_protect(void* page); // D3D12XS_RESOURCE_WATCH: diagnostics only
 bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and
 // writes it as a binary PPM through dump_blob(kind, ...). False when it cannot (logged).
 bool resource_dump_ppm(const void* resource, const char* kind);
+const char* create_stage(uint32_t* thread); // diagnostic: placed-resource creation step, or null
+const char* present_stage(); // diagnostic: the step present() is blocked in, or null
 HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,
                                   uint32_t initial_state, const void* clear_value, const void* riid,
                                   void** out);

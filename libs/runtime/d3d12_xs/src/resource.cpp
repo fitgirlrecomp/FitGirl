@@ -160,6 +160,10 @@ const XMemHooks* title_hooks() {
 constinit void* g_import_lock = nullptr;
 // Owner of g_import_lock (thread id, 0 = free), for the hang dump (crash_diag.cpp).
 constinit volatile uint32_t g_import_owner = 0;
+// Diagnostic: the step a placed-resource creation is in (null when none; last thread), for the
+// hang dump. Several threads may create resources: this shows the latest one only.
+constinit const char* volatile g_create_stage = nullptr;
+constinit volatile uint32_t g_create_thread = 0;
 inline void import_lock() {
     AcquireSRWLockExclusive(&g_import_lock);
     g_import_owner = GetCurrentThreadId();
@@ -1339,6 +1343,8 @@ static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
         (desc->dimension == 1 && (!desc->width || address > UINT64_MAX - desc->width)))
         return kInvalidArg;
     (void)clear_value;
+    g_create_stage = "object alloc";
+    g_create_thread = GetCurrentThreadId();
     auto* r = static_cast<Resource*>(resource_object_alloc(sizeof(Resource)));
     if (r == nullptr)
         return kOutOfMemory;
@@ -1358,13 +1364,16 @@ static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
                   0};
     int64_t t0 = 0, t1 = 0, t2 = 0;
     QueryPerformanceCounter(&t0);
+    g_create_stage = "import lock";
     import_lock();
     QueryPerformanceCounter(&t1);
+    g_create_stage = "import";
     live_add(r);
     // Buffers are imported at creation: shaders may reach them through raw addresses, which
     // must be in the VA table before any dispatch.
     const bool imported = desc->dimension == 1 && import_backing(r);
     import_unlock();
+    g_create_stage = "after import";
     QueryPerformanceCounter(&t2);
     {
         // Diagnostic: imports (or the wait for the import lock) taking over 50 ms.
@@ -1372,6 +1381,15 @@ static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
         if (freq == 0)
             QueryPerformanceFrequency(&freq);
         const int64_t wait_ms = (t1 - t0) * 1000 / freq, hold_ms = (t2 - t1) * 1000 / freq;
+        // Cumulative cost of creation-time imports, every 1024 placed resources.
+        static constinit int64_t total_ticks = 0, total_wait = 0;
+        static constinit uint64_t total = 0;
+        total_ticks += t2 - t1;
+        total_wait += t1 - t0;
+        if ((++total & 1023) == 0)
+            Line().str("d3d12_xs.dll: placed-resource imports so far").kv("resources", total)
+                .kv("import_ms", static_cast<uint64_t>(total_ticks * 1000 / freq))
+                .kv("lock_wait_ms", static_cast<uint64_t>(total_wait * 1000 / freq)).emit();
         if (wait_ms > 50 || hold_ms > 50)
             Line().str("d3d12_xs.dll: slow placed-resource import").kv("wait_ms", wait_ms)
                 .kv("hold_ms", hold_ms).kv("at", address).kv("width", desc->width)
@@ -1397,10 +1415,17 @@ static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
             .kv("state", initial_state)
             .kv("buffer_bytes_total", total)
             .emit();
+    g_create_stage = "watch";
     if (resource_pool())
         resource_watch_protect(r);
+    g_create_stage = nullptr;
     *out = r;
     return kOk;
+}
+
+const char* create_stage(uint32_t* thread) {
+    *thread = g_create_thread;
+    return g_create_stage;
 }
 
 HRESULT create_placed_resource_at(uint64_t address, const ResourceDesc* desc,

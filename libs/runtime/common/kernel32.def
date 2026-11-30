@@ -32,6 +32,8 @@ EXPORTS
     SetEvent
     WaitForSingleObject
     QueryPerformanceCounter
+    GetModuleHandleExA
+    GetModuleFileNameA
     QueryPerformanceFrequency
     DuplicateHandle
     GetCurrentProcess
