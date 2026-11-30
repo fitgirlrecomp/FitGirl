@@ -243,6 +243,21 @@ void trace_inputs(const void* pso, uint64_t table, uint64_t cb, uint64_t cb_byte
     for (const TracedDraw& t : g_traced)
         if (t.pso == pso && t.table == table && t.cb == cb)
             return;
+    // The stages' code of a newly traced pipeline (once per code hash; written with
+    // D3D12XS_IMAGE_DUMP / D3D12XS_SHADER_DUMP) and its hashes in the log.
+    {
+        bool known = false;
+        for (const TracedDraw& t : g_traced)
+            known |= t.pso == pso;
+        const uint8_t* code = nullptr;
+        uint64_t bytes = 0, hash[2] = {};
+        for (uint32_t k = 0; !known && k < 2; ++k)
+            if (final_pipeline_isa(pso, k, &code, &bytes, &hash[k]))
+                dump_blob(k == 0 ? "trace-ps" : "trace-vs", code, bytes);
+        if (!known)
+            Line().str("d3d12_xs.dll: traced pipeline").kv("pso", reinterpret_cast<uint64_t>(pso))
+                .kv("ps", hash[0]).kv("vs", hash[1]).emit();
+    }
     g_traced[g_traced_next++ % 4] = {pso, table, cb, cb_bytes};
 }
 
@@ -384,7 +399,19 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
             return "T# does not match the render target at its address";
         out.image = reinterpret_cast<uint64_t>(source.image);
         out.owner = *held;
+        {
+            static constinit uint64_t shown = 0;
+            if (rt::should_log(rt::bump(&shown), 16))
+                Line().str("d3d12_xs.dll: draw samples a render target").kv("resource", reinterpret_cast<uint64_t>(*held))
+                    .kv("address", out.view.address).kv("width", out.view.width).kv("height", out.view.height).emit();
+        }
         return nullptr;
+    }
+    {
+        static constinit uint64_t shown = 0;
+        if (rt::should_log(rt::bump(&shown), 16))
+            Line().str("d3d12_xs.dll: draw samples guest texels").kv("address", out.view.address)
+                .kv("width", out.view.width).kv("height", out.view.height).kv("vk_format", out.view.format).emit();
     }
     // Guest memory holds the layer's linear layout (rt/texture_layout.hpp: what xg_xs writes), so
     // the levels of a mipmapped texture are where that layout puts them.
@@ -609,6 +636,25 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         }
     }
     trace_inputs(s->pso, table_va, cb_base, cb_bytes);
+    {
+        // Diagnostic: the root arguments and user SGPR reads of the first draws of each pipeline.
+        static constinit const void* seen[64] = {};
+        static constinit uint32_t seen_n = 0;
+        bool known = false;
+        for (uint32_t i = 0; i < seen_n; ++i)
+            known |= seen[i] == s->pso;
+        if (!known && seen_n < 64) {
+            seen[seen_n++] = s->pso;
+            Line ln;
+            ln.str("d3d12_xs.dll: draw root arguments").kv("pso", reinterpret_cast<uint64_t>(s->pso))
+                .kv("root_sig", reinterpret_cast<uint64_t>(s->root_sig))
+                .kv("vs_reads", st.vs_user_reads).kv("ps_reads", st.ps_user_reads).kv("ps_textures", st.ps_textures);
+            for (uint32_t i = 0; i < 8; ++i)
+                if (s->args[i].kind != 0)
+                    ln.str(" arg").dec(i).str("=").dec(s->args[i].kind).str(":").hex(s->args[i].value);
+            ln.emit();
+        }
+    }
     // The vertex fetch table: one V# (4 dwords): base, stride, records, dst_sel XYZW.
     uint8_t* host = nullptr;
     uint64_t vs_table = 0;

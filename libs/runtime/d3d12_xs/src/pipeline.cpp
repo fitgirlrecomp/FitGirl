@@ -317,7 +317,12 @@ uint64_t fnv1a64(const uint8_t* p, uint64_t n) {
 // Writes the bytecode to $D3D12XS_SHADER_DUMP/cs-<hash>.bin unless it is there already.
 void dump_shader(const char* kind, const uint8_t* code, uint64_t bytes, uint64_t hash) {
     char dir[260];
-    const rt::DWORD n = GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir);
+    // Image readbacks (frame / target PPMs) and traced draws' code also go to D3D12XS_IMAGE_DUMP, so they can be written
+    // without dumping every shader (which slows the boot and changes what the title does).
+    const bool image = (kind[0] == 'f' && kind[1] == 'r') || (kind[0] == 't' && (kind[1] == 'a' || kind[1] == 'r'));
+    rt::DWORD n = image ? GetEnvironmentVariableA("D3D12XS_IMAGE_DUMP", dir, sizeof dir) : 0;
+    if (n == 0)
+        n = GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir);
     if (n == 0 || n >= sizeof dir - 32 || bytes > 0xffffffffull)
         return;
     wchar_t path[300];
@@ -1332,6 +1337,21 @@ uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k) {
         k >= p->stages)
         return 0;
     return p->code_hash[k];
+}
+
+// Diagnostics: the RDNA2 code of stage k (0 pixel, 1 vertex) of a final graphics pipeline.
+bool final_pipeline_isa(const void* pso, uint32_t k, const uint8_t** code, uint64_t* bytes, uint64_t* hash) {
+    if (!is_final_graphics_pipeline(pso))
+        return false;
+    const auto* any = static_cast<const FinalPipeline*>(pso);
+    const IsaPipeline* b = any->header.vtable == g_vt_final_pipeline ? any->base
+                                                                     : static_cast<const IsaPipeline*>(pso);
+    if (b == nullptr || k >= b->stages)
+        return false;
+    *code = b->blob[2 + 2 * k];
+    *bytes = b->bytes[2 + 2 * k];
+    *hash = b->code_hash[k];
+    return true;
 }
 
 } // namespace d3d
