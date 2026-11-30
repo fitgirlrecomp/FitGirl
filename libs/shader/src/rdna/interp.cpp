@@ -259,6 +259,7 @@ enum class K {
     v_writelane_b32,
     v_swap_b32,
     v_lshlrev_b64,
+    buffer_store_format,
 };
 
 struct Entry {
@@ -383,6 +384,15 @@ const std::unordered_map<std::string_view, Entry>& table() {
         m["tbuffer_load_format_xy"] = {K::tbuffer_load, 2};
         m["tbuffer_load_format_xyz"] = {K::tbuffer_load, 3};
         m["tbuffer_load_format_xyzw"] = {K::tbuffer_load, 4};
+        // MUBUF format loads / stores: the element format is the V#'s (dword 3 bits 18:12)
+        m["buffer_load_format_x"] = {K::tbuffer_load, 1};
+        m["buffer_load_format_xy"] = {K::tbuffer_load, 2};
+        m["buffer_load_format_xyz"] = {K::tbuffer_load, 3};
+        m["buffer_load_format_xyzw"] = {K::tbuffer_load, 4};
+        m["buffer_store_format_x"] = {K::buffer_store_format, 1};
+        m["buffer_store_format_xy"] = {K::buffer_store_format, 2};
+        m["buffer_store_format_xyz"] = {K::buffer_store_format, 3};
+        m["buffer_store_format_xyzw"] = {K::buffer_store_format, 4};
         S(v_fma_mix_f32);
         S(v_fma_mixlo_f16);
         S(v_fma_mixhi_f16);
@@ -1627,16 +1637,72 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
             }
             break;
         }
+        case K::buffer_store_format: {
+            // MUBUF format store: the V#'s format; the first min(n, channels) components from
+            // the VGPRs. Conversions: 32-bit components as they are, 16_FLOAT to nearest even,
+            // 8 / 16-bit UNORM as clamp(x, 0, 1) * max rounded half up (as image_store;
+            // HYPOTHESIS: the hardware's rounding is not stated). Other formats: not modelled.
+            const uint32_t* v = &wave.s[in.srsrc * 4];
+            const unsigned fmt_id = (v[3] >> 12) & 0x7f;
+            const BufFormat* fmt = buf_format(fmt_id);
+            if (fmt == nullptr && fmt_id == 0) // INVALID: dropped (as the translator)
+                break;
+            if (fmt == nullptr || !(fmt->bits == 32 || (fmt->bits == 16 && fmt->nfmt == 6) || fmt->nfmt == 0))
+                return err("buffer_store_format with an unsupported format id " + std::to_string(fmt_id));
+            if ((v[1] >> 31) & 1)
+                return err("swizzled buffer (V# swizzle enable) not supported");
+            const uint64_t base = v[0] | (uint64_t{v[1] & 0xffff} << 32);
+            const uint32_t stride = (v[1] >> 16) & 0x3fff, records = v[2], oob = (v[3] >> 28) & 3;
+            const uint32_t soff = in.soffset == op::kNull ? 0 : c.sread(in.soffset);
+            const unsigned width = fmt->bits / 8, element = width * fmt->channels;
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                const uint32_t index = in.idxen ? wave.v[in.vaddr][lane] : 0;
+                const uint32_t voff = in.offen ? wave.v[in.vaddr + (in.idxen ? 1 : 0)][lane] : 0;
+                const uint64_t offset = uint64_t{voff} + static_cast<uint32_t>(in.mem_offset);
+                const bool out = oob == 0   ? (index >= records || offset >= stride)
+                                 : oob == 1 ? index >= records
+                                 : oob == 2 ? records == 0
+                                            : (stride != 0 ? index >= records : offset + element > records);
+                if (out)
+                    continue;
+                const uint64_t at = base + soff + uint64_t{index} * stride + offset;
+                for (unsigned k = 0; k < e.n && k < fmt->channels; ++k) {
+                    const uint32_t x = wave.v[in.vdata + k][lane];
+                    uint32_t raw = x;
+                    if (fmt->nfmt == 0) {
+                        const float cl = std::fmin(std::fmax(f(x), 0.0f), 1.0f); // NaN -> 0
+                        raw = static_cast<uint32_t>(std::floor(cl * static_cast<float>((1u << fmt->bits) - 1) + 0.5f));
+                    } else if (fmt->bits == 16) {
+                        raw = f16_nearest_even(f(x));
+                    }
+                    if (!memory.write(at + uint64_t{k} * width, &raw, width))
+                        return err("buffer store out of memory");
+                }
+            }
+            break;
+        }
         case K::tbuffer_load: {
             // MTBUF typed load (ISA guide: typed buffer loads): address and range check as the
             // untyped loads; the element is `channels` components of `bits` bits in the
             // instruction's BUF_FMT, converted by nfmt; components the format lacks are 0 and the
             // fourth 1 (1.0 for UNORM/SNORM/SCALED/FLOAT, integer 1 for UINT/SINT); then the V#
             // dst_sel (dword 3 bits 11:0: 0 -> 0, 1 -> 1, 4..7 -> X..W) picks each result.
-            const BufFormat* fmt = buf_format(in.dim);
-            if (fmt == nullptr)
-                return err("tbuffer_load with an unsupported BUF_FMT id " + std::to_string(in.dim));
             const uint32_t* v = &wave.s[in.srsrc * 4];
+            const unsigned fmt_id = in.format == Format::mubuf ? (v[3] >> 12) & 0x7f : in.dim;
+            const BufFormat* fmt = buf_format(fmt_id);
+            if (fmt == nullptr && in.format == Format::mubuf && fmt_id == 0) {
+                // V# format 0 (INVALID): every component 0 (HYPOTHESIS: as a null descriptor;
+                // the translator does the same)
+                for (unsigned lane = 0; lane < wave.lanes; ++lane)
+                    if (c.active(lane))
+                        for (unsigned k = 0; k < e.n; ++k)
+                            wave.v[in.vdata + k][lane] = 0;
+                break;
+            }
+            if (fmt == nullptr)
+                return err("typed buffer load with an unsupported format id " + std::to_string(fmt_id));
             const uint64_t base = v[0] | (uint64_t{v[1] & 0xffff} << 32);
             const uint32_t stride = (v[1] >> 16) & 0x3fff, records = v[2], oob = (v[3] >> 28) & 3;
             if ((v[1] >> 31) & 1)

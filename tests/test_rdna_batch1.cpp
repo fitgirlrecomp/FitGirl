@@ -181,3 +181,61 @@ TEST_CASE("rdna batch1: scalar and vector instructions against hand-computed val
         CHECK(r->row(23, 3) == 0xff800000u);
     }
 }
+
+TEST_CASE("rdna batch1: buffer_load/store_format with the V#'s format (hand-computed values)") {
+    auto words = rdna_test::assemble(text_of("buffer_format.s"));
+    if (!words)
+        return;
+    auto p = decode(*words);
+    REQUIRE(p.has_value());
+    std::vector<uint32_t> mem(16384 / 4, 0xcdcdcdcdu);
+    for (uint32_t i = 0; i < 0x400 / 4 * 3; ++i) // input elements: 16 bytes per record
+        mem[0x400 / 4 + i] = 0x9e3779b9u * (i + 1);
+    Memory m{[&](uint64_t a, void* out, uint32_t n) {
+                 if (a < kBase || a + n > kBase + mem.size() * 4)
+                     return false;
+                 std::memcpy(out, reinterpret_cast<uint8_t*>(mem.data()) + (a - kBase), n);
+                 return true;
+             },
+             [&](uint64_t a, const void* in, uint32_t n) {
+                 if (a < kBase || a + n > kBase + mem.size() * 4)
+                     return false;
+                 std::memcpy(reinterpret_cast<uint8_t*>(mem.data()) + (a - kBase), in, n);
+                 return true;
+             },
+             {},
+             {}};
+    const std::vector<uint32_t> input = mem;
+    Wave w;
+    w.s[0] = static_cast<uint32_t>(kBase);
+    w.s[1] = static_cast<uint32_t>(kBase >> 32);
+    w.s[op::kExecLo] = 0xffffffffu;
+    for (unsigned l = 0; l < 32; ++l)
+        w.v[0][l] = l;
+    auto r = run(*p, w, m);
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    auto out = [&](unsigned k, unsigned lane, unsigned c) { return mem[(0x1000 + 512 * k + 16 * lane) / 4 + c]; };
+    auto in_byte = [&](unsigned lane, unsigned b) {
+        return (input[(0x400 + 16 * lane) / 4 + b / 4] >> (8 * (b % 4))) & 0xffu;
+    };
+    for (unsigned l : {0u, 7u, 23u}) {
+        CAPTURE(l);
+        for (unsigned c = 0; c < 4; ++c) // 8_8_8_8_UNORM: byte * f32(1 / 255)
+            CHECK(out(0, l, c) == std::bit_cast<uint32_t>(static_cast<float>(in_byte(l, c)) * (1.0f / 255.0f)));
+        const int32_t s8 = static_cast<int8_t>(in_byte(l, 0)); // 8_SINT: sign-extended, then 0, 0, 1
+        CHECK(out(4, l, 0) == static_cast<uint32_t>(s8));
+        CHECK(out(4, l, 1) == 0u);
+        CHECK(out(4, l, 3) == 1u);
+        for (unsigned c = 0; c < 4; ++c) {
+            CHECK(out(6, l, c) == 0u);           // INVALID format
+            CHECK(out(7, l, c) == out(0, l, 3 - c)); // dst_sel W Z Y X
+        }
+        CHECK(out(3, l, 2) == 0u);    // 32_32_UINT read as xyz: Z, a channel the format lacks, is 0
+        CHECK(out(3, l, 3) == 0x77u); // (not loaded: v15)
+    }
+    for (unsigned l = 24; l < 32; ++l) // index >= 24 records: zeros
+        CHECK(out(0, l, 0) == 0u);
+    // store 8_8_8_8_UNORM of the loaded UNORM values: the original bytes back (x * 255 + 0.5)
+    for (unsigned l : {0u, 7u, 23u})
+        CHECK(mem[(0x2800 + 16 * l) / 4] == input[(0x400 + 16 * l) / 4]);
+}

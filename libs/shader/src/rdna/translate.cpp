@@ -574,6 +574,12 @@ private:
     }
     std::expected<void, std::string> emit_export(const Inst& in);
     std::expected<void, std::string> emit_buffer(const Inst& in, std::string_view n);
+    std::expected<void, std::string> emit_buffer_format(const Inst& in, std::string_view n);
+    struct BufferAccess {
+        uint32_t at, out, d3; // u64 address, bool out of range, V# dword 3
+    };
+    BufferAccess buffer_access(const Inst& in, uint32_t payload);
+    uint32_t buf_table_ = 0; // format id -> packed {channels, bits, nfmt, valid} (emit_buffer_format)
     std::expected<void, std::string> emit_interp(const Inst& in, size_t index);
     std::expected<void, std::string> check_interpolation();
     uint32_t stage_var(uint32_t sc, uint32_t type, uint32_t location,
@@ -1524,6 +1530,9 @@ std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::str
     if (in.format == Format::mubuf &&
         (n.starts_with("buffer_load_dword") || n.starts_with("buffer_store_dword")))
         return emit_buffer(in, n);
+    if (in.format == Format::mubuf && (n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_")) &&
+        n.find("d16") == std::string_view::npos)
+        return emit_buffer_format(in, n);
     if (in.format == Format::mtbuf && n.starts_with("tbuffer_load_format_") &&
         n.find("d16") == std::string_view::npos)
         return emit_buffer(in, n);
@@ -2073,19 +2082,10 @@ const BufFormat* buf_format(unsigned id) {
 }
 } // namespace
 
-std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::string_view n) {
+// The address of a MUBUF / MTBUF access and whether it is out of range (V#: AMD RDNA2 ISA guide,
+// table 37; OOB_SELECT, table 35); `payload` the element bytes (u32 value id).
+Translator::BufferAccess Translator::buffer_access(const Inst& in, uint32_t payload) {
     const uint32_t T = m_.t_u32, B = m_.t_bool, U64 = m_.t_u64;
-    const bool typed = in.format == Format::mtbuf;
-    const bool st = !typed && n.starts_with("buffer_store");
-    const std::string_view suffix = typed ? std::string_view() : n.substr(st ? 18 : 17);
-    const unsigned count =
-        typed ? (n.ends_with("xyzw") ? 4u : n.ends_with("xyz") ? 3u : n.ends_with("xy") ? 2u : 1u)
-              : (suffix.empty() ? 1 : static_cast<unsigned>(suffix[1] - '0'));
-    const BufFormat* fmt = typed ? buf_format(in.dim) : nullptr;
-    if (typed && fmt == nullptr)
-        return std::unexpected("tbuffer_load with an unsupported BUF_FMT id " +
-                               std::to_string(in.dim));
-    const unsigned payload = typed ? fmt->channels * (fmt->bits / 8) : 4 * count;
     const uint16_t r = static_cast<uint16_t>(in.srsrc * 4);
     const uint32_t d0 = load(T, sgpr(r)), d1 = load(T, sgpr(static_cast<uint16_t>(r + 1))),
                    records = load(T, sgpr(static_cast<uint16_t>(r + 2))),
@@ -2108,7 +2108,7 @@ std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::st
     const uint32_t idx_out = op2(B, OpUGreaterThanEqual, index, records);
     const uint32_t raw3 =
         select(B, op2(B, OpINotEqual, stride, m_.u32(0)), idx_out,
-               op2(B, OpUGreaterThan, op2(T, OpIAdd, offset, m_.u32(payload)), records));
+               op2(B, OpUGreaterThan, op2(T, OpIAdd, offset, payload), records));
     uint32_t out = select(
         B, is(0), op2(B, OpLogicalOr, idx_out, op2(B, OpUGreaterThanEqual, offset, stride)),
         select(B, is(1), idx_out, select(B, is(2), op2(B, OpIEqual, records, m_.u32(0)), raw3)));
@@ -2118,6 +2118,150 @@ std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::st
             op2(U64, OpIAdd,
                 op2(U64, OpIMul, op1(U64, OpUConvert, index), op1(U64, OpUConvert, stride)),
                 op1(U64, OpUConvert, offset)));
+    return {at, out, d3};
+}
+
+// buffer_load_format_* / buffer_store_format_*: the element format is the V#'s (dword 3 bits
+// 18:12, gfx10 FORMAT), known only when the program runs. A constant table gives each format id
+// its channels, bits and numeric format (buf_formats.inc; other ids: loads read 0, stores write
+// nothing); components are decoded as the typed load does (interp.cpp tbuffer_load), the
+// conversion picked at run time. Stores: 32-bit components as they are, 16_FLOAT to nearest
+// even, 8 / 16-bit UNORM clamped and rounded half up (as the interpreter); other formats write
+// nothing (the interpreter refuses them).
+std::expected<void, std::string> Translator::emit_buffer_format(const Inst& in, std::string_view n) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool, U64 = m_.t_u64, F = m_.t_f32;
+    const bool st = n.starts_with("buffer_store");
+    const unsigned count = n.ends_with("xyzw") ? 4u : n.ends_with("xyz") ? 3u : n.ends_with("xy") ? 2u : 1u;
+    if (buf_table_ == 0) { // 128 entries: channels | bits << 4 | nfmt << 12 | 1 << 16 (valid)
+        const uint32_t arr = m_.id();
+        m_.put_global(OpTypeArray, arr, {T, m_.u32(128)});
+        std::vector<uint32_t> ops{arr, 0};
+        for (uint32_t id = 0; id < 128; ++id) {
+            const BufFormat* f = buf_format(id);
+            ops.push_back(m_.u32(f ? f->channels | (uint32_t{f->bits} << 4) | (uint32_t{f->nfmt} << 12) | (1u << 16) : 0));
+        }
+        const uint32_t init = m_.id();
+        ops[1] = init;
+        m_.globals.push_back((static_cast<uint32_t>(ops.size() + 1) << 16) | 44 /* OpConstantComposite */);
+        m_.globals.insert(m_.globals.end(), ops.begin(), ops.end());
+        const uint32_t pt = m_.ptr(6 /* Private */, arr);
+        buf_table_ = m_.id();
+        m_.globals.push_back((5u << 16) | OpVariable);
+        m_.globals.insert(m_.globals.end(), {pt, buf_table_, 6u, init});
+        interface_.push_back(buf_table_);
+    }
+    auto field = [&](uint32_t v, unsigned lo, unsigned bits) {
+        return op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, v, m_.u32(lo)), m_.u32((1u << bits) - 1));
+    };
+    // The V#'s format first (dword 3 of the descriptor).
+    const uint32_t d3v = load(T, sgpr(static_cast<uint16_t>(in.srsrc * 4 + 3)));
+    const uint32_t fmt_id = field(d3v, 12, 7);
+    const uint32_t pe = m_.id();
+    put(cur(), OpAccessChain, {m_.ptr(6, T), pe, buf_table_, fmt_id});
+    const uint32_t info = load(T, pe);
+    const uint32_t valid = op2(B, OpINotEqual, field(info, 16, 1), m_.u32(0));
+    const uint32_t channels = field(info, 0, 4), bits = field(info, 4, 8), nfmt = field(info, 12, 3);
+    const uint32_t width = op2(T, OpShiftRightLogical, bits, m_.u32(3));
+    const auto [at, out, d3] = buffer_access(in, op2(T, OpIMul, channels, width));
+    (void)d3;
+    const uint32_t active = exec_bit();
+    auto is_nfmt = [&](uint32_t v) { return op2(B, OpIEqual, nfmt, m_.u32(v)); };
+    const uint32_t integer = op2(B, OpLogicalOr, is_nfmt(4), is_nfmt(5));
+    if (st) {
+        const uint32_t storable = op2(B, OpLogicalOr, op2(B, OpIEqual, bits, m_.u32(32)),
+                                      op2(B, OpLogicalOr, op2(B, OpLogicalAnd, op2(B, OpIEqual, bits, m_.u32(16)), is_nfmt(6)),
+                                          is_nfmt(0)));
+        const uint32_t go = op2(B, OpLogicalAnd, op2(B, OpLogicalAnd, active, op1(B, OpLogicalNot, out)),
+                                op2(B, OpLogicalAnd, valid, storable));
+        if_then(go, [&] {
+            for (unsigned k = 0; k < count; ++k) {
+                if_then(op2(B, OpULessThan, m_.u32(k), channels), [&] {
+                    const uint32_t x = load(T, vgpr(static_cast<uint16_t>(in.vdata + k)));
+                    // UNORM: clamp(x, 0, 1) * max rounded half up (NMin / NMax: NaN -> 0)
+                    const uint32_t maxv = op1(F, OpConvertUToF,
+                                              op2(T, OpISub, op2(T, OpShiftLeftLogical, m_.u32(1), op2(T, OpBitwiseAnd, bits, m_.u32(31))), m_.u32(1)));
+                    const uint32_t cl = glsl(F, kGlslFMin, {glsl(F, kGlslFMax, {as_f(x), m_.f32(0)}), m_.f32(0x3f800000)});
+                    const uint32_t un = op1(T, OpConvertFToU,
+                                            glsl(F, 8 /* Floor */, {op2(F, OpFAdd, op2(F, OpFMul, cl, maxv), m_.f32(0x3f000000))}));
+                    const uint32_t raw = select(T, is_nfmt(0), un,
+                                                select(T, op2(B, OpIEqual, bits, m_.u32(16)), f16_rne(as_f(x)), x));
+                    const uint32_t base = op2(U64, OpIAdd, at, op1(U64, OpUConvert, op2(T, OpIMul, m_.u32(k), width)));
+                    for (unsigned b = 0; b < 4; ++b)
+                        if_then(op2(B, OpULessThan, m_.u32(b), width), [&] {
+                            mem_store8(op2(U64, OpIAdd, base, m_.u64(b)), op2(T, OpShiftRightLogical, raw, m_.u32(8 * b)));
+                        });
+                });
+            }
+        });
+        return {};
+    }
+    for (unsigned k = 0; k < count; ++k) // out of range / unknown format: 0
+        vwrite(static_cast<uint16_t>(in.vdata + k), m_.u32(0), active);
+    if_then(op2(B, OpLogicalAnd, op2(B, OpLogicalAnd, active, op1(B, OpLogicalNot, out)), valid), [&] {
+        uint32_t comp[4];
+        for (unsigned k = 0; k < 4; ++k) {
+            store(tmp_, k == 3 ? select(T, integer, m_.u32(1), m_.u32(0x3f800000)) : m_.u32(0));
+            if_then(op2(B, OpULessThan, m_.u32(k), channels), [&] {
+                // little-endian bytes of the component (any alignment)
+                store(tmp_, m_.u32(0));
+                const uint32_t base = op2(U64, OpIAdd, at, op1(U64, OpUConvert, op2(T, OpIMul, m_.u32(k), width)));
+                for (unsigned b = 0; b < 4; ++b)
+                    if_then(op2(B, OpULessThan, m_.u32(b), width), [&] {
+                        const uint32_t byte = mem_load8(op2(U64, OpIAdd, base, m_.u64(b)));
+                        store(tmp_, op2(T, OpBitwiseOr, load(T, tmp_), op2(T, OpShiftLeftLogical, byte, m_.u32(8 * b))));
+                    });
+                const uint32_t x = load(T, tmp_);
+                const uint32_t up = op2(T, OpISub, m_.u32(32), bits); // 0 for 32-bit components
+                const uint32_t sx = op2(T, OpShiftRightArithmetic, op2(T, OpShiftLeftLogical, x, up), up);
+                // x * (1 / (2^bits - 1)) with the reciprocal rounded to f32 (as the typed load)
+                auto recip = [&](bool sgn) {
+                    const float r8 = static_cast<float>(1.0 / (sgn ? 127.0 : 255.0)),
+                                r16 = static_cast<float>(1.0 / (sgn ? 32767.0 : 65535.0));
+                    return select(F, op2(B, OpIEqual, bits, m_.u32(8)), m_.f32(std::bit_cast<uint32_t>(r8)),
+                                  m_.f32(std::bit_cast<uint32_t>(r16)));
+                };
+                const uint32_t unorm = as_u(op2(F, OpFMul, op1(F, OpConvertUToF, x), recip(false)));
+                const uint32_t snorm = as_u(glsl(F, kGlslFMax, {op2(F, OpFMul, op1(F, OpConvertSToF, sx), recip(true)),
+                                                                m_.f32(0xbf800000)}));
+                const uint32_t fl = select(T, op2(B, OpIEqual, bits, m_.u32(16)), f16_to_f32(x), x);
+                uint32_t v = fl; // 6 FLOAT
+                v = select(T, is_nfmt(5), sx, v);
+                v = select(T, is_nfmt(4), x, v);
+                v = select(T, is_nfmt(3), as_u(op1(F, OpConvertSToF, sx)), v);
+                v = select(T, is_nfmt(2), as_u(op1(F, OpConvertUToF, x)), v);
+                v = select(T, is_nfmt(1), snorm, v);
+                v = select(T, is_nfmt(0), unorm, v);
+                store(tmp_, v);
+            });
+            comp[k] = load(T, tmp_);
+        }
+        // dst_sel (V# dword 3 bits 11:0): 0 -> 0, 1 -> 1, 4..7 -> X..W
+        const uint32_t one = select(T, integer, m_.u32(1), m_.u32(0x3f800000));
+        for (unsigned k = 0; k < count; ++k) {
+            const uint32_t sel = field(d3v, 3 * k, 3);
+            uint32_t r = select(T, op2(B, OpIEqual, sel, m_.u32(1)), one, m_.u32(0));
+            for (unsigned c = 0; c < 4; ++c)
+                r = select(T, op2(B, OpIEqual, sel, m_.u32(4 + c)), comp[c], r);
+            store(vgpr(static_cast<uint16_t>(in.vdata + k)), r);
+        }
+    });
+    return {};
+}
+
+std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::string_view n) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool, U64 = m_.t_u64;
+    const bool typed = in.format == Format::mtbuf;
+    const bool st = !typed && n.starts_with("buffer_store");
+    const std::string_view suffix = typed ? std::string_view() : n.substr(st ? 18 : 17);
+    const unsigned count =
+        typed ? (n.ends_with("xyzw") ? 4u : n.ends_with("xyz") ? 3u : n.ends_with("xy") ? 2u : 1u)
+              : (suffix.empty() ? 1 : static_cast<unsigned>(suffix[1] - '0'));
+    const BufFormat* fmt = typed ? buf_format(in.dim) : nullptr;
+    if (typed && fmt == nullptr)
+        return std::unexpected("tbuffer_load with an unsupported BUF_FMT id " +
+                               std::to_string(in.dim));
+    const unsigned payload = typed ? fmt->channels * (fmt->bits / 8) : 4 * count;
+    const auto [at, out, d3] = buffer_access(in, m_.u32(payload));
     const uint32_t active = exec_bit();
     if (!st)
         for (unsigned k = 0; k < count; ++k) // out of range: 0 (written below only when inside)

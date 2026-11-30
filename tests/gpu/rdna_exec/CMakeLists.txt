@@ -132,3 +132,11 @@ foreach(v IN ITEMS alu_batch1 alu_batch1_w64)
     set_tests_properties(gpu_rdna_${v}_control_fails PROPERTIES WILL_FAIL TRUE)
     set_tests_properties(gpu_rdna_${v} gpu_rdna_${v}_control_fails PROPERTIES ${_rx_props})
 endforeach()
+# buffer_load_format_* / buffer_store_format_* with the V#'s format (buffer_format.s): GPU ==
+# interpreter; hand-computed values in test_rdna_batch1.cpp. Control: a perturbed reference.
+add_test(NAME gpu_rdna_buffer_format
+         COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/buffer_format.s" --bytes 16384 --nan-any)
+add_test(NAME gpu_rdna_buffer_format_control_fails
+         COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/buffer_format.s" --bytes 16384 --nan-any --fault)
+set_tests_properties(gpu_rdna_buffer_format_control_fails PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(gpu_rdna_buffer_format gpu_rdna_buffer_format_control_fails PROPERTIES ${_rx_props})
