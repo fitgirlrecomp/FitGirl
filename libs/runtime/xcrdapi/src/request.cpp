@@ -5,6 +5,9 @@
 // has no zlib1.dll, and without a decoder every shaders.rpf read failed with
 // ERROR_NOT_SUPPORTED (boot2-20261128T021816Z-ds2), leaving the graphics pipelines' code
 // unloaded.
+//
+// Physical-page destinations (option kDestinationPages): the bytes go to xmem's physical pages by
+// number (XMemHostWritePhysicalPages, xmem.dll's host interface), wherever those pages are mapped.
 #include "inflate.hpp"
 #include "storage.hpp"
 
@@ -14,6 +17,7 @@ __declspec(dllimport) rt::DWORD GetLastError();
 __declspec(dllimport) void* LoadLibraryExW(const wchar_t*, void*, rt::DWORD);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
 __declspec(dllimport) void RtlMoveMemory(void*, const void*, size_t);
+__declspec(dllimport) void* GetModuleHandleW(const wchar_t*);
 }
 
 namespace ds {
@@ -22,6 +26,7 @@ namespace {
 constexpr uint32_t kMaxTransfer = 32 * 1024 * 1024; // ordinary 4 KiB pages
 constexpr HRESULT kInvalidData = static_cast<HRESULT>(0x8007000d);
 constexpr HRESULT kEof = static_cast<HRESULT>(0x80070026);
+constexpr HRESULT kInvalidAddress = static_cast<HRESULT>(0x800701E7);
 
 struct Overlapped {
     uintptr_t internal, count;
@@ -67,6 +72,33 @@ Uncompress codec() {
     return decode;
 }
 
+using WritePages = rt::BOOL (*)(const uint64_t*, uint64_t, const void*, size_t);
+WritePages write_pages() {
+    static constinit WritePages fn = nullptr;
+    if (fn == nullptr) {
+        void* xmem = GetModuleHandleW(L"xmem.dll");
+        fn = xmem ? reinterpret_cast<WritePages>(GetProcAddress(xmem, "XMemHostWritePhysicalPages")) : nullptr;
+    }
+    return fn;
+}
+
+// Puts a request's output (`n` bytes, its destination_size) where the request says.
+HRESULT deliver(const Request& r, const void* data, size_t n) {
+    if (!(r.options & kDestinationPages)) {
+        RtlMoveMemory(r.destination, data, n);
+        return kOk;
+    }
+    const WritePages fn = write_pages();
+    if (fn == nullptr) {
+        rt::Line().str("XCRDAPI.dll: physical-page destination without xmem.dll's XMemHostWritePhysicalPages").emit();
+        return kUnsupported;
+    }
+    // The title stores the offset as 16 bits (exe+0x144ffd6c5); the rest of the field is not used.
+    return fn(static_cast<const uint64_t*>(r.destination), r.destination_page_offset & 0xffff, data, n)
+               ? kOk
+               : kInvalidAddress;
+}
+
 HRESULT inflate(const Request& r, const void* source) {
     auto decode = codec();
     static constinit uint32_t logged = 0;
@@ -92,15 +124,14 @@ HRESULT inflate(const Request& r, const void* source) {
         consumed = static_cast<unsigned long>(z.consumed);
     }
     const bool valid = rc == 0 && consumed == r.source_size && produced == r.destination_size;
-    if (valid)
-        RtlMoveMemory(r.destination, output, produced);
+    const HRESULT hr = valid ? deliver(r, output, produced) : rc == -4 /* Z_MEM_ERROR */ ? kOutOfMemory : kInvalidData;
     HeapFree(GetProcessHeap(), 0, output);
-    return valid ? kOk : rc == -4 /* Z_MEM_ERROR */ ? kOutOfMemory : kInvalidData;
+    return hr;
 }
 } // namespace
 
 HRESULT execute(const Request& r, bool memory_queue) {
-    if (r.options & ~(kMemory | 1)) {
+    if (r.options & ~(kMemory | kDestinationPages | 1)) {
         rt::Line()
             .str("XCRDAPI.dll: request options not supported")
             .kv("options", r.options)
@@ -115,10 +146,19 @@ HRESULT execute(const Request& r, bool memory_queue) {
     if (!(r.options & 1)) {
         if (r.source_size != r.destination_size)
             return kInvalidArg;
-        if (!memory_queue)
+        if (memory_queue)
+            return deliver(r, r.source, r.source_size);
+        if (!(r.options & kDestinationPages))
             return read_file(r, r.destination);
-        RtlMoveMemory(r.destination, r.source, r.source_size);
-        return kOk;
+        // Stored data for physical pages: read, then write the pages.
+        auto* data = HeapAlloc(GetProcessHeap(), 0, r.source_size);
+        if (!data)
+            return kOutOfMemory;
+        HRESULT hr = read_file(r, data);
+        if (hr == kOk)
+            hr = deliver(r, data, r.source_size);
+        HeapFree(GetProcessHeap(), 0, data);
+        return hr;
     }
     if (r.destination_size <= r.source_size || (!memory_queue && (r.offset & 15)))
         return kInvalidArg;

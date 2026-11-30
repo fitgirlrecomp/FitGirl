@@ -69,6 +69,12 @@ static_assert(sizeof(Request) == 72 && offsetof(Request, source) == 32 &&
               offsetof(Request, tag) == 56);
 
 constexpr uint64_t kMemory = 1ull << 22;
+// Destination is a list of physical pages: `destination` points to the page numbers (xmem's,
+// 4 KiB frame numbers of 64 KiB pages), the low 16 bits of destination_page_offset are the byte
+// offset into the first page. The title's read planner (exe+0x144ffd6bc) sets it when the
+// destination address lies in its resource heap: it passes &pageTable[(address - heap) >> 16]
+// and address & 0xffff (exe+0x144ffd8c0, table filled by exe+0x1455aa6a0).
+constexpr uint64_t kDestinationPages = 1ull << 21;
 constexpr HRESULT kUnsupported = static_cast<HRESULT>(0x80070032);
 HRESULT execute(const Request& request, bool memory_queue);
 
