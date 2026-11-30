@@ -80,12 +80,14 @@ TEST_CASE("texture layout never exceeds the size reported to the title") {
                             const rt::TextureShape t{dim, w, dim == 2 ? 1u : h, depth, mips, f};
                             const uint64_t layout = rt::layout_bytes(t);
                             bool unknown = false;
-                            for (bool small : {false, true}) {
+                            for (bool small : {false, true})
+                            for (uint32_t desc_layout : {0u, 0x105u, 0x106u, 0x10au}) {
                                 const uint64_t bound = rt::resource_bound_bytes(
-                                    rt::ResourceShape{dim, w, t.height, depth, mips, f, 1, small}, &unknown);
+                                    rt::ResourceShape{dim, w, t.height, depth, mips, f, 1, small, desc_layout}, &unknown);
                                 REQUIRE_FALSE(unknown);
                                 INFO("dim " << dim << " format " << f << " " << w << "x" << t.height << "x"
-                                            << depth << " mips " << mips << " small " << small);
+                                            << depth << " mips " << mips << " small " << small << " desc layout "
+                                            << desc_layout);
                                 CHECK(layout > 0);
                                 CHECK(layout <= bound);
                                 ++checked;
@@ -201,4 +203,57 @@ TEST_CASE("resource sizes: mip tail level limit and granted alignment") {
     CHECK(rt::resource_alignment({3, 16, 16, 1, 1, kR8, 1, true}) == 4096);
     // Buffers: 64 KiB.
     CHECK(rt::resource_alignment({1, 100, 1, 1, 1, 0, 1, false}) == 65536);
+}
+
+// Explicit console layouts (0x100 + an AMD swizzle mode, rt::explicit_swizzle): the mode's block
+// size and alignment, whatever Alignment was asked for. Requests as the title made them at run
+// time (D3D12XS_ALLOCINFO_LOG=1, boot vulkan-rai12 allocall-headless), expected values the pack
+// footprints where the resource is a pack record.
+TEST_CASE("resource sizes: explicit swizzle-mode layouts") {
+    bool unknown = false, display = false;
+    CHECK(rt::explicit_swizzle(0x105, &display) == 12);
+    CHECK_FALSE(display);
+    CHECK(rt::explicit_swizzle(0x10a, &display) == 16);
+    CHECK(display);
+    CHECK(rt::explicit_swizzle(0x119, &display) == 16); // SW_64KB_S_X
+    CHECK(rt::explicit_swizzle(0x115, &display) == 12); // SW_4KB_S_X
+    // Not modelled: unknown / row major, linear, the 256-byte modes, the reserved VAR modes.
+    for (uint32_t layout : {0u, 1u, 0x100u, 0x101u, 0x102u, 0x103u, 0x10cu, 0x11cu, 0x200u})
+        CHECK(rt::explicit_swizzle(layout, &display) == 0);
+    // ttdb_graphics record 901: TEXTURE3D 256x32x8 R16_FLOAT, layout 0x105 (SW_4KB_S, thick on
+    // 3D), Alignment 0 (GetResourceAllocationInfo #315 of the boot). Thick 4 KiB block 8x16x16:
+    // 0x40000, the pack footprint, with 4 KiB alignment.
+    const rt::ResourceShape lut{4, 256, 32, 8, 1, kR16F, 1, false, 0x105};
+    CHECK(rt::resource_alignment(lut) == 4096);
+    CHECK(rt::resource_bound_bytes(lut, &unknown) == 0x40000);
+    // Negative control: the same request without the layout is sized with 64 KiB thick blocks
+    // (32x32x32): 0x80000, what fcb4ec3 answered, twice the footprint.
+    const rt::ResourceShape no_layout{4, 256, 32, 8, 1, kR16F, 1, false};
+    CHECK(rt::resource_alignment(no_layout) == 65536);
+    CHECK(rt::resource_bound_bytes(no_layout, &unknown) == 0x80000);
+    // Records 575 and 200 (32x32x32, 32x64x32 RGBA16F, 0x105, Alignment 0): 8x8x8 blocks.
+    CHECK(rt::resource_bound_bytes({4, 32, 32, 32, 1, kRGBA16F, 1, false, 0x105}, &unknown) == 0x40000);
+    CHECK(rt::resource_bound_bytes({4, 32, 64, 32, 1, kRGBA16F, 1, false, 0x105}, &unknown) == 0x80000);
+    // The 33x33x33 RGBA16F LUT the title creates itself (not in a pack): 40x40x40 x 8 B.
+    CHECK(rt::resource_bound_bytes({4, 33, 33, 33, 1, kRGBA16F, 1, false, 0x105}, &unknown) == 0x7d000);
+    // A 4 KiB mode wins over a small request that would not be granted (more than 16 tiles).
+    CHECK(rt::resource_alignment({3, 1024, 128, 1, 1, kBC7, 1, true, 0x105}) == 4096);
+    CHECK(rt::resource_bound_bytes({3, 1024, 128, 1, 1, kBC7, 1, true, 0x105}, &unknown) == 0x20000);
+    // A 64 KiB mode wins over a small request that would be granted.
+    CHECK(rt::resource_alignment({3, 64, 64, 1, 1, kBC1, 1, true, 0x10a}) == 65536);
+    CHECK(rt::resource_bound_bytes({3, 64, 64, 1, 1, kBC1, 1, true, 0x10a}, &unknown) == 65536);
+    // Layouts not modelled keep the previous answers (0x102 is also XGSuggestSwizzleMode's).
+    for (uint32_t layout : {0x100u, 0x102u})
+        for (bool small : {false, true}) {
+            const rt::ResourceShape with{3, 160, 90, 1, 5, kR16F, 1, small, layout};
+            const rt::ResourceShape without{3, 160, 90, 1, 5, kR16F, 1, small};
+            CHECK(rt::resource_alignment(with) == rt::resource_alignment(without));
+            CHECK(rt::resource_bound_bytes(with, &unknown) == rt::resource_bound_bytes(without, &unknown));
+            const rt::ResourceShape with3d{4, 32, 32, 32, 1, kRGBA16F, 1, small, layout};
+            const rt::ResourceShape without3d{4, 32, 32, 32, 1, kRGBA16F, 1, small};
+            CHECK(rt::resource_bound_bytes(with3d, &unknown) == rt::resource_bound_bytes(without3d, &unknown));
+        }
+    // An explicit 4 KiB D mode on a 3D texture is thin (ASSUMED, no title resource): 256x32 R16
+    // per depth slice is 4 64x32 blocks, 8 slices: 0x20000.
+    CHECK(rt::resource_bound_bytes({4, 256, 32, 8, 1, kR16F, 1, false, 0x106}, &unknown) == 0x20000);
 }

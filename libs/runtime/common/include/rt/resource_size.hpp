@@ -18,8 +18,32 @@ struct ResourceShape { // the D3D12_RESOURCE_DESC fields the estimate reads
     uint16_t mip_levels;
     uint32_t format;
     uint32_t sample_count;
-    bool small = false; // asked for 4 KiB alignment (small_resource below; resource_alignment)
+    bool small = false;  // asked for 4 KiB alignment (small_resource below; resource_alignment)
+    uint32_t layout = 0; // D3D12_RESOURCE_DESC.Layout (console values: explicit_swizzle below)
 };
+
+// Console texture layouts 0x100 + an AMD addrlib swizzle mode (AddrSwizzleMode: 4..7 and 20..23
+// the 4 KiB modes, 8..11, 16..19 and 24..27 the 64 KiB ones; ASSUMED from the values, see
+// libs/runtime/xg/src/xg.cpp): the mode fixes the block size, whatever Alignment was asked for.
+// The title writes 0x105 (SW_4KB_S) into the desc of its 3D LUTs and asks with Alignment 0:
+// ttdb_graphics record 901, 256x32x8 R16_FLOAT, has the 0x40000 footprint of 4 KiB thick blocks
+// (64 KiB ones give 0x80000, 4 KiB thin ones 0x20000; boot vulkan-rai12 allocall-headless, with
+// D3D12XS_ALLOCINFO_LOG=1). Returns log2 of the block bytes (12 or 16), or 0 when the layout names
+// no such mode: 0 / ROW_MAJOR, linear (0x100) and the 256-byte modes (0x101..0x103; 0x102 is also
+// what xg_xs's XGSuggestSwizzleMode answers for a desc without a layout) keep the rules below
+// (not modelled). `display` receives whether it is a D mode (thin even for a 3D texture).
+constexpr uint32_t explicit_swizzle(uint32_t layout, bool* display) {
+    *display = false;
+    if (layout < 0x100 || layout > 0x11b)
+        return 0;
+    const uint32_t mode = layout - 0x100;
+    *display = (mode & 3) == 2;
+    if ((mode >= 4 && mode <= 7) || (mode >= 20 && mode <= 23))
+        return 12;
+    if ((mode >= 8 && mode <= 11) || (mode >= 16 && mode <= 19) || mode >= 24)
+        return 16;
+    return 0;
+}
 
 // D3D12 small-resource placement (D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT): a texture asked
 // for with Alignment = 4096 that is neither a render target nor a depth-stencil buffer (flags
@@ -96,8 +120,9 @@ constexpr uint32_t max_mips_in_tail(uint32_t log2_block, bool thick) {
 // 0x20000 of 4 KiB blocks; the three 3D textures in them (32x32x32, 32x64x32 RGBA16F and
 // 256x32x8 R16_FLOAT, whose pack data has the 16-deep 4 KiB block's empty half) take 4 KiB
 // blocks (tools/ttdb-resource-sizes on nexus/progression, with 3D records read as 3D: the
-// descriptor's type field, bits 54-55, is 1 for exactly these three). 0 for an invalid desc or an
-// unknown format.
+// descriptor's type field, bits 54-55, is 1 for exactly these three). At run time the title asks
+// for them with layout 0x105 and Alignment 0: an explicit swizzle mode's block size is the
+// alignment (explicit_swizzle). 0 for an invalid desc or an unknown format.
 constexpr uint64_t resource_alignment(const ResourceShape& d) {
     using namespace resource_size_detail;
     if (d.dimension == 1)
@@ -105,6 +130,9 @@ constexpr uint64_t resource_alignment(const ResourceShape& d) {
     const FormatInfo f = format_info(d.format);
     if (d.dimension < 2 || d.dimension > 4 || d.width == 0 || d.height == 0 || f.bytes == 0)
         return 0;
+    bool display = false;
+    if (const uint32_t log2_block = explicit_swizzle(d.layout, &display); log2_block != 0)
+        return uint64_t{1} << log2_block;
     if (!d.small)
         return k64K;
     const uint32_t bytes = depth_planes(d.format).depth_bytes != 0 ? depth_planes(d.format).depth_bytes : f.bytes;
@@ -128,6 +156,12 @@ constexpr uint64_t resource_bound_bytes(const ResourceShape& d, bool* unknown_fo
         return 0;
     }
     const bool is_3d = d.dimension == 4;
+    bool display = false;
+    const bool explicit_mode = explicit_swizzle(d.layout, &display) != 0;
+    // Thick blocks hold whole depth slices; a 3D texture in an explicit 4 / 64 KiB D mode is thin
+    // (addrlib IsThick: 3D and not a display swizzle), its depth slices laid out as array slices
+    // (ASSUMED: no title resource seen).
+    const bool thick = is_3d && !(explicit_mode && display);
     const uint64_t block_bytes = resource_alignment(d);
     const uint32_t log2_block = block_bytes == 4096 ? 12 : 16;
     // Full chain (mips 0): as many levels as the largest dimension needs, depth included for 3D,
@@ -166,12 +200,12 @@ constexpr uint64_t resource_bound_bytes(const ResourceShape& d, bool* unknown_fo
             return (sum + align_up(tail, block_bytes)) * layers;
         }
         const uint32_t eh0 = (d.height + f.block - 1) / f.block;
-        const Block blk = is_3d ? block_thick(bytes, log2_block) : block_thin(bytes, log2_block);
-        const uint64_t slices = is_3d ? align_up(depth0, blk.d) : layers;
+        const Block blk = thick ? block_thick(bytes, log2_block) : block_thin(bytes, log2_block);
+        const uint64_t slices = thick ? align_up(depth0, blk.d) : is_3d ? depth0 : layers;
         if (mips == 1)
             return align_up(ew0, blk.w) * align_up(eh0, blk.h) * bytes * slices;
-        const Block tail = tail_dims(blk, is_3d, log2_block);
-        const uint32_t tail_mips = max_mips_in_tail(log2_block, is_3d);
+        const Block tail = tail_dims(blk, thick, log2_block);
+        const uint32_t tail_mips = max_mips_in_tail(log2_block, thick);
         uint64_t chain = 0; // bytes of one slice (one depth slice for 3D) of every level
         for (uint32_t m = 0; m < mips; ++m) {
             const uint32_t w = shift_ceil(ew0, m), h = shift_ceil(eh0, m);
