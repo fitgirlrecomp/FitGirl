@@ -231,6 +231,8 @@ HRESULT run_read(const Queue* q, const Command& c) {
         QueryPerformanceCounter(&t1);
         note_latency(q, c.enqueued, t0, t1, c.read.destination_size);
     }
+    if (trace_hit(c.read))
+        trace_request("done", c.read, q, hr);
     if (hr != kOk) {
         static constinit uint64_t failures = 0;
         if (rt::should_log(rt::bump(&failures), 32))
@@ -410,6 +412,8 @@ void enqueue_read(Queue* q, const Request* r) {
         c.validation = kInvalidArg;
     } else {
         c.read = *r;
+        if (trace_hit(c.read))
+            trace_request("enqueue", c.read, q, kOk);
         if (!q->memory_source && !(r->options & kMemory) && r->source) {
             auto* file = static_cast<File*>(r->source);
             if (file->header.vtable == g_vt_file) {
