@@ -119,3 +119,16 @@ foreach(w IN ITEMS 32 64)
                          gpu_rdna_sample3d_linear_w${w} gpu_rdna_sample3d_linear_w${w}_control_fails
                          PROPERTIES ${_rx_props})
 endforeach()
+# Batch-1 instructions of the title compute census (alu_batch1.s, alu_batch1_w64.s): GPU ==
+# interpreter (exact; NaN payloads unspecified); hand-computed values in test_rdna_batch1.cpp.
+foreach(v IN ITEMS alu_batch1 alu_batch1_w64)
+    set(_wave "")
+    if(v STREQUAL "alu_batch1_w64")
+        set(_wave "--wave64")
+    endif()
+    set(_args "${CMAKE_CURRENT_SOURCE_DIR}/${v}.s" ${_wave} --float-inputs --nan-any --bytes 16384)
+    add_test(NAME gpu_rdna_${v} COMMAND $<TARGET_FILE:rdna-exec> ${_args})
+    add_test(NAME gpu_rdna_${v}_control_fails COMMAND $<TARGET_FILE:rdna-exec> ${_args} --fault)
+    set_tests_properties(gpu_rdna_${v}_control_fails PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(gpu_rdna_${v} gpu_rdna_${v}_control_fails PROPERTIES ${_rx_props})
+endforeach()

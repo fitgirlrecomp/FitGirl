@@ -35,6 +35,7 @@ add_executable(harness_tests
     test_rdna_decode.cpp
     test_rdna_interp.cpp
     test_rdna_workgroup.cpp
+    test_rdna_batch1.cpp
     test_rdna_resource.cpp
     test_rdna_descriptors.cpp
     test_gameinput_pad.cpp)

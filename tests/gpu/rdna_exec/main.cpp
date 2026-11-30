@@ -207,6 +207,8 @@ int main(int argc, char** argv) {
             images3d = true;
         else if (a == "--texture3d" && i + 1 < argc)
             texture3d = argv[++i];
+        else if (a == "--bytes" && i + 1 < argc) // buffer size (default 8 KiB)
+            kBytes = static_cast<VkDeviceSize>(std::atoll(argv[++i]));
         else if (a == "--dump-spirv" && i + 1 < argc)
             dump_spirv = argv[++i];
         else if (a == "--mutate" && i + 1 < argc)
