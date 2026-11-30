@@ -227,6 +227,7 @@ struct FinalStages {
 // The translated stages of a final graphics pipeline (translating them on first use); false when
 // either stage did not translate.
 bool final_pipeline_stages(const void* pso, FinalStages* out);
+bool final_pipeline_isa(const void* pso, uint32_t k, const uint8_t** code, uint64_t* bytes, uint64_t* hash);
 void graphics_reset(CommandList* list);
 bool graphics_pipeline_known(const void* pipeline);
 bool graphics_try_set_pipeline(CommandList* list, const void* pipeline);

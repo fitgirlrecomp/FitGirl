@@ -1,0 +1,156 @@
+// RDNA2 resource descriptors (T#, V#) built from D3D12 shader-resource views, so a view call can
+// leave in the descriptor heap the bytes the console GPU would read there. The title's SRV wrapper
+// (exe+0x140164ee0) calls CreateShaderResourceView and then copies / writes back the descriptor
+// bytes; its pixel shaders load T#s from tables it fills with those bytes (boot s15: the composite
+// pass's PS f961cb1a loads its T# from table + 0x20, which held zeros while views wrote none).
+//
+// Field positions: the AMD RDNA2 ISA guide, table 45 (image resource descriptor), and data formats
+// of table 47. They are the inverse of shader::rdna::describe_texture (the frontend's decoder):
+// base address >> 8 [39:0], DATA_FORMAT [60:52], WIDTH - 1 [77:62], HEIGHT - 1 [93:78],
+// RESOURCE_LEVEL [95] (1 on gfx10+), DST_SEL_X..W [107:96], BASE_LEVEL [111:108], LAST_LEVEL
+// [115:112], SW_MODE [120:116] (0 linear), TYPE [127:124] (9 2D, 13 2D array), DEPTH [140:128]
+// (2D array: layers - 1), BASE_ARRAY [156:144]. Words 5-7 (metadata, compression) stay 0.
+//
+// Supported: Texture2D / Texture2DArray views of 2D resources with one sample, most detailed mip 0
+// and first array slice 0, in the formats the decoder takes (R8G8B8A8_UNORM, B8G8R8A8_UNORM,
+// R8_UNORM, R32_FLOAT, R32G32B32A32_FLOAT), with the layer's linear texture layout (SW mode 0:
+// what xg_xs reports to the title). Anything else returns false and the caller leaves the bytes
+// zero (a null T#), counted: never an approximate descriptor.
+#pragma once
+
+#include <stdint.h>
+
+#include "dxgi_formats.hpp"
+
+namespace rt {
+
+namespace rdna_detail {
+inline void put(uint32_t* d, unsigned lo, unsigned width, uint32_t v) {
+    for (unsigned b = 0; b < width; ++b) {
+        const unsigned bit = lo + b;
+        d[bit / 32] = (d[bit / 32] & ~(1u << (bit % 32))) | (((v >> b) & 1u) << (bit % 32));
+    }
+}
+} // namespace rdna_detail
+
+// Hardware data format and the dst_sel that gives the D3D channel c (0 R .. 3 A) of a DXGI
+// format: 4..7 select the descriptor's X..W, 0 is zero, 1 is one.
+struct RdnaImageFormat {
+    uint32_t data_format;
+    uint8_t channel_sel[4];
+};
+inline bool rdna_image_format(uint32_t dxgi, RdnaImageFormat* out) {
+    switch (dxgi) {
+    case 28: // R8G8B8A8_UNORM
+        *out = {56, {4, 5, 6, 7}};
+        return true;
+    case 87: // B8G8R8A8_UNORM: bytes B, G, R, A are X, Y, Z, W
+        *out = {56, {6, 5, 4, 7}};
+        return true;
+    case 61: // R8_UNORM: (R, 0, 0, 1)
+        *out = {1, {4, 0, 0, 1}};
+        return true;
+    case 41: // R32_FLOAT
+        *out = {22, {4, 0, 0, 1}};
+        return true;
+    case 2: // R32G32B32A32_FLOAT
+        *out = {77, {4, 5, 6, 7}};
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct TextureSrv {
+    uint64_t address;     // GPU virtual address of mip 0, layer 0 (256-byte aligned)
+    uint32_t dxgi_format; // the view's format
+    uint32_t width, height;
+    uint32_t levels; // mip levels the view covers, from 0
+    uint32_t layers; // 1 for a Texture2D view
+    bool array;      // Texture2DArray view
+    uint32_t mapping; // D3D12 Shader4ComponentMapping (0x1688: identity)
+};
+
+// Writes the T# of `v` into t[8]; false (t untouched) when the view is outside the subset above.
+inline bool encode_texture_srv(const TextureSrv& v, uint32_t* t) {
+    RdnaImageFormat f{};
+    if ((v.address & 0xff) != 0 || (v.address >> 48) != 0 || !rdna_image_format(v.dxgi_format, &f) ||
+        v.width == 0 || v.height == 0 || v.width > 0x10000 || v.height > 0x10000 || v.levels == 0 ||
+        v.levels > 16 || v.layers == 0 || v.layers > 0x2000 || (!v.array && v.layers != 1))
+        return false;
+    uint32_t sel[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t m = (v.mapping >> (3 * i)) & 7;
+        if (m > 5)
+            return false;
+        sel[i] = m < 4 ? f.channel_sel[m] : m == 4 ? 0 : 1;
+    }
+    uint32_t d[8] = {};
+    using rdna_detail::put;
+    const uint64_t a = v.address >> 8;
+    d[0] = static_cast<uint32_t>(a);
+    put(d, 32, 8, static_cast<uint32_t>(a >> 32));
+    put(d, 52, 9, f.data_format);
+    put(d, 62, 16, v.width - 1);
+    put(d, 78, 16, v.height - 1);
+    put(d, 95, 1, 1); // RESOURCE_LEVEL
+    for (unsigned i = 0; i < 4; ++i)
+        put(d, 96 + 3 * i, 3, sel[i]);
+    put(d, 108, 4, 0);            // BASE_LEVEL
+    put(d, 112, 4, v.levels - 1); // LAST_LEVEL
+    put(d, 116, 5, 0);            // SW_MODE: linear
+    put(d, 124, 4, v.array ? 13 : 9);
+    if (v.array)
+        put(d, 128, 13, v.layers - 1); // DEPTH: the last layer
+    for (unsigned i = 0; i < 8; ++i)
+        t[i] = d[i];
+    return true;
+}
+
+// RDNA2 buffer resource descriptor (V#, 4 dwords; ISA guide table 44): BASE_ADDRESS [47:0],
+// STRIDE [61:48] (14 bits), NUM_RECORDS [95:64] (elements of STRIDE bytes, or bytes when STRIDE
+// is 0: what the translator's range check and rdna_draw.cpp assume), word 3 = DST_SEL / FORMAT /
+// flags. Word 3 is the title's own constant-buffer V# template, 0x0002403c (the inline CBVs it
+// writes, d3d12_xs.cpp device notes): only typed loads (buffer_load_format, which the translator
+// refuses) read its format, so every view takes it as is. Typed views (a format, no stride) get
+// the element size of their format as the stride; their DATA_FORMAT is NOT encoded (a typed
+// load through such a V# on hardware would read the template's format).
+struct BufferSrv {
+    uint64_t address;     // the resource's GPU virtual address
+    uint64_t first_element;
+    uint32_t num_elements;
+    uint32_t stride;      // StructureByteStride (structured); 0 otherwise
+    uint32_t dxgi_format; // 0 (UNKNOWN) for structured; R32_TYPELESS (39) for raw
+    bool raw;             // D3D12_BUFFER_SRV_FLAG_RAW / UAV_FLAG_RAW
+};
+constexpr uint32_t kTitleVsharpWord3 = 0x0002403cu;
+inline bool encode_buffer_view(const BufferSrv& v, uint32_t* d) {
+    uint32_t element = 0, stride = 0;
+    if (v.raw) {
+        if (v.dxgi_format != 39 || v.stride != 0)
+            return false;
+        element = 4; // records count bytes (stride 0)
+    } else if (v.stride != 0 && v.dxgi_format == 0) {
+        if (v.stride >= 0x4000)
+            return false;
+        element = stride = v.stride;
+    } else if (v.stride == 0 && v.dxgi_format != 0) {
+        const FormatInfo f = format_info(v.dxgi_format);
+        if (f.bytes == 0 || f.block != 1 || f.depth_stencil)
+            return false;
+        element = stride = f.bytes;
+    } else {
+        return false;
+    }
+    const uint64_t base = v.address + v.first_element * element;
+    const uint64_t records = v.raw ? uint64_t{v.num_elements} * 4 : v.num_elements;
+    if (v.num_elements == 0 || (base >> 48) != 0 || records > 0xffffffffull)
+        return false;
+    d[0] = static_cast<uint32_t>(base);
+    d[1] = static_cast<uint32_t>(base >> 32) | (stride << 16);
+    d[2] = static_cast<uint32_t>(records);
+    d[3] = kTitleVsharpWord3;
+    return true;
+}
+
+} // namespace rt
