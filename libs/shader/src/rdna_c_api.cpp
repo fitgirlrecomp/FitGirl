@@ -89,7 +89,7 @@ XSH_API uint32_t xsh_describe_sampler(const uint32_t* d, xsh_sampler_state* out,
         *out = {r->mag_filter, r->min_filter, r->mipmap_mode,
                 {r->address[0], r->address[1], r->address[2]},
                 r->min_lod,    r->max_lod,    r->lod_bias,
-                r->base_level_only ? 1u : 0u};
+                r->base_level_only ? 1u : 0u, r->max_anisotropy};
         copy_message("", message, message_bytes);
         return XSH_OK;
     } catch (...) {

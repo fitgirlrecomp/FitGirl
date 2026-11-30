@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 9u /* 9: 2D array textures (xsh_rdna_texture.arrayed, xsh_texture_view.layers / arrayed); 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
+#define XSH_ABI_VERSION 10u /* 10: xsh_sampler_state.max_anisotropy; 9: 2D array textures (xsh_rdna_texture.arrayed, xsh_texture_view.layers / arrayed); 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -163,6 +163,7 @@ typedef struct xsh_sampler_state {
     uint32_t address[3]; /* VkSamplerAddressMode u, v, w */
     float min_lod, max_lod, lod_bias;
     uint32_t base_level_only;
+    float max_anisotropy; /* ABI 10: 1 = no anisotropic filtering, else 2, 4, 8 or 16 */
 } xsh_sampler_state;
 XSH_API uint32_t xsh_describe_texture(const uint32_t* descriptor, xsh_texture_view* out,
                                       char* message, size_t message_bytes);
