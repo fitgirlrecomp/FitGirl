@@ -33,8 +33,14 @@ detached worktree /home/raineri/fitgirl-work/nexus-int; DLL sets under out/dllse
    title's). It is called whether or not the texture reads succeed (t1 and t2).
 5. Exit 3 (earlier stops) is the title's Breakpad handler after the int3 (crash log + minidump in
    T:, upload fails: no network), confirmed for v1.
-6. Record 901 (256x32x8 R16_FLOAT): sized exactly as 3D by the oracle (Vulkan's type-field patch,
-   applied in e0b1765); how the title builds its desc is not confirmed from code; it is not a stop.
+6. Record 901 (256x32x8 R16_FLOAT): the title creates it as TEXTURE3D with Layout 0x105 and
+   Alignment 0 (t1 log, GetResourceAllocationInfo #315); d3d12_xs answers 0x80000 (64 KiB), the
+   pack footprint is 0x40000 (4 KiB 3D blocks). Not a stop yet. The oracle reported it exact
+   because it asks small first for every texture; the title decides with its own estimate
+   (exe+0x140343e80: 16 of 122 3D requests ask 4 KiB first). Open, Nexus: mirror that decision
+   in the oracle. Open, Vulkan: size by desc.Layout (0x105 = SW_4KB_S? hypothesis).
+7. Open, Nexus (Atlas): flaky wine_xmem_remap_window (view-split retry race, f0a10e7), with a
+   stress test.
 
 ## State (2026-11-30, earlier)
 
