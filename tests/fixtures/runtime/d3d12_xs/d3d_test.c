@@ -281,8 +281,10 @@ void start(void) {
         }
     }
     /* v19 GetResourceAllocationInfo (slot 25): 16-byte struct through the return buffer in
-       rcx, `this` in rdx. Conservative upper bound: buffers to 64 KiB; a 256x256 RGBA8 texture
-       without mips is exactly its 128x128-block-aligned size; an invalid desc gives ~0. */
+       rcx, `this` in rdx. The console's AMD tiled size (rt/resource_size.hpp): buffers to 64 KiB;
+       a 256x256 RGBA8 texture without mips is its 128x128-block-aligned size; a small-resource
+       request (Alignment 4096) gets 4 KiB only when mip 0 fits 16 4 KiB tiles (64x64 RGBA8: 2x2
+       tiles of 32x32), else 64 KiB (256x256: 8x8 tiles); an invalid desc gives ~0. */
     {
         typedef unsigned long long* (*alloc_fn)(unsigned long long*, object*, unsigned, unsigned, const res_desc*);
         unsigned long long info[2] = {0, 0};
@@ -291,7 +293,11 @@ void start(void) {
         pass &= ok("v19 buffer: 128 KiB, 64 KiB aligned", info[0] == 131072 && info[1] == 65536);
         res_desc t = {3, 4096, 256, 256, 1, 1, 28, 1, 0, 0, 0};
         ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
-        pass &= ok("v19 256x256 RGBA8 asked with Alignment 4096 (small resource): 256 KiB, 4 KiB aligned", info[0] == 262144 && info[1] == 4096);
+        pass &= ok("v19 256x256 RGBA8 asked with Alignment 4096 (small resource, 64 tiles): 256 KiB, 64 KiB aligned", info[0] == 262144 && info[1] == 65536);
+        t.width = t.height = 64;
+        ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
+        pass &= ok("v19 64x64 RGBA8 asked with Alignment 4096 (4 tiles): 16 KiB, 4 KiB aligned", info[0] == 16384 && info[1] == 4096);
+        t.width = t.height = 256;
         t.align = 0;
         ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
         pass &= ok("v19 the same with Alignment 0: 64 KiB aligned", info[0] == 262144 && info[1] == 65536);

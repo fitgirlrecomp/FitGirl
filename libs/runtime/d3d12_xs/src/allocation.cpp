@@ -6,17 +6,21 @@
 // then places the resource in memory it allocates itself, so the size bounds what the title may
 // write there.
 //
-// The console answers with the size of the AMD tiled layout. This layer does not compute that
-// layout; it estimates it:
+// The console answers with the size of the AMD tiled layout, which this layer computes as GFX10
+// addrlib does (rt/resource_size.hpp):
 //   buffers: width rounded up to 64 KiB;
-//   textures: every subresource on its own, each dimension rounded up to a power of two when
-//     the resource has mips, then up to the 64 KiB swizzle block of its element size (2D or 3D
-//     block shapes), times samples; depth formats count 8 bytes per element (depth plus a
-//     stencil plane); the total rounded up to 64 KiB.
+//   textures: the levels padded to whole swizzle blocks of their element size (thin blocks for
+//     2D, thick for 3D), the small levels packed into one block (the mip tail), times slices
+//     and samples; depth formats count a depth plane plus a stencil plane; the total rounded up
+//     to the alignment. The title reads a pack texture of exactly this many bytes, and its read
+//     planner stops (int3 exe+0x144ffd879) when that is not the pack's footprint: the sizes
+//     equal the footprints of all 87993 resources of its ttdb packs (tools/ttdb-resource-sizes).
 // Alignment: 64 KiB, except a small-resource request (rt::small_resource: Alignment 4096 on a
-// single-sample texture that is no render target or depth buffer), answered with 4 KiB and sized
-// with 4 KiB blocks. Answering 64 KiB to those made the title's group of 642 resources need
-// 0x2d2d0000 bytes against its 0x2c600000 budget (assert at exe+0x142473e86, boot s13).
+// single-sample texture that is no render target or depth buffer) whose mip 0 of one slice fits
+// 16 4 KiB tiles (rt::resource_alignment), answered with 4 KiB and sized with 4 KiB blocks; the
+// title then keeps the answer, and asks again with Alignment 0 for a 64 KiB one. Answering
+// 64 KiB to all small requests made the title's group of 642 resources need 0x2d2d0000 bytes
+// against its 0x2c600000 budget (assert at exe+0x142473e86, boot s13).
 // The size must be neither small nor large: the title sub-allocates committed render targets
 // from a fixed budget and asserts on the result (exe+0x14247ad10: 64 MiB, or 82 MiB when the
 // registry ConsoleMode is 0x60, for its full-screen targets; at most 2 MiB may stay unused, and
@@ -47,11 +51,13 @@ namespace {
 
 using rt::Line;
 
+rt::ResourceShape shape(const ResourceDesc& d) {
+    return {d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.sample_count,
+            rt::small_resource(d.dimension, d.alignment, d.flags, d.sample_count)};
+}
+
 uint64_t bound_bytes(const ResourceDesc& d, bool* unknown_format) {
-    return rt::resource_bound_bytes(
-        rt::ResourceShape{d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format,
-                          d.sample_count, rt::small_resource(d.dimension, d.alignment, d.flags, d.sample_count)},
-        unknown_format);
+    return rt::resource_bound_bytes(shape(d), unknown_format);
 }
 
 constexpr uint64_t k64K = 64 << 10;
@@ -94,9 +100,7 @@ void* get_resource_allocation_info(void* ret, uint32_t visible_mask, uint32_t co
                      descs[i].format, descs[i].dimension, descs[i].width, descs[i].height);
         }
         invalid = b == 0;
-        const ResourceDesc& d = descs[i];
-        const uint64_t align =
-            rt::small_resource(d.dimension, d.alignment, d.flags, d.sample_count) ? 4096 : k64K;
+        const uint64_t align = invalid ? k64K : rt::resource_alignment(shape(descs[i]));
         if (align > max_align)
             max_align = align;
         const uint64_t offset = align_up(total, align);
