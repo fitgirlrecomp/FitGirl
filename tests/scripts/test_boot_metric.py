@@ -21,6 +21,7 @@ EXPECT = {
     'stub-stop': ('account_picker', 'stub_stop xgameruntime.dll!game-save[slot 14]', None, 0),
     'hang': ('account_picker', 'hang', None, 0),
     'unclassified': ('signed_in', 'alive_at_end', None, 1),
+    'handled-av-alive': ('signed_in', 'alive_at_end', None, 1),  # t4-s62: an AV the run outlived is not the stop
     'plain-log/boot.log': ('boot_loading', 'int3 rip=0x144ffd879', None, 0),
 }
 # fixture -> exit status of --compare baseline.json (boot_loading, int3 rip=0x144ffd879)
