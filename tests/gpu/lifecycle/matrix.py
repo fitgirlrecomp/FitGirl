@@ -3,6 +3,11 @@
 Own programs only. Preserve all outputs, even when Wine loses the process exit status.
 """
 import argparse, datetime, hashlib, json, os, pathlib, platform, resource, subprocess
+# FitGirl GPU serialization: re-run under the shared exclusive GPU lock (no-op when held).
+import sys as _sys
+_g = os.environ.get('FITGIRL_GPU_RUN', '/home/raineri/fitgirl-work/bin/gpu-run')
+if not os.environ.get('FITGIRL_GPU_LOCK_HELD') and os.access(_g, os.X_OK):
+    os.execv(_g, [_g, '--label', os.path.basename(_sys.argv[0]), '--', _sys.executable] + _sys.argv)
 p=argparse.ArgumentParser()
 p.add_argument('--build',required=True,type=pathlib.Path)
 p.add_argument('--wine',required=True)
