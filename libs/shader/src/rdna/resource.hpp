@@ -27,8 +27,22 @@ namespace shader::rdna {
 
 // Vulkan enum values (vulkan_core.h) without a Vulkan dependency in the frontend.
 namespace vkenum {
-constexpr uint32_t kFormatR8Unorm = 9, kFormatR8G8B8A8Unorm = 37, kFormatR32Sfloat = 100,
-                   kFormatR32G32B32A32Sfloat = 109;
+constexpr uint32_t kFormatR8Unorm = 9, kFormatR8Snorm = 10, kFormatR8G8Unorm = 16,
+                   kFormatR8G8Snorm = 17, kFormatR8G8B8A8Unorm = 37, kFormatR8G8B8A8Snorm = 38,
+                   kFormatR8G8B8A8Srgb = 43, kFormatA2B10G10R10UnormPack32 = 64,
+                   kFormatR16Unorm = 70, kFormatR16Snorm = 71, kFormatR16Sfloat = 76,
+                   kFormatR16G16Unorm = 77, kFormatR16G16Snorm = 78, kFormatR16G16Sfloat = 83,
+                   kFormatR16G16B16A16Unorm = 91, kFormatR16G16B16A16Snorm = 92,
+                   kFormatR16G16B16A16Sfloat = 97, kFormatR32Sfloat = 100,
+                   kFormatR32G32Sfloat = 103, kFormatR32G32B32A32Sfloat = 109,
+                   kFormatB10G11R11UfloatPack32 = 122, kFormatE5B9G9R9UfloatPack32 = 123,
+                   kFormatBc1RgbaUnormBlock = 133, kFormatBc1RgbaSrgbBlock = 134,
+                   kFormatBc2UnormBlock = 135, kFormatBc2SrgbBlock = 136,
+                   kFormatBc3UnormBlock = 137, kFormatBc3SrgbBlock = 138,
+                   kFormatBc4UnormBlock = 139, kFormatBc4SnormBlock = 140,
+                   kFormatBc5UnormBlock = 141, kFormatBc5SnormBlock = 142,
+                   kFormatBc6hUfloatBlock = 143, kFormatBc6hSfloatBlock = 144,
+                   kFormatBc7UnormBlock = 145, kFormatBc7SrgbBlock = 146;
 constexpr uint32_t kSwizzleZero = 1, kSwizzleOne = 2, kSwizzleR = 3; // G = 4, B = 5, A = 6
 constexpr uint32_t kFilterNearest = 0, kFilterLinear = 1;
 constexpr uint32_t kMipmapNearest = 0, kMipmapLinear = 1;
@@ -39,17 +53,18 @@ constexpr uint32_t kAddressRepeat = 0, kAddressMirroredRepeat = 1, kAddressClamp
 struct TextureView {
     uint64_t address = 0; // texel data of mip 0 (linear rows of width texels)
     uint32_t format = 0;  // VkFormat
-    uint32_t texel_bytes = 0;
+    uint32_t texel_bytes = 0; // bytes per element: a texel, or a 4x4 block for BC formats
     uint32_t width = 0, height = 0;
     uint32_t swizzle[4] = {}; // VkComponentSwizzle for R, G, B, A (the T#'s dst_sel)
     uint32_t levels = 1;      // mip levels 0 .. levels - 1
     uint32_t layers = 1;      // array layers 0 .. layers - 1 (2D array T#s)
     bool arrayed = false;     // T# type 2D array (sampled by dim 2D_ARRAY instructions only)
 };
-// 2D or 2D array (type 13: layers = DEPTH + 1, base array 0 only), linear (SW mode 0), base level 0 (where levels beyond 0 lie is the memory layout's business,
-// not the descriptor's), data formats 8_UNORM, 32_FLOAT, 8_8_8_8_UNORM,
-// 32_32_32_32_FLOAT. Linear rows are assumed to be `width` texels apart (the assumption the
-// image_load path shares; the T# has no full pitch field for this case in table 45).
+// 2D or 2D array (type 13: layers = DEPTH + 1, base array 0 only), linear (SW mode 0), base level
+// 0 (where levels beyond 0 lie is the memory layout's business, not the descriptor's), the
+// float-class GFX10 image formats of resource.cpp's table (UNORM / SNORM / FLOAT / SRGB, BC1-BC7).
+// Linear rows are assumed to be `width` texels apart (the assumption the image_load path shares;
+// the T# has no full pitch field for this case in table 45).
 std::expected<TextureView, std::string> describe_texture(std::span<const uint32_t, 8> t);
 
 struct SamplerState {

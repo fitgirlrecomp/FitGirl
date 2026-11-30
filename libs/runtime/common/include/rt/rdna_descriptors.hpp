@@ -12,8 +12,8 @@
 // (2D array: layers - 1), BASE_ARRAY [156:144]. Words 5-7 (metadata, compression) stay 0.
 //
 // Supported: Texture2D / Texture2DArray views of 2D resources with one sample, most detailed mip 0
-// and first array slice 0, in the formats the decoder takes (R8G8B8A8_UNORM, B8G8R8A8_UNORM,
-// R8_UNORM, R32_FLOAT, R32G32B32A32_FLOAT), with the layer's linear texture layout (SW mode 0:
+// and first array slice 0, in the float-class formats of rdna_image_format (the decoder takes the
+// same set), with the layer's linear texture layout (SW mode 0:
 // what xg_xs reports to the title). Anything else returns false and the caller leaves the bytes
 // zero (a null T#), counted: never an approximate descriptor.
 #pragma once
@@ -39,23 +39,135 @@ struct RdnaImageFormat {
     uint32_t data_format;
     uint8_t channel_sel[4];
 };
+// GFX10 IMG_FORMAT numbers: Mesa src/amd/registers/gfx10-rsrc.json (GFX10_FORMAT, used for
+// gfx10.3 too) and the PIPE_FORMAT mapping of src/amd/common/gfx10_format_table.py (Mesa main
+// 34d4699a, 2026-11-30; MIT). AMD names list channels from the most significant bits, so
+// R10G10B10A2 is 2_10_10_10 and R11G11B10_FLOAT is 10_11_11_FLOAT. Only float-class formats
+// (UNORM, SNORM, FLOAT, SRGB, BC): an integer format needs a uint / sint SPIR-V image, which the
+// translator does not emit, so those views stay null descriptors (counted by the census).
 inline bool rdna_image_format(uint32_t dxgi, RdnaImageFormat* out) {
+    constexpr uint8_t R = 4, G = 5, B = 6, A = 7, Z = 0, O = 1; // dst_sel X, Y, Z, W, 0, 1
     switch (dxgi) {
-    case 28: // R8G8B8A8_UNORM
-        *out = {56, {4, 5, 6, 7}};
-        return true;
-    case 87: // B8G8R8A8_UNORM: bytes B, G, R, A are X, Y, Z, W
-        *out = {56, {6, 5, 4, 7}};
-        return true;
-    case 61: // R8_UNORM: (R, 0, 0, 1)
-        *out = {1, {4, 0, 0, 1}};
-        return true;
-    case 41: // R32_FLOAT
-        *out = {22, {4, 0, 0, 1}};
-        return true;
-    case 2: // R32G32B32A32_FLOAT
-        *out = {77, {4, 5, 6, 7}};
-        return true;
+    case 2:
+        *out = {77, {R, G, B, A}};
+        return true; // R32G32B32A32_FLOAT: 32_32_32_32_FLOAT
+    case 10:
+        *out = {71, {R, G, B, A}};
+        return true; // R16G16B16A16_FLOAT
+    case 11:
+        *out = {65, {R, G, B, A}};
+        return true; // R16G16B16A16_UNORM
+    case 13:
+        *out = {66, {R, G, B, A}};
+        return true; // R16G16B16A16_SNORM
+    case 16:
+        *out = {64, {R, G, Z, O}};
+        return true; // R32G32_FLOAT
+    case 24:
+        *out = {50, {R, G, B, A}};
+        return true; // R10G10B10A2_UNORM: 2_10_10_10_UNORM
+    case 26:
+        *out = {36, {R, G, B, O}};
+        return true; // R11G11B10_FLOAT: 10_11_11_FLOAT
+    case 28:
+        *out = {56, {R, G, B, A}};
+        return true; // R8G8B8A8_UNORM: 8_8_8_8_UNORM
+    case 29:
+        *out = {130, {R, G, B, A}};
+        return true; // R8G8B8A8_UNORM_SRGB: 8_8_8_8_SRGB
+    case 31:
+        *out = {57, {R, G, B, A}};
+        return true; // R8G8B8A8_SNORM
+    case 34:
+        *out = {29, {R, G, Z, O}};
+        return true; // R16G16_FLOAT
+    case 35:
+        *out = {23, {R, G, Z, O}};
+        return true; // R16G16_UNORM
+    case 37:
+        *out = {24, {R, G, Z, O}};
+        return true; // R16G16_SNORM
+    case 41:
+        *out = {22, {R, Z, Z, O}};
+        return true; // R32_FLOAT
+    case 49:
+        *out = {14, {R, G, Z, O}};
+        return true; // R8G8_UNORM
+    case 51:
+        *out = {15, {R, G, Z, O}};
+        return true; // R8G8_SNORM
+    case 54:
+        *out = {13, {R, Z, Z, O}};
+        return true; // R16_FLOAT
+    case 56:
+        *out = {7, {R, Z, Z, O}};
+        return true; // R16_UNORM
+    case 58:
+        *out = {8, {R, Z, Z, O}};
+        return true; // R16_SNORM
+    case 61:
+        *out = {1, {R, Z, Z, O}};
+        return true; // R8_UNORM
+    case 63:
+        *out = {2, {R, Z, Z, O}};
+        return true; // R8_SNORM
+    case 65:
+        *out = {1, {Z, Z, Z, R}};
+        return true; // A8_UNORM: the byte is alpha
+    case 67:
+        *out = {132, {R, G, B, O}};
+        return true; // R9G9B9E5_SHAREDEXP: 5_9_9_9_FLOAT
+    case 71:
+        *out = {169, {R, G, B, A}};
+        return true; // BC1_UNORM
+    case 72:
+        *out = {170, {R, G, B, A}};
+        return true; // BC1_UNORM_SRGB
+    case 74:
+        *out = {171, {R, G, B, A}};
+        return true; // BC2_UNORM
+    case 75:
+        *out = {172, {R, G, B, A}};
+        return true; // BC2_UNORM_SRGB
+    case 77:
+        *out = {173, {R, G, B, A}};
+        return true; // BC3_UNORM
+    case 78:
+        *out = {174, {R, G, B, A}};
+        return true; // BC3_UNORM_SRGB
+    case 80:
+        *out = {175, {R, Z, Z, O}};
+        return true; // BC4_UNORM
+    case 81:
+        *out = {176, {R, Z, Z, O}};
+        return true; // BC4_SNORM
+    case 83:
+        *out = {177, {R, G, Z, O}};
+        return true; // BC5_UNORM
+    case 84:
+        *out = {178, {R, G, Z, O}};
+        return true; // BC5_SNORM
+    case 87:
+        *out = {56, {B, G, R, A}};
+        return true; // B8G8R8A8_UNORM: bytes B, G, R, A are X..W
+    case 88:
+        *out = {56, {B, G, R, O}};
+        return true; // B8G8R8X8_UNORM
+    case 91:
+        *out = {130, {B, G, R, A}};
+        return true; // B8G8R8A8_UNORM_SRGB
+    case 95:
+        *out = {179, {R, G, B, O}};
+        return true; // BC6H_UF16
+    case 96:
+        *out = {180, {R, G, B, O}};
+        return true; // BC6H_SF16
+    case 98:
+        *out = {181, {R, G, B, A}};
+        return true; // BC7_UNORM
+    case 99:
+        *out = {182, {R, G, B, A}};
+        return true; // BC7_UNORM_SRGB
     default:
         return false;
     }

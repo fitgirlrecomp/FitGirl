@@ -314,7 +314,7 @@ void start(void) {
             pass &= ok("v20 committed memory is 64 KiB aligned and writable", ((unsigned long long)p & 0xffff) == 0 && p[262143] == 2);
             /* Texture2D SRV of it (the boot's first texture view) into a title-memory heap: the slot
                holds the RDNA2 T# (table 45: address >> 8, 8_8_8_8 format 56, width / height - 1,
-               resource level, dst_sel XYZW, 2D type), as the console GPU reads it. An sRGB view
+               resource level, dst_sel XYZW, 2D type), as the console GPU reads it. An integer (UINT) view
                (outside the encoder) leaves zeros, a null T#. */
             static unsigned char tv[32 * 3];
             for (unsigned i = 0; i < sizeof tv; ++i)
@@ -323,9 +323,9 @@ void start(void) {
             object* theap = 0;
             if (((heap_create_fn)dev->vtable[14])(dev, th, heap_iid, (void**)&theap) == 0 && theap) {
                 unsigned srv2d[10] = {28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
-                unsigned srgb[10] = {29, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
+                unsigned integer_view[10] = {30, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0}; /* R8G8B8A8_UINT */
                 ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, srv2d, (unsigned long long)tv + 32);
-                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, srgb, (unsigned long long)tv + 64);
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, integer_view, (unsigned long long)tv + 64);
                 const unsigned long long va = (unsigned long long)p >> 8;
                 const unsigned want[8] = {(unsigned)va, (unsigned)((va >> 32) & 0xff) | (56u << 20) | (3u << 30),
                                           (255u >> 2) | (255u << 14) | (1u << 31), 0xfacu | (9u << 28), 0, 0, 0, 0};
@@ -336,7 +336,7 @@ void start(void) {
                 for (unsigned i = 0; i < 32; ++i)
                     z &= tv[64 + i] == 0, kept &= tv[i] == 0xAB;
                 pass &= ok("v20 Texture2D SRV of the committed texture: slot holds its T#", words);
-                pass &= ok("v20 sRGB SRV (not encodable): null T#; neighbour slot kept", z && kept);
+                pass &= ok("v20 integer SRV (not encodable): null T#; neighbour slot kept", z && kept);
                 ((refcount_fn)theap->vtable[2])(theap);
             }
             /* RTV of it into a CPU RTV heap the layer allocates (type 2, increment 128). */
