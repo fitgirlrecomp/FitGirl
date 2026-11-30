@@ -250,6 +250,15 @@ enum class K {
     global_store,
     ds,
     s_barrier,
+    // batch 1 (title compute census): scalar
+    s_ext,  // SOP1 / SOP2 / SOPC by name (scalar_ext)
+    s_sopk, // SOPK by name
+    // vector
+    v_ext,          // per-lane VOP1 / VOP2 / VOP3 by name (valu_ext)
+    v_cmp_class,    // n: 0 f32, 1 f16; bit 5 cmpx
+    v_writelane_b32,
+    v_swap_b32,
+    v_lshlrev_b64,
 };
 
 struct Entry {
@@ -414,7 +423,34 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_add_co_u32);
         S(v_add_co_ci_u32);
         S(s_barrier);
+        S(v_writelane_b32);
+        S(v_swap_b32);
+        S(v_lshlrev_b64);
 #undef S
+        for (const char* n :
+             {"s_mul_hi_u32", "s_mul_hi_i32", "s_lshl1_add_u32", "s_lshl2_add_u32", "s_lshl3_add_u32",
+              "s_lshl4_add_u32", "s_nor_b32", "s_nand_b32", "s_xnor_b32", "s_nor_b64", "s_nand_b64",
+              "s_xnor_b64", "s_andn2_wrexec_b32", "s_andn2_wrexec_b64", "s_bfm_b64",
+              "s_pack_ll_b32_b16", "s_pack_lh_b32_b16", "s_pack_hh_b32_b16", "s_ff1_i32_b32",
+              "s_ff1_i32_b64", "s_lshl_b64", "s_lshr_b64", "s_ashr_i64", "s_absdiff_i32",
+              "s_bitcmp0_b32", "s_bitcmp1_b32", "s_bitset0_b32", "s_bitset1_b32"})
+            m[n] = {K::s_ext};
+        for (const char* n : {"s_mulk_i32", "s_addk_i32", "s_cmpk_eq_i32", "s_cmpk_lg_i32",
+                              "s_cmpk_gt_i32", "s_cmpk_ge_i32", "s_cmpk_lt_i32", "s_cmpk_le_i32",
+                              "s_cmpk_eq_u32", "s_cmpk_lg_u32", "s_cmpk_gt_u32", "s_cmpk_ge_u32",
+                              "s_cmpk_lt_u32", "s_cmpk_le_u32"})
+            m[n] = {K::s_sopk};
+        for (const char* n :
+             {"v_mul_hi_u32", "v_mul_hi_i32", "v_mad_u32_u16", "v_add_lshl_u32", "v_or3_b32",
+              "v_xor3_b32", "v_med3_i32", "v_med3_u32", "v_max3_i32", "v_max3_u32", "v_min3_i32",
+              "v_min3_u32", "v_trunc_f32", "v_ceil_f32", "v_floor_f32", "v_rndne_f32", "v_ffbl_b32",
+              "v_ffbh_u32", "v_ffbh_i32", "v_cvt_f32_f16", "v_mul_legacy_f32", "v_mbcnt_lo_u32_b32",
+              "v_mbcnt_hi_u32_b32"})
+            m[n] = {K::v_ext};
+        m["v_cmp_class_f32"] = {K::v_cmp_class, 0};
+        m["v_cmp_class_f16"] = {K::v_cmp_class, 1};
+        m["v_cmpx_class_f32"] = {K::v_cmp_class, 32};
+        m["v_cmpx_class_f16"] = {K::v_cmp_class, 33};
         // LDS (ds_exec decides by name; GDS, permutes and append / consume are not modelled)
         for (const char* n :
              {"ds_read_b32", "ds_read_b64", "ds_read_b96", "ds_read_b128", "ds_read_u8",
@@ -433,7 +469,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             m[n] = {K::ds};
         for (const char* n : {"s_nop", "s_waitcnt", "s_inst_prefetch", "s_clause", "v_nop",
                               "s_waitcnt_vscnt", "s_waitcnt_vmcnt", "s_waitcnt_lgkmcnt",
-                              "s_waitcnt_expcnt", "s_dcache_inv", "s_code_end"})
+                              "s_waitcnt_expcnt", "s_dcache_inv", "s_code_end", "s_waitcnt_depctr"})
             m[n] = {K::nop};
         static constexpr const char* kLoads[] = {"s_load_dword", "s_load_dwordx2", "s_load_dwordx4",
                                                  "s_load_dwordx8", "s_load_dwordx16"};
@@ -673,6 +709,195 @@ uint32_t fmod_dst(const Inst& in, uint32_t x) {
     if (in.clamp)
         r = std::fmin(std::fmax(r, 0.0f), 1.0f);
     return u(r);
+}
+
+// Floating-point class index (V_CMP_CLASS bit numbers, AMD RDNA2 ISA guide): 0 signaling NaN,
+// 1 quiet NaN, 2 -inf, 3 -normal, 4 -denormal, 5 -0, 6 +0, 7 +denormal, 8 +normal, 9 +inf.
+unsigned fp_class(uint32_t bits, unsigned exp_bits, unsigned man_bits) {
+    const uint32_t sign = (bits >> (exp_bits + man_bits)) & 1;
+    const uint32_t e = (bits >> man_bits) & ((1u << exp_bits) - 1), m = bits & ((1u << man_bits) - 1);
+    if (e == (1u << exp_bits) - 1)
+        return m == 0 ? (sign ? 2 : 9) : ((m >> (man_bits - 1)) & 1) ? 1 : 0;
+    if (e == 0)
+        return m == 0 ? (sign ? 5 : 6) : (sign ? 4 : 7);
+    return sign ? 3 : 8;
+}
+
+// Batch-1 per-lane VALU instructions, by name: x, y, z the (SDWA-selected) sources, fx..fz the
+// float sources with VOP3 abs / neg. Integer results unless *is_float (then omod / clamp apply).
+bool valu_ext(const Inst& in, std::string_view n, unsigned lane, uint32_t x, uint32_t y, uint32_t z,
+              float fx, float fy, float fz, uint32_t* r, bool* is_float) {
+    (void)fz;
+    auto smin = [](uint32_t a, uint32_t b) {
+        return static_cast<int32_t>(a) < static_cast<int32_t>(b) ? a : b;
+    };
+    auto smax = [](uint32_t a, uint32_t b) {
+        return static_cast<int32_t>(a) > static_cast<int32_t>(b) ? a : b;
+    };
+    if (n == "v_mul_hi_u32") {
+        *r = static_cast<uint32_t>((uint64_t{x} * y) >> 32);
+    } else if (n == "v_mul_hi_i32") {
+        *r = static_cast<uint32_t>(static_cast<uint64_t>(int64_t{static_cast<int32_t>(x)} *
+                                                         static_cast<int32_t>(y)) >> 32);
+    } else if (n == "v_mad_u32_u16") { // op_sel bits 0 / 1 pick the high half of S0 / S1
+        const uint32_t a = (in.opsel & 1) ? x >> 16 : x & 0xffff, b = (in.opsel & 2) ? y >> 16 : y & 0xffff;
+        *r = a * b + z;
+    } else if (n == "v_add_lshl_u32") {
+        *r = (x + y) << (z & 31);
+    } else if (n == "v_or3_b32") {
+        *r = x | y | z;
+    } else if (n == "v_xor3_b32") {
+        *r = x ^ y ^ z;
+    } else if (n == "v_med3_i32") {
+        *r = smax(smin(x, y), smin(smax(x, y), z));
+    } else if (n == "v_med3_u32") {
+        *r = std::max(std::min(x, y), std::min(std::max(x, y), z));
+    } else if (n == "v_max3_i32") {
+        *r = smax(smax(x, y), z);
+    } else if (n == "v_max3_u32") {
+        *r = std::max(std::max(x, y), z);
+    } else if (n == "v_min3_i32") {
+        *r = smin(smin(x, y), z);
+    } else if (n == "v_min3_u32") {
+        *r = std::min(std::min(x, y), z);
+    } else if (n == "v_trunc_f32" || n == "v_ceil_f32" || n == "v_floor_f32" || n == "v_rndne_f32") {
+        const float v = n == "v_trunc_f32"  ? std::trunc(fx)
+                        : n == "v_ceil_f32" ? std::ceil(fx)
+                        : n == "v_floor_f32" ? std::floor(fx)
+                                             : std::nearbyint(fx); // default mode: to nearest even
+        *r = u(v);
+        *is_float = true;
+    } else if (n == "v_ffbl_b32") {
+        *r = x == 0 ? 0xffffffffu : static_cast<uint32_t>(std::countr_zero(x));
+    } else if (n == "v_ffbh_u32") {
+        *r = x == 0 ? 0xffffffffu : static_cast<uint32_t>(std::countl_zero(x));
+    } else if (n == "v_ffbh_i32") { // first bit that differs from the sign, from the MSB
+        const uint32_t v = static_cast<int32_t>(x) < 0 ? ~x : x;
+        *r = v == 0 ? 0xffffffffu : static_cast<uint32_t>(std::countl_zero(v)) - 1;
+    } else if (n == "v_cvt_f32_f16") { // VOP3 op_sel bit 0: the high half; abs / neg on f16
+        uint32_t h = (in.format == Format::vop3 && (in.opsel & 1)) ? x >> 16 : x & 0xffff;
+        if (in.format == Format::vop3) {
+            if (in.abs & 1)
+                h &= 0x7fff;
+            if (in.neg & 1)
+                h ^= 0x8000;
+        }
+        *r = u(f16_value(h));
+        *is_float = true;
+    } else if (n == "v_mul_legacy_f32") { // DX9: 0 times anything (inf, NaN) is +0
+        *r = (fx == 0.0f || fy == 0.0f) ? 0u : u(fx * fy);
+        *is_float = true;
+    } else if (n == "v_mbcnt_lo_u32_b32") { // bits of S0 below this lane (lanes 0..31) + S1
+        const uint32_t below = lane >= 32 ? ~0u : (lane == 0 ? 0u : (~0u >> (32 - lane)));
+        *r = static_cast<uint32_t>(std::popcount(x & below)) + y;
+    } else if (n == "v_mbcnt_hi_u32_b32") { // lanes 32..63 of the thread mask
+        const uint32_t below = lane < 32 ? 0u : (lane == 32 ? 0u : (~0u >> (64 - lane)));
+        *r = static_cast<uint32_t>(std::popcount(x & below)) + y;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Batch-1 scalar instructions (SOP1 / SOP2 / SOPC), by name; a and b are the source values.
+bool scalar_ext(Ctx& c, const Inst& in, std::string_view n, uint32_t a, uint32_t b) {
+    Wave& w = c.w;
+    const uint16_t d = in.dst;
+    if (n == "s_mul_hi_u32") {
+        c.swrite(d, static_cast<uint32_t>((uint64_t{a} * b) >> 32));
+    } else if (n == "s_mul_hi_i32") {
+        const int64_t r = int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b);
+        c.swrite(d, static_cast<uint32_t>(static_cast<uint64_t>(r) >> 32));
+    } else if (n.starts_with("s_lshl") && n.ends_with("_add_u32")) { // (a << k) + b, SCC carry
+        const uint64_t r = (uint64_t{a} << (n[6] - '0')) + b;
+        c.swrite(d, static_cast<uint32_t>(r));
+        w.scc = (r >> 32) != 0;
+    } else if (n == "s_nor_b32" || n == "s_nand_b32" || n == "s_xnor_b32") {
+        const uint32_t r = n == "s_nor_b32" ? ~(a | b) : n == "s_nand_b32" ? ~(a & b) : ~(a ^ b);
+        c.swrite(d, r);
+        w.scc = r != 0;
+    } else if (n == "s_nor_b64" || n == "s_nand_b64" || n == "s_xnor_b64" || n == "s_bfm_b64" ||
+               n == "s_lshl_b64" || n == "s_lshr_b64" || n == "s_ashr_i64") {
+        uint64_t r;
+        if (n == "s_lshl_b64" || n == "s_lshr_b64" || n == "s_ashr_i64") {
+            const uint64_t x = c.sread64(in.src[0]);
+            const unsigned sh = b & 63;
+            r = n == "s_lshl_b64"   ? x << sh
+                : n == "s_lshr_b64" ? x >> sh
+                                    : static_cast<uint64_t>(static_cast<int64_t>(x) >> sh);
+        } else if (n == "s_bfm_b64") { // ((1 << S0[5:0]) - 1) << S1[5:0]; SCC unchanged
+            const unsigned width = a & 63;
+            r = ((width == 0 ? 0 : (~0ull >> (64 - width)))) << (b & 63);
+        } else {
+            const uint64_t x = c.sread64(in.src[0]), y = c.sread64(in.src[1]);
+            r = n == "s_nor_b64" ? ~(x | y) : n == "s_nand_b64" ? ~(x & y) : ~(x ^ y);
+        }
+        c.swrite(d, static_cast<uint32_t>(r));
+        c.swrite(d + 1, static_cast<uint32_t>(r >> 32));
+        if (n != "s_bfm_b64")
+            w.scc = r != 0;
+    } else if (n == "s_andn2_wrexec_b32" || n == "s_andn2_wrexec_b64") {
+        // EXEC = S0 & ~EXEC; D = EXEC; SCC = EXEC != 0
+        const bool wide = n.ends_with("b64");
+        const uint64_t x = wide ? c.sread64(in.src[0]) : a;
+        const uint64_t ex = x & ~(wide ? w.exec() : w.s[op::kExecLo]);
+        if (wide) {
+            w.s[op::kExecLo] = static_cast<uint32_t>(ex);
+            w.s[op::kExecHi] = static_cast<uint32_t>(ex >> 32);
+            c.swrite(d, static_cast<uint32_t>(ex));
+            c.swrite(d + 1, static_cast<uint32_t>(ex >> 32));
+        } else {
+            w.s[op::kExecLo] = static_cast<uint32_t>(ex);
+            c.swrite(d, static_cast<uint32_t>(ex));
+        }
+        w.scc = ex != 0;
+    } else if (n == "s_pack_ll_b32_b16") {
+        c.swrite(d, (a & 0xffff) | (b << 16));
+    } else if (n == "s_pack_lh_b32_b16") {
+        c.swrite(d, (a & 0xffff) | (b & 0xffff0000u));
+    } else if (n == "s_pack_hh_b32_b16") {
+        c.swrite(d, (a >> 16) | (b & 0xffff0000u));
+    } else if (n == "s_ff1_i32_b32") { // SCC unchanged
+        c.swrite(d, a == 0 ? 0xffffffffu : static_cast<uint32_t>(std::countr_zero(a)));
+    } else if (n == "s_ff1_i32_b64") {
+        const uint64_t x = c.sread64(in.src[0]);
+        c.swrite(d, x == 0 ? 0xffffffffu : static_cast<uint32_t>(std::countr_zero(x)));
+    } else if (n == "s_absdiff_i32") {
+        const int64_t r = int64_t{static_cast<int32_t>(a)} - static_cast<int32_t>(b);
+        const uint32_t v = static_cast<uint32_t>(r < 0 ? -r : r);
+        c.swrite(d, v);
+        w.scc = v != 0;
+    } else if (n == "s_bitcmp0_b32" || n == "s_bitcmp1_b32") {
+        w.scc = ((a >> (b & 31)) & 1) == (n == "s_bitcmp1_b32" ? 1u : 0u);
+    } else if (n == "s_bitset0_b32" || n == "s_bitset1_b32") { // D[S0[4:0]] = 0 / 1
+        const uint32_t old = c.sread(d), bit = 1u << (a & 31);
+        c.swrite(d, n == "s_bitset1_b32" ? old | bit : old & ~bit);
+    } else {
+        return c.fail(std::string("scalar instruction not modelled: ") + std::string(n));
+    }
+    return true;
+}
+
+// SOPK: D op simm16 (sign-extended for _i32, zero-extended for _u32).
+bool sopk_ext(Ctx& c, const Inst& in, std::string_view n) {
+    const uint32_t dv = c.sread(in.dst);
+    const uint32_t k = n.ends_with("_u32") ? static_cast<uint32_t>(in.simm16) & 0xffff
+                                           : static_cast<uint32_t>(in.simm16);
+    if (n == "s_mulk_i32") {
+        c.swrite(in.dst, dv * k);
+    } else if (n == "s_addk_i32") {
+        const int64_t r = int64_t{static_cast<int32_t>(dv)} + static_cast<int32_t>(k);
+        c.swrite(in.dst, static_cast<uint32_t>(r));
+        c.w.scc = r != static_cast<int32_t>(r);
+    } else { // s_cmpk_<rel>_<type>
+        const std::string_view rel = n.substr(7, 2);
+        const bool sgn = n.ends_with("i32");
+        const int64_t x = sgn ? int64_t{static_cast<int32_t>(dv)} : int64_t{dv};
+        const int64_t y = sgn ? int64_t{static_cast<int32_t>(k)} : int64_t{k};
+        c.w.scc = rel == "eq" ? x == y : rel == "lg" ? x != y : rel == "gt" ? x > y
+                : rel == "ge" ? x >= y : rel == "lt" ? x < y : x <= y;
+    }
+    return true;
 }
 
 // LDS instructions (AMD RDNA2 ISA guide, chapter 11 "Data Share Operations"): address =
@@ -916,6 +1141,51 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
         case K::ds:
             ds_exec(c, in, in.name, memory);
             break;
+        case K::s_ext:
+            scalar_ext(c, in, in.name, a, b);
+            break;
+        case K::s_sopk:
+            sopk_ext(c, in, in.name);
+            break;
+        case K::v_writelane_b32: { // VGPR[lane S1] = S0, whatever EXEC
+            if (d < op::kVgpr)
+                return err("v_writelane_b32 destination");
+            const unsigned lane = c.sread(in.src[1]) & (wave.lanes - 1);
+            wave.v[d - op::kVgpr][lane] = c.sread(in.src[0]);
+            break;
+        }
+        case K::v_swap_b32: { // VOP1: vdst <-> src0 (VGPRs), active lanes
+            if (d < op::kVgpr || in.src[0] < op::kVgpr)
+                return err("v_swap_b32 operands");
+            for (unsigned lane = 0; lane < wave.lanes; ++lane)
+                if (c.active(lane))
+                    std::swap(wave.v[d - op::kVgpr][lane], wave.v[in.src[0] - op::kVgpr][lane]);
+            break;
+        }
+        case K::v_cmp_class: { // bit class(S0) of S1; f16: the low half of S0
+            uint64_t mask = 0;
+            const bool h = (e.n & 1) != 0;
+            for (unsigned lane = 0; lane < wave.lanes; ++lane) {
+                if (!c.active(lane))
+                    continue;
+                uint32_t x = c.read(in.src[0], lane);
+                if (in.format == Format::vop3) { // abs / neg on the sign bit
+                    const uint32_t sb = h ? 0x8000u : 0x80000000u;
+                    if (in.abs & 1)
+                        x &= ~sb;
+                    if (in.neg & 1)
+                        x ^= sb;
+                }
+                const unsigned cls = h ? fp_class(x & 0xffff, 5, 10) : fp_class(x, 8, 23);
+                if ((c.read(in.src[1], lane) >> cls) & 1)
+                    mask |= uint64_t{1} << lane;
+            }
+            if (e.n & 32)
+                wave.set_mask(op::kExecLo, mask);
+            else
+                wave.set_mask(in.format == Format::vop3 ? d : op::kVccLo, mask);
+            break;
+        }
         case K::s_mov_b32:
             c.swrite(d, a);
             break;
@@ -1775,7 +2045,8 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
             }
             break;
         }
-        case K::v_lshrrev_b64: { // D.u64 = S1.u64 >> (S0 & 63)
+        case K::v_lshlrev_b64:
+        case K::v_lshrrev_b64: { // D.u64 = S1.u64 >> (S0 & 63) (lshl: <<)
             if (d < op::kVgpr || d + 1 >= op::kVgpr + 256)
                 return err("v_lshrrev_b64 destination");
             for (unsigned lane = 0; lane < wave.lanes; ++lane) {
@@ -1788,7 +2059,7 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
                         (uint64_t{wave.v[in.src[1] - op::kVgpr + 1][lane]} << 32);
                 else
                     v = c.sread64(in.src[1]);
-                v >>= shift;
+                v = e.k == K::v_lshlrev_b64 ? v << shift : v >> shift;
                 wave.v[d - op::kVgpr][lane] = static_cast<uint32_t>(v);
                 wave.v[d - op::kVgpr + 1][lane] = static_cast<uint32_t>(v >> 32);
             }
@@ -2016,6 +2287,10 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
                     break;
                 case K::v_lshl_or_b32:
                     r = (x << (y & 31)) | z;
+                    break;
+                case K::v_ext:
+                    if (!valu_ext(in, in.name, lane, x, y, z, fx, fy, fz, &r, &is_float))
+                        return err(std::string("not supported by the interpreter: ") + in.name);
                     break;
                 default:
                     return err(std::string("not supported by the interpreter: ") + in.name);
