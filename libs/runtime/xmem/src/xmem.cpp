@@ -105,6 +105,11 @@ __declspec(dllimport) void* GetProcAddress(void*, const char*);
 __declspec(dllimport) DWORD TlsAlloc();
 __declspec(dllimport) void* TlsGetValue(DWORD);
 __declspec(dllimport) BOOL TlsSetValue(DWORD, void*);
+__declspec(dllimport) int QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) int QueryPerformanceFrequency(int64_t*);
+__declspec(dllimport) DWORD GetEnvironmentVariableA(const char*, char*, DWORD);
+__declspec(dllimport) void* AddVectoredExceptionHandler(uint32_t, long (*)(void*));
+__declspec(dllimport) void Sleep(DWORD);
 }
 
 namespace {
@@ -209,13 +214,91 @@ bool views_ready() {
     return true;
 }
 
+// XMEM_PROFILE=1 (diagnostic): time spent in each host primitive of the map path, summarized
+// every 4096 map calls (note_map_cost).
+enum Prim { kPrimQuery, kPrimSplit, kPrimMap, kPrimUnmap, kPrimCount };
+constinit int64_t g_prim_ticks[kPrimCount] = {};
+constinit uint64_t g_prim_calls[kPrimCount] = {};
+bool profiling() {
+    static constinit int state = 0;
+    if (state == 0) {
+        char v[4] = {};
+        state = GetEnvironmentVariableA("XMEM_PROFILE", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+    }
+    return state == 2;
+}
+struct PrimTimer {
+    Prim p;
+    int64_t t0 = 0;
+    explicit PrimTimer(Prim which) : p(which) {
+        if (profiling())
+            QueryPerformanceCounter(&t0);
+    }
+    ~PrimTimer() {
+        if (t0 != 0) {
+            int64_t t1 = 0;
+            QueryPerformanceCounter(&t1);
+            g_prim_ticks[p] += t1 - t0;
+            ++g_prim_calls[p];
+        }
+    }
+};
+
+// ---- Page owner hints --------------------------------------------------------------------
+//
+// VirtualQuery of a placeholder costs ~130 us under Proton 10 (Wine sizes the free region page by
+// page; XMEM_PROFILE, scratch benchmark of 20000 single-page maps), and the map path asked it twice
+// per call: the title's tile heap makes ~55000 single-page map calls during boot, 43 s in all,
+// which pushed one boot frame past the title's 30 s watchdog (boots s16-save/-peek/-mapcost).
+// So xmem remembers what it made, per 64 KiB page of [0, 2^40):
+//   0                     unknown: ask the host (VirtualQuery), as before
+//   kOwnerPlaceholder     a placeholder xmem made (XMemVirtualAlloc) or left (a view it unmapped)
+//   view base | 1         inside that view of ours (also in g_views)
+// The entries are hints: the title may release a reservation with VirtualFree behind xmem's back.
+// Every fast decision is checked by the host operation it leads to (g_views lookup, unmap, split,
+// MapViewOfFile3); when one fails, the page goes back to the VirtualQuery path, which decides as
+// before. XMEM_OWNER_HINTS=0 turns the hints off (A/B control).
+constexpr uint64_t kOwnerPages = uint64_t{1} << 24;
+constexpr uint64_t kOwnerPlaceholder = 2;
+constinit uint64_t* g_owner = nullptr; // 128 MiB of table, committed lazily by the host
+
+bool owner_ready() {
+    static constinit int state = 0; // 0 unknown, 1 off, 2 on
+    if (state == 0) {
+        char v[4] = {};
+        const bool off = GetEnvironmentVariableA("XMEM_OWNER_HINTS", v, sizeof v) == 1 && v[0] == '0';
+        if (!off)
+            g_owner = static_cast<uint64_t*>(VirtualAlloc(nullptr, kOwnerPages * sizeof(uint64_t), 0x3000, kPageReadWrite));
+        state = g_owner != nullptr ? 2 : 1;
+        Line().str("xmem: page owner hints ").str(state == 2 ? "on" : "OFF (every map asks VirtualQuery)").emit();
+    }
+    return state == 2;
+}
+uint64_t owner_get(const char* p) {
+    const uint64_t i = reinterpret_cast<uint64_t>(p) / kPage;
+    return g_owner != nullptr && i < kOwnerPages ? g_owner[i] : 0;
+}
+void owner_set(const char* p, uint64_t pages, uint64_t value) {
+    if (g_owner == nullptr)
+        return;
+    for (uint64_t i = reinterpret_cast<uint64_t>(p) / kPage, n = 0; n < pages && i < kOwnerPages; ++i, ++n)
+        g_owner[i] = value;
+}
+
 // Maps `pages` pages of `section` from page `index` at `at`, which lies in a placeholder: the
 // placeholder is first split to exactly this range (VirtualFree with MEM_PRESERVE_PLACEHOLDER
 // fails, harmlessly, when it already is exactly this range).
 bool map_view(char* at, uintptr_t section, uint64_t index, uint64_t pages) {
-    VirtualFree(at, pages * kPage, kMemRelease | kMemPreservePlaceholder);
-    void* view = MapViewOfFile3(reinterpret_cast<HANDLE>(section), kSelf, at, index * kPage, pages * kPage,
-                                xmem::kMemReplacePlaceholder, kPageReadWrite, nullptr, 0);
+    {
+        PrimTimer t(kPrimSplit);
+        VirtualFree(at, pages * kPage, kMemRelease | kMemPreservePlaceholder);
+    }
+    void* view;
+    {
+        PrimTimer t(kPrimMap);
+        view = MapViewOfFile3(reinterpret_cast<HANDLE>(section), kSelf, at, index * kPage, pages * kPage,
+                              xmem::kMemReplacePlaceholder, kPageReadWrite, nullptr, 0);
+    }
     if (view != at)
         return false;
     // An entry for this base can only be stale (its view went away with its region, e.g. by
@@ -231,7 +314,111 @@ bool map_view(char* at, uintptr_t section, uint64_t index, uint64_t pages) {
         return false;
     }
     section_view_added(section);
+    owner_set(at, pages, reinterpret_cast<uint64_t>(at) | 1);
     return true;
+}
+
+// ---- Remap window ------------------------------------------------------------------------
+//
+// A host view cannot be unmapped in part: changing one page of a multi-page view unmaps the
+// whole view and maps its other pages again (drop_view). On the console a remap is atomic for
+// the pages it does not touch, so other threads may read those pages meanwhile; here they would
+// fault in that window (boot s16-pool: the title read a live object at 0x5a7a1b848 while a
+// scatter split the view around it; the page was mapped again by the time the fault was
+// handled). xmem publishes the range it is re-placing; a vectored handler makes an access
+// violation inside it wait for the window to close and then retries the instruction when the
+// page is accessible again. A fault outside a window, or on a page still not accessible after
+// it, goes on to the other handlers as before.
+constinit volatile uint64_t g_window_lo = 0, g_window_hi = 0;
+constinit volatile uint64_t g_last_lo = 0, g_last_hi = 0; // the window closed last
+constinit uint64_t g_window_retries = 0;
+
+void window_open(const char* lo, const char* hi) {
+    __atomic_store_n(&g_window_hi, reinterpret_cast<uint64_t>(hi), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_window_lo, reinterpret_cast<uint64_t>(lo), __ATOMIC_RELEASE);
+}
+void window_extend(const char* lo, const char* hi) {
+    const uint64_t l = reinterpret_cast<uint64_t>(lo), h = reinterpret_cast<uint64_t>(hi);
+    if (h > __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_window_hi, h, __ATOMIC_RELEASE);
+    if (l < __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_window_lo, l, __ATOMIC_RELEASE);
+}
+void window_close() {
+    __atomic_store_n(&g_last_lo, __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_last_hi, __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_window_lo, uint64_t{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_window_hi, uint64_t{0}, __ATOMIC_RELEASE);
+}
+
+bool accessible(uint64_t p, bool write) {
+    BasicInformation info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(p), &info, sizeof info) == 0 || info.state != 0x1000)
+        return false;
+    const DWORD prot = info.protect & 0xff;
+    if ((info.protect & 0x100) != 0 || prot == 0x01)
+        return false;
+    return !write || prot == 0x04 || prot == 0x08 || prot == 0x40 || prot == 0x80;
+}
+
+long window_handler(void* pointers) {
+    auto** pp = static_cast<void**>(pointers);
+    const auto* rec = static_cast<const uint8_t*>(pp[0]);
+    if (*reinterpret_cast<const uint32_t*>(rec) != 0xC0000005u)
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    const uint64_t kind = *reinterpret_cast<const uint64_t*>(rec + 32);
+    const uint64_t addr = *reinterpret_cast<const uint64_t*>(rec + 40);
+    auto in_window = [&] {
+        const uint64_t lo = __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE);
+        const uint64_t hi = __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE);
+        return addr >= lo && addr < hi;
+    };
+    // The fault belongs to a window when one covers the address now, or the last one did (it may
+    // have closed between the fault and this handler).
+    const uint64_t last_lo = __atomic_load_n(&g_last_lo, __ATOMIC_ACQUIRE);
+    const uint64_t last_hi = __atomic_load_n(&g_last_hi, __ATOMIC_ACQUIRE);
+    if (!in_window() && !(addr >= last_lo && addr < last_hi))
+        return 0;
+    // Wait until no window covers the address and the page is accessible; windows may follow
+    // each other (a scatter places run after run), so one closing is not enough.
+    for (uint32_t spins = 0; spins < 4000000; ++spins) {
+        if (!in_window() && accessible(addr, kind == 1)) {
+            const uint64_t n = __atomic_add_fetch(&g_window_retries, 1, __ATOMIC_RELAXED);
+            if (should_log(n, 8))
+                Line().str("xmem: access inside a remap window retried").kv("address", addr)
+                    .kv("write", kind).kv("retries", n).emit();
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+        if (spins < 64)
+            __builtin_ia32_pause();
+        else
+            Sleep(0);
+    }
+    return 0; // still not accessible: a real fault (the page stays unmapped)
+}
+
+// Unmaps our view at `vbase` (keeping its placeholder) and maps again its parts outside [a, b).
+// *unmap_failed tells a refused unmap (nothing changed) from a failed remap.
+bool drop_view(char* vbase, const xmem::View& v, char* a, char* b, bool* unmap_failed) {
+    char* vend = vbase + v.pages * kPage;
+    window_extend(vbase, vend);
+    BOOL unmapped;
+    {
+        PrimTimer t(kPrimUnmap);
+        unmapped = UnmapViewOfFile2(kSelf, vbase, kMemPreservePlaceholder);
+    }
+    *unmap_failed = !unmapped;
+    if (!unmapped)
+        return false;
+    g_views.erase(v.base);
+    owner_set(vbase, v.pages, kOwnerPlaceholder);
+    // The outer parts are mapped again before the old view's use of the section is
+    // dropped, so a released section stays open for them.
+    const bool left = vbase >= a || map_view(vbase, v.section, v.index, (a - vbase) / kPage);
+    const bool right =
+        left && (vend <= b || map_view(b, v.section, v.index + (b - vbase) / kPage, (vend - b) / kPage));
+    section_view_removed(v.section);
+    return right;
 }
 
 // Leaves [a, b) as placeholders: our views inside are unmapped; views reaching outside are
@@ -239,8 +426,35 @@ bool map_view(char* at, uintptr_t section, uint64_t index, uint64_t pages) {
 // placeholder (reserved region) fails with ERROR_INVALID_PARAMETER.
 bool clear_range(char* a, char* b) {
     for (char* cur = a; cur < b;) {
+        // Fast path: the owner hints.
+        const uint64_t e = owner_get(cur);
+        if (e == kOwnerPlaceholder) {
+            cur += kPage;
+            continue;
+        }
+        if ((e & 1) != 0) {
+            char* vbase = reinterpret_cast<char*>(e & ~uint64_t{1});
+            xmem::View v{};
+            if (g_views.find(reinterpret_cast<uint64_t>(vbase), v) && cur < vbase + v.pages * kPage) {
+                bool unmap_failed = false;
+                if (drop_view(vbase, v, a, b, &unmap_failed)) {
+                    char* vend = vbase + v.pages * kPage;
+                    cur = vend < b ? vend : b;
+                    continue;
+                }
+                if (!unmap_failed)
+                    return false; // a remap of an outer part failed: as the slow path would
+            }
+            owner_set(cur, 1, 0); // stale hint: ask the host about this page
+        }
+        // Slow path: the host's view of the page.
         BasicInformation info{};
-        if (VirtualQuery(cur, &info, sizeof info) == 0)
+        size_t got;
+        {
+            PrimTimer t(kPrimQuery);
+            got = VirtualQuery(cur, &info, sizeof info);
+        }
+        if (got == 0)
             return false;
         char* region_end = static_cast<char*>(info.base) + info.region_size;
         if (info.type == kMemMapped) {
@@ -250,20 +464,10 @@ bool clear_range(char* a, char* b) {
                 SetLastError(kErrorInvalidParameter);
                 return false;
             }
+            bool unmap_failed = false;
+            if (!drop_view(vbase, v, a, b, &unmap_failed))
+                return false;
             char* vend = vbase + v.pages * kPage;
-            if (!UnmapViewOfFile2(kSelf, vbase, kMemPreservePlaceholder))
-                return false;
-            g_views.erase(v.base);
-            // The outer parts are mapped again before the old view's use of the section is
-            // dropped, so a released section stays open for them.
-            const bool left =
-                vbase >= a || map_view(vbase, v.section, v.index, (a - vbase) / kPage);
-            const bool right =
-                left && (vend <= b ||
-                         map_view(b, v.section, v.index + (b - vbase) / kPage, (vend - b) / kPage));
-            section_view_removed(v.section);
-            if (!right)
-                return false;
             cur = vend < b ? vend : b;
         } else if (info.state == kMemReserveState) {
             cur = region_end < b ? region_end : b;
@@ -291,21 +495,42 @@ bool map_run(char* at, size_t n, const uint64_t* numbers) {
             return false;
         }
         char* page = at + i * kPage;
+        // Pages that follow in one section, up to `end` (the placeholder's end, when known).
+        auto run_to = [&](const char* end) {
+            size_t run = 1;
+            while (i + run < n && page + run * kPage < end) {
+                uintptr_t s2 = 0;
+                uint64_t i2 = 0;
+                if (numbers[i + run] == 0 || !g_pages.lookup(numbers[i + run], s2, i2) || s2 != section ||
+                    i2 != index + run)
+                    break;
+                ++run;
+            }
+            return run;
+        };
+        // Fast path: the owner hints say placeholder; the split and the map check it.
+        if (owner_get(page) == kOwnerPlaceholder) {
+            char* end = page + kPage;
+            while (end < at + n * kPage && owner_get(end) == kOwnerPlaceholder)
+                end += kPage;
+            const size_t run = run_to(end);
+            if (map_view(page, section, index, run)) {
+                i += run;
+                continue;
+            }
+            owner_set(page, 1, 0); // the hint was wrong or the run crossed placeholders: ask the host
+        }
         BasicInformation info{};
-        if (VirtualQuery(page, &info, sizeof info) == 0 || info.state != kMemReserveState) {
+        size_t got;
+        {
+            PrimTimer t(kPrimQuery);
+            got = VirtualQuery(page, &info, sizeof info);
+        }
+        if (got == 0 || info.state != kMemReserveState) {
             SetLastError(kErrorInvalidParameter);
             return false;
         }
-        char* placeholder_end = static_cast<char*>(info.base) + info.region_size;
-        size_t run = 1;
-        while (i + run < n && page + run * kPage < placeholder_end) {
-            uintptr_t s2 = 0;
-            uint64_t i2 = 0;
-            if (numbers[i + run] == 0 || !g_pages.lookup(numbers[i + run], s2, i2) || s2 != section ||
-                i2 != index + run)
-                break;
-            ++run;
-        }
+        const size_t run = run_to(static_cast<char*>(info.base) + info.region_size);
         if (!map_view(page, section, index, run))
             return false;
         i += run;
@@ -317,7 +542,9 @@ bool map_run(char* at, size_t n, const uint64_t* numbers) {
 bool place(char* at, size_t n, const uint64_t* numbers) {
     static constinit uint64_t failures = 0;
     const DWORD before = GetLastError();
+    window_open(at, at + n * kPage);
     bool ok = views_ready() && clear_range(at, at + n * kPage) && (numbers == nullptr || map_run(at, n, numbers));
+    window_close();
     if (!ok) {
         const DWORD error = GetLastError();
         if (should_log(bump(&failures), 16))
@@ -342,8 +569,13 @@ bool place(char* at, size_t n, const uint64_t* numbers) {
 extern "C" {
 
 BOOL __stdcall _DllMainCRTStartup(void*, DWORD reason, void*) {
-    if (reason == 1) // DLL_PROCESS_ATTACH: xmem loads first; log the title's debug strings
+    if (reason == 1) { // DLL_PROCESS_ATTACH: xmem loads first; log the title's debug strings
         rt::install_debug_output_log();
+        char v[4] = {};
+        // XMEM_REMAP_WINDOW=0: no handler (negative control of the window fixture).
+        if (!(GetEnvironmentVariableA("XMEM_REMAP_WINDOW", v, sizeof v) == 1 && v[0] == '0'))
+            AddVectoredExceptionHandler(1, &window_handler);
+    }
     return 1;
 }
 
@@ -367,6 +599,11 @@ void* XMemVirtualAlloc(void* base, size_t size, DWORD kind, uint64_t flags, DWOR
         at = VirtualAlloc2(kSelf, base, size, r.host_kind, r.host_protect,
                            r.constrained ? &param : nullptr, r.constrained ? 1 : 0);
         error = at == nullptr ? GetLastError() : 0;
+        if (at != nullptr && (r.host_kind & xmem::kMemReservePlaceholder) != 0) {
+            Guard g;
+            if (owner_ready())
+                owner_set(static_cast<char*>(at), (size + kPage - 1) / kPage, kOwnerPlaceholder);
+        }
     }
     if (at == nullptr || should_log(n, 256)) {
         Line l;
@@ -471,12 +708,159 @@ BOOL XMemFreePhysicalPages(size_t n, const uint64_t* pages) {
     return all_known;
 }
 
+// Shape of the single-page map calls (diagnostic, in the "map cost so far" line): what the page
+// held before (placeholder / a view of ours / the same page already), whether it unmaps, and
+// whether it continues the previous call (next address and next page of the same section).
+struct MapShape {
+    uint64_t fresh, remap, same, unmap, adjacent;
+    char* last_at;
+    uintptr_t last_section;
+    uint64_t last_index;
+};
+constinit MapShape g_shape{};
+bool note_shape(char* at, size_t n, const uint64_t* pages) {
+    if (n != 1)
+        return false;
+    if (pages == nullptr || pages[0] == 0) {
+        ++g_shape.unmap;
+        return false;
+    }
+    uintptr_t section = 0;
+    uint64_t index = 0;
+    if (!g_pages.lookup(pages[0], section, index))
+        return false;
+    const uint64_t e = owner_get(at);
+    xmem::View v{};
+    if ((e & 1) != 0 && g_views.find(e & ~uint64_t{1}, v)) {
+        const uint64_t off = (reinterpret_cast<uint64_t>(at) - v.base) / kPage;
+        if (v.section == section && v.index + off == index)
+            ++g_shape.same;
+        else
+            ++g_shape.remap;
+    } else {
+        ++g_shape.fresh;
+    }
+    const bool adjacent =
+        at == g_shape.last_at + kPage && section == g_shape.last_section && index == g_shape.last_index + 1;
+    if (adjacent)
+        ++g_shape.adjacent;
+    g_shape.last_at = at;
+    g_shape.last_section = section;
+    g_shape.last_index = index;
+    return adjacent;
+}
+
+// ---- Single-page fast paths --------------------------------------------------------------
+//
+// (a) Exact repeat: mapping the page a slot already shows is a no-op (no host call).
+// (b) Read-ahead (XMEM_PREFETCH=0 turns it off): the title's tile heap maps consecutive pages
+//     of one allocation at consecutive addresses, one page per call (~99.6 % of ~55000 boot
+//     calls, s16-advance), and each call is a host view whose cost grows with the number of
+//     views. When a single-page map continues such a run, the following pages of the same
+//     allocation (live, up to kReadAhead) are mapped in the same view wherever the owner hints
+//     say placeholder; the title's next calls then hit (a). DEVIATION from the console: those
+//     pages are visible before the title maps them (an access there would fault on hardware).
+//     A different page or an unmap at such a slot goes through the normal path, which splits
+//     the view. Tested against a model (scratch xmem_model.c: random scatter / single maps).
+constexpr uint64_t kReadAhead = 64;
+struct FastCounters {
+    uint64_t repeats, prefetched, prefetch_views;
+};
+constinit FastCounters g_fast{};
+bool prefetch_enabled() {
+    static constinit int state = 0;
+    if (state == 0) {
+        char v[4] = {};
+        state = GetEnvironmentVariableA("XMEM_PREFETCH", v, sizeof v) == 1 && v[0] == '0' ? 1 : 2;
+        Line().str("xmem: single-page read-ahead ").str(state == 2 ? "on" : "OFF").emit();
+    }
+    return state == 2;
+}
+
+// True when the slot at `at` already shows page `number` through a view of ours.
+bool shows_page(const char* at, uint64_t number) {
+    const uint64_t e = owner_get(at);
+    if ((e & 1) == 0)
+        return false;
+    xmem::View v{};
+    uintptr_t section = 0;
+    uint64_t index = 0;
+    if (!g_views.find(e & ~uint64_t{1}, v) || !g_pages.lookup(number, section, index))
+        return false;
+    const uint64_t off = (reinterpret_cast<uint64_t>(at) - v.base) / kPage;
+    return off < v.pages && v.section == section && v.index + off == index;
+}
+
+// Pages to map at `at` for a single-page request continuing a run: the request plus the live
+// pages that follow it in its allocation, while the slots are hinted placeholders.
+size_t read_ahead(const char* at, uint64_t number, uint64_t* out) {
+    uintptr_t section = 0;
+    uint64_t index = 0;
+    if (!g_pages.lookup(number, section, index))
+        return 0;
+    size_t k = 1;
+    out[0] = number;
+    while (k < kReadAhead) {
+        const uint64_t next = number + k * xmem::kFramesPerPage;
+        uintptr_t s2 = 0;
+        uint64_t i2 = 0;
+        if (owner_get(at + k * kPage) != kOwnerPlaceholder || !g_pages.lookup(next, s2, i2) ||
+            s2 != section || i2 != index + k || !g_pages.is_live(next))
+            break;
+        out[k++] = next;
+    }
+    return k;
+}
+
+// Cost of the map calls (diagnostic, always on): the boot's long frame (~30 s, near the title's
+// watchdog) was sampled inside NtMapViewOfSectionEx (boot s16-peek). Each extra second of
+// cumulative map time logs a summary; a single call over 50 ms logs itself.
+struct MapCost {
+    uint64_t calls, pages, ticks, next_report_ms = 1000;
+};
+constinit MapCost g_map_cost{};
+constinit uint64_t g_scatter_runs = 0; // runs of the last scatter call (for the slow-call line)
+int64_t qpc() {
+    int64_t t = 0;
+    QueryPerformanceCounter(&t);
+    return t;
+}
+void note_map_cost(const char* what, int64_t t0, uint64_t pages) {
+    static constinit int64_t freq = 0;
+    if (freq == 0)
+        QueryPerformanceFrequency(&freq);
+    const int64_t ticks = qpc() - t0;
+    const uint64_t ms = static_cast<uint64_t>(ticks * 1000 / freq);
+    MapCost& c = g_map_cost; // under g_lock (callers hold the Guard)
+    ++c.calls;
+    c.pages += pages;
+    c.ticks += static_cast<uint64_t>(ticks);
+    const uint64_t total_ms = c.ticks * 1000 / static_cast<uint64_t>(freq);
+    if (ms > 50)
+        Line().str("xmem: slow ").str(what).kv("ms", ms).kv("pages", pages)
+            .kv("runs", what[19] == 'S' ? g_scatter_runs : 1).emit();
+    if (profiling() && (c.calls & 4095) == 0) {
+        auto us = [&](Prim p) { return static_cast<uint64_t>(g_prim_ticks[p] * 1000000 / freq); };
+        Line().str("xmem: profile").kv("calls", c.calls).kv("total_us", c.ticks * 1000000 / static_cast<uint64_t>(freq))
+            .kv("query_us", us(kPrimQuery)).kv("query_n", g_prim_calls[kPrimQuery])
+            .kv("split_us", us(kPrimSplit)).kv("map_us", us(kPrimMap))
+            .kv("unmap_us", us(kPrimUnmap)).kv("unmap_n", g_prim_calls[kPrimUnmap]).emit();
+    }
+    if (total_ms >= c.next_report_ms) {
+        c.next_report_ms = total_ms + 1000;
+        Line().str("xmem: map cost so far").kv("calls", c.calls).kv("pages", c.pages)
+            .kv("ms", total_ms).kv("fresh", g_shape.fresh).kv("remap", g_shape.remap)
+            .kv("same", g_shape.same).kv("unmap", g_shape.unmap).kv("adjacent", g_shape.adjacent)
+            .kv("repeats", g_fast.repeats).kv("prefetched", g_fast.prefetched).emit();
+    }
+}
+
 // Maps `n` pages at `address` in place of what is shown there. Null `pages` unmaps.
 // Returns `address`, or null on failure. (The return type is a hypothesis: the console
 // headers are not available.)
 void* XMemMapPhysicalPages(void* address, size_t n, const uint64_t* pages) {
     static constinit uint64_t calls = 0;
-    if (should_log(bump(&calls), 32))
+    if (should_log(bump(&calls), 32) || n >= 8)
         Line()
             .str("xmem: XMemMapPhysicalPages")
             .kv("address", reinterpret_cast<uint64_t>(address))
@@ -485,7 +869,28 @@ void* XMemMapPhysicalPages(void* address, size_t n, const uint64_t* pages) {
             .kv("page0", pages != nullptr && n != 0 ? pages[0] : 0)
             .emit();
     Guard g;
-    return place(static_cast<char*>(address), n, pages) ? address : nullptr;
+    char* at = static_cast<char*>(address);
+    const bool adjacent = note_shape(at, n, pages);
+    const int64_t t0 = qpc();
+    bool ok;
+    if (n == 1 && pages != nullptr && pages[0] != 0 && shows_page(at, pages[0])) {
+        ++g_fast.repeats; // (a)
+        ok = true;
+    } else if (n == 1 && adjacent && pages[0] != 0 && prefetch_enabled() && owner_get(at) == kOwnerPlaceholder) {
+        uint64_t run[kReadAhead];
+        const size_t k = read_ahead(at, pages[0], run); // (b)
+        ok = k != 0 && place(at, k, run);
+        if (ok && k > 1) {
+            g_fast.prefetched += k - 1;
+            ++g_fast.prefetch_views;
+        } else if (!ok) {
+            ok = place(at, 1, pages); // as without read-ahead
+        }
+    } else {
+        ok = place(at, n, pages);
+    }
+    note_map_cost("XMemMapPhysicalPages", t0, n);
+    return ok ? address : nullptr;
 }
 
 // One page at each address. With null `pages`, or a page number of 0, the page is unmapped.
@@ -503,11 +908,39 @@ BOOL XMemMapPhysicalPagesScatter(void* const* addresses, size_t n, const uint64_
         SetLastError(kErrorInvalidParameter);
         return 0;
     }
+    if (n >= 8) { // the tile streamer's batches (few per second): every one, with its span
+        uint64_t lo = ~uint64_t{0}, hi = 0, zeros = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t a = reinterpret_cast<uint64_t>(addresses[i]);
+            lo = a < lo ? a : lo;
+            hi = a > hi ? a : hi;
+            zeros += (pages == nullptr || pages[i] == 0) ? 1 : 0;
+        }
+        Line().str("xmem: scatter batch").kv("n", n).kv("lo", lo).kv("hi_end", hi + kPage)
+            .kv("unmaps", zeros).kv("page0", pages != nullptr ? pages[0] : 0).emit();
+    }
     Guard g;
-    for (size_t i = 0; i < n; ++i)
-        if (!place(static_cast<char*>(addresses[i]), 1, pages == nullptr ? nullptr : &pages[i]))
-            return 0;
-    return 1;
+    const int64_t t0 = qpc();
+    // Entries whose addresses follow each other page by page are placed as one range: place()
+    // clears the range once and maps pages that are also consecutive in one section as one view
+    // (the per-page form cost ~0.45 ms a page: one 6720-page call took 3 s at boot, s16-mapcost).
+    // The result is the same as placing each page alone: page number 0 (or null `pages`) still
+    // leaves its page unmapped, and pages from different sections still get their own views.
+    BOOL ok = 1;
+    uint64_t runs = 0;
+    for (size_t i = 0; i < n && ok;) {
+        size_t run = 1;
+        while (i + run < n &&
+               static_cast<char*>(addresses[i + run]) == static_cast<char*>(addresses[i]) + run * kPage)
+            ++run;
+        if (!place(static_cast<char*>(addresses[i]), run, pages == nullptr ? nullptr : &pages[i]))
+            ok = 0;
+        i += run;
+        ++runs;
+    }
+    g_scatter_runs = runs;
+    note_map_cost("XMemMapPhysicalPagesScatter", t0, n);
+    return ok;
 }
 
 void* XMemAllocDefault(size_t size, uint64_t attributes);
