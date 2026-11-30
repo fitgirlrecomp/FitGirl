@@ -49,6 +49,9 @@ struct ComputeOptions {
     // one 32-wide subgroup; every VGPR exists per half, EXEC/VCC are SGPR pairs). The Vulkan
     // workgroup then has half the threads.
     uint32_t wave_size = 32;
+    // vertex: EXP PARAMn with bit n set also writes output location 16 + n (the flat copy a pixel
+    // shader reads when it reads attribute n both flat and interpolated: flat_copies below).
+    uint32_t param_copies = 0;
 };
 
 std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
@@ -61,6 +64,10 @@ struct StageInterface {
     uint32_t params = 0;           // vertex: output locations written (EXP PARAMn -> location n)
     bool position = false;         // vertex: POS0 written
     uint32_t smooth = 0, flat = 0; // fragment: input locations, perspective-smooth / flat
+    // fragment: attributes read both flat and interpolated. Vulkan gives a location one
+    // interpolation, so their flat reads use location 16 + n (bit 16 + n of `flat`); the vertex
+    // stage must write that copy (ComputeOptions::param_copies).
+    uint32_t flat_copies = 0;
     uint32_t colors = 0;           // fragment: color targets written (EXP MRTn -> location n)
     bool depth = false;            // fragment: MRTZ depth export (FragDepth)
     bool kills = false;            // fragment: may discard (EXP with VM and the lane's EXEC clear)

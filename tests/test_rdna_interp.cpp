@@ -559,3 +559,36 @@ TEST_CASE("rdna translate: user SGPRs read before written (root-argument checks 
     CHECK(user_sgpr_reads(*reuse) == (1u << 8));
     CHECK(user_sgpr_reads(*used) == (1u << 9));
 }
+
+TEST_CASE("rdna translate: an attribute read flat and interpolated uses a flat copy at 16 + n") {
+    // The shape of the title's f39fabe063eda276 (boot s14): attr1.x interpolated, attr1.y flat.
+    auto ps = program("s_mov_b32 m0, s12\n"
+                      "v_interp_p1_f32 v2, v0, attr1.x\n"
+                      "v_interp_mov_f32 v3, p0, attr1.y\n"
+                      "v_interp_p2_f32 v2, v1, attr1.x\n"
+                      "exp mrt0 v2, v3, v2, v3 done vm\ns_endpgm\n",
+                      true);
+    auto vs = program("exp pos0 v0, v0, v0, v0 done\nexp param1 v1, v1, v1, v1\ns_endpgm\n", true);
+    if (!ps || !vs) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    ComputeOptions o;
+    o.stage = Stage::fragment;
+    o.wave_size = 64;
+    auto f = translate_stage(*ps, o);
+    REQUIRE_MESSAGE(f.has_value(), (f ? "" : f.error()));
+    CHECK(f->io.flat_copies == (1u << 1));
+    CHECK(f->io.smooth == (1u << 1));
+    CHECK(f->io.flat == (1u << 17));
+    ComputeOptions v;
+    v.stage = Stage::vertex;
+    v.wave_size = 64;
+    auto plain = translate_stage(*vs, v);
+    REQUIRE_MESSAGE(plain.has_value(), (plain ? "" : plain.error()));
+    CHECK(plain->io.params == (1u << 1)); // control: no copy without the option
+    v.param_copies = f->io.flat_copies;
+    auto copied = translate_stage(*vs, v);
+    REQUIRE_MESSAGE(copied.has_value(), (copied ? "" : copied.error()));
+    CHECK(copied->io.params == ((1u << 1) | (1u << 17)));
+}

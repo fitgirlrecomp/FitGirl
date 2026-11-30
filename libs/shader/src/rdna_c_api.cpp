@@ -137,6 +137,7 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                 }
                 opt.local_id_vgprs = in->local_id_vgprs;
                 opt.va_table_spec_id = in->va_table_spec_id;
+                opt.param_copies = in->param_copies;
                 auto r = shader::rdna::translate_stage(*d, opt);
                 if (!r) {
                     o->message = std::move(r.error());
@@ -155,6 +156,7 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                     o->result.kills = io.kills;
                     o->result.push_words = io.push_words;
                     o->result.user_sgpr_reads = io.user_sgpr_reads;
+                    o->result.flat_copies = io.flat_copies;
                     for (const auto& t : io.textures) {
                         xsh_rdna_texture x{};
                         std::memcpy(x.image, t.image, sizeof x.image);

@@ -88,6 +88,7 @@ struct XshRdnaOptions {
     uint32_t local_size[3];
     uint32_t local_id_vgprs;
     uint32_t va_table_spec_id;
+    uint32_t param_copies; // xshader ABI 12
 };
 struct XshRdnaResult {
     XshResult base;
@@ -97,6 +98,7 @@ struct XshRdnaResult {
     uint32_t node_count;
     const ExprNode* nodes;
     uint32_t user_sgpr_reads; // xshader ABI 11
+    uint32_t flat_copies;     // xshader ABI 12
 };
 struct Xshader {
     uint32_t (*evaluate)(const ExprNode*, uint32_t, const int32_t*, uint32_t, const uint32_t*,
@@ -149,7 +151,7 @@ const Xshader* xshader() {
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? (api.abi_version() >= 11 && api.translate_rdna != nullptr
+            .str(ok ? (api.abi_version() >= 12 && api.translate_rdna != nullptr
                           ? "xshader.dll (ABI 9, RDNA2 stages available) loaded"
                           : "xshader.dll (ABI 2) loaded")
                     : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
@@ -564,7 +566,7 @@ struct RdnaStage {
     uint32_t* words;
     uint64_t word_count;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words;
-    uint32_t user_sgpr_reads;
+    uint32_t user_sgpr_reads, flat_copies;
     uint32_t texture_count;
     TextureRef textures[kMaxTextures];
     ExprNode* nodes; // HeapAlloc'd
@@ -626,7 +628,7 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         return s.state == 1;
     }
     const Xshader* x = xshader();
-    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 11 || k >= p->stages) {
+    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 12 || k >= p->stages) {
         s.state = 2;
         return false;
     }
@@ -643,6 +645,13 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
     o.local_size[1] = o.local_size[2] = 1;
     o.local_id_vgprs = 1;
     o.va_table_spec_id = kVaTableSpecId; // guest addresses go through the VA table (SpecId 100)
+    // The vertex stage writes the flat copies its pixel stage reads (attributes read both flat and
+    // interpolated): the pixel stage (0) is translated first.
+    if (k == 1 && p->stages > 0) {
+        char ignored[8] = {};
+        if (rdna_translate_stage(p, 0, ignored, sizeof ignored))
+            o.param_copies = p->stage[0].flat_copies;
+    }
     XshRdnaResult* r = x->translate_rdna(p->blob[2 + 2 * k], p->bytes[2 + 2 * k], &o);
     if (r == nullptr) {
         s.state = 2;
@@ -668,6 +677,7 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         s.kills = r->kills;
         s.push_words = r->push_words;
         s.user_sgpr_reads = r->user_sgpr_reads;
+        s.flat_copies = r->flat_copies;
         s.texture_count = r->texture_count;
         if (r->texture_count > kMaxTextures || r->node_count > 4096) {
             s.texture_count = kMaxTextures + 1; // refused at draw time
