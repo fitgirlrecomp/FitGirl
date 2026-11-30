@@ -6,6 +6,7 @@
 
 #include "../include/xruntime_graphics.h"
 #include "objects.hpp"
+#include "stats.hpp"
 #include "recording.hpp"
 extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
@@ -123,6 +124,17 @@ HRESULT rejected(CommandList* l, const char* why) {
         l->ownership->valid = false;
     rt::Line().str("d3d12_xs.dll: graphics refused: ").str(why).emit();
     return fail;
+}
+// A draw refused before it is recorded: the command buffer stays consistent (at most a pipeline
+// bind and push constants were recorded for it), so only that draw is dropped. rejected() marks
+// the whole recording invalid, which made Close / Execute drop every other draw of the list (boot
+// s14: 15438 bridge draws refused for incomplete state took whole lists, and with them the frames,
+// down with them).
+void skipped(const char* why) {
+    static constinit uint64_t n = 0;
+    stats::add(stats::kGraphicsDrawsSkipped);
+    if (rt::should_log(rt::bump(&n), 16))
+        rt::Line().str("d3d12_xs.dll: graphics draw skipped: ").str(why).emit();
 }
 HRESULT error(const char* where, VkResult result) {
     rt::Line().str("d3d12_xs.dll: graphics Vulkan failure ").str(where).kv("result", result).emit();
@@ -254,20 +266,20 @@ bool descriptors(CommandList* l, GraphicsState* s) {
 bool draw_state(CommandList* l) {
     auto* s = state(l);
     if (!s || !s->rendering || !s->pipeline || !s->vertex || !s->viewport || !s->scissor)
-        return rejected(l, "draw state incomplete"), false;
+        return skipped("draw state incomplete"), false;
     const auto& d = s->pipeline->desc;
     if ((s->topology && s->topology != d.topology) || d.stride != s->stride ||
         d.color_format != s->color->image_desc.format ||
         d.depth_format != (s->depth ? s->depth->image_desc.format : 0) ||
         (d.push_bytes && !s->constants))
-        return rejected(l, "pipeline/attachment/vertex/constant mismatch"), false;
+        return skipped("pipeline/attachment/vertex/constant mismatch"), false;
     l->ownership->indirect_addresses = true;
     if (!retain_gpu_allocations(l->ownership))
         return rejected(l, "indirect retention"), false;
     const auto& b = vkb::get();
     b.cmd_bind_pipeline(l->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s->pipeline->pipeline);
     if (!descriptors(l, s))
-        return rejected(l, "texture/sampler descriptor"), false;
+        return skipped("texture/sampler descriptor"), false;
     if (d.push_bytes)
         b.cmd_push_constants(l->cb, s->pipeline->layout,
                              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,

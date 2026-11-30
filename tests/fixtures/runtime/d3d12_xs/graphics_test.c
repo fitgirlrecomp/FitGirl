@@ -302,6 +302,26 @@ void start(void) {
     require(C(XRuntimeSetScissor)(bad_list, &sc));
     indexed(bad_list, 7, 1, 1, 1, 0); /* 8 indices would be consumed from a 7-index view */
     require(C(XRuntimeEndRendering)(bad_list));
+    /* A draw refused for incomplete state (no viewport / scissor yet) is skipped; it no longer
+     * invalidates the list (boot s14: such draws dropped whole lists, frames included). */
+    object *skip_al = 0, *skip_list = 0;
+    require(((alloc_create_fn)dev->vtable[9])(dev, 0, allocator_iid, (void**)&skip_al));
+    require(((list_create_fn)dev->vtable[73])(dev, ld, skip_al, 0, list_iid, (void**)&skip_list));
+    require(C(XRuntimeSetGraphicsPipeline)(skip_list, base_pso));
+    require(C(XRuntimeSetTexture)(skip_list, texture, sampler));
+    require(C(XRuntimeSetVertexBuffer)(skip_list, &vb));
+    require(C(XRuntimeSetIndexBuffer)(skip_list, &ib));
+    require(C(XRuntimeSetGraphicsConstants)(skip_list, push, sizeof push));
+    require(C(XRuntimeBeginRendering)(skip_list, color, depth, clear, 1));
+    draw(skip_list, 3, 1, 0, 0); /* no viewport or scissor: skipped */
+    require(C(XRuntimeSetViewport)(skip_list, &vp));
+    require(C(XRuntimeSetScissor)(skip_list, &sc));
+    draw(skip_list, 3, 1, 0, 0);
+    require(C(XRuntimeEndRendering)(skip_list));
+    pass &= ok("a draw with incomplete state is skipped; the list still closes",
+               ((reset_fn)skip_list->vtable[9])(skip_list) == 0);
+    drop(skip_list);
+    drop(skip_al);
     pass &= ok("DrawIndexed bounds violation fails Close",
                ((reset_fn)bad_list->vtable[9])(bad_list) < 0);
     drop(bad_list);
