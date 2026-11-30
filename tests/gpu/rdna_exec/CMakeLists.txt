@@ -140,3 +140,64 @@ add_test(NAME gpu_rdna_buffer_format_control_fails
          COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/buffer_format.s" --bytes 16384 --nan-any --fault)
 set_tests_properties(gpu_rdna_buffer_format_control_fails PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(gpu_rdna_buffer_format gpu_rdna_buffer_format_control_fails PROPERTIES ${_rx_props})
+# RDNA2 compute at Dispatch through d3d12_xs (RAI-14, D3D12XS_RDNA_COMPUTE=1): title-ABI kernels
+# (dispatch_w32.s / dispatch_w64.s: LDS, s_barrier, a partial last wave, the thread-group word, a
+# V# in, a V# out, a linear T# image_store) as console slot 67 pipelines, their descriptor table
+# a descriptor-table root argument in a title-address heap. dispatch-oracle runs them through the
+# interpreter (and checks the closed form) at build time; the PE fixture compares the GPU's words
+# with the interpreter's exactly, and checks refusals (no table, zero UAV bytes without a null
+# view, a tiled T#) and a null UAV view. Variants: flag off (every dispatch refused), control (a
+# perturbed oracle: must fail).
+add_executable(dispatch-oracle dispatch_oracle.cpp)
+target_link_libraries(dispatch-oracle PRIVATE shader_rdna harness_options)
+find_program(HARNESS_LLVM_MC NAMES llvm-mc-19 llvm-mc)
+find_program(HARNESS_LLVM_OBJCOPY NAMES llvm-objcopy-19 llvm-objcopy)
+if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_HAVE_XSHADER_DLL AND _rt_cc AND _d3_dll)
+    set(_dp_out "${CMAKE_BINARY_DIR}/fixtures/runtime/d3d12_xs-rdna-dispatch")
+    foreach(w IN ITEMS 32 64)
+        add_custom_command(OUTPUT "${_dp_out}/dispatch_w${w}.bin"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_dp_out}"
+            COMMAND "${HARNESS_LLVM_MC}" -triple=amdgcn -mcpu=gfx1030 -mattr=+wavefrontsize${w} -filetype=obj
+                    "${CMAKE_CURRENT_SOURCE_DIR}/dispatch_w${w}.s" -o "${_dp_out}/dispatch_w${w}.o"
+            COMMAND "${HARNESS_LLVM_OBJCOPY}" -O binary --only-section=.text "${_dp_out}/dispatch_w${w}.o"
+                    "${_dp_out}/dispatch_w${w}.bin"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/dispatch_w${w}.s" VERBATIM)
+    endforeach()
+    add_custom_command(OUTPUT "${_dp_out}/dispatch_oracle.h"
+        COMMAND $<TARGET_FILE:dispatch-oracle> "${_dp_out}/dispatch_oracle.h"
+                dispatch_w32 "${_dp_out}/dispatch_w32.bin" dispatch_w64 "${_dp_out}/dispatch_w64.bin" --wave64
+        DEPENDS dispatch-oracle "${_dp_out}/dispatch_w32.bin" "${_dp_out}/dispatch_w64.bin" VERBATIM)
+    set(_dp_outputs)
+    foreach(variant test flag_off control)
+        set(_dp_flags)
+        set(_dp_verdict 0)
+        if(variant STREQUAL "flag_off")
+            set(_dp_flags -DDISPATCH_FLAG_OFF)
+        elseif(variant STREQUAL "control")
+            set(_dp_flags -DDISPATCH_CONTROL)
+            set(_dp_verdict fail-verdict)
+        endif()
+        add_custom_command(OUTPUT "${_dp_out}/dispatch_${variant}.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${_d3_dll}" "${_dp_out}/d3d12_xs.dll"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${HARNESS_XSHADER_DLL}" "${_dp_out}/xshader.dll"
+            COMMAND ${_rt_cc} ${_dp_flags} -I "${_dp_out}" -o "${_dp_out}/dispatch_${variant}.exe"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/dispatch_test.c" "${_rt_out}/kernel32.lib" -Wl,/entry:start
+                    -Wl,/subsystem:console
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/dispatch_test.c" "${_dp_out}/dispatch_oracle.h"
+                    "${_rt_src}/tls/common.h" "${_rt_out}/kernel32.lib" "${_d3_dll}" "${HARNESS_XSHADER_DLL}"
+                    xshader_pe VERBATIM)
+        list(APPEND _dp_outputs "${_dp_out}/dispatch_${variant}.exe")
+        add_test(NAME wine_d3d12_xs_rdna_dispatch_${variant} COMMAND "${_run_wine}" "${_wine_prefix}"
+                 "${_dp_verdict}" - "${_dp_out}/dispatch_${variant}.exe")
+        set_tests_properties(wine_d3d12_xs_rdna_dispatch_${variant} PROPERTIES SKIP_RETURN_CODE 77
+            RESOURCE_LOCK wineprefix TIMEOUT 120 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endforeach()
+    add_custom_target(d3d12_xs_rdna_dispatch_fixture ALL DEPENDS ${_dp_outputs})
+    add_dependencies(d3d12_xs_rdna_dispatch_fixture d3d12_xs_dll)
+    if(_vkval)
+        add_test(NAME wine_d3d12_xs_rdna_dispatch_validation COMMAND "${_vkval}" "${_wine_prefix}" clean
+                 "${_dp_out}/dispatch_test.exe")
+        set_tests_properties(wine_d3d12_xs_rdna_dispatch_validation PROPERTIES SKIP_RETURN_CODE 77
+            RESOURCE_LOCK wineprefix TIMEOUT 300 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    endif()
+endif()
