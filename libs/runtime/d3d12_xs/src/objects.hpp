@@ -136,12 +136,58 @@ struct SamplerState {
 };
 // The layer's linear layout of a sampled texture in guest memory; false for a format it lacks.
 inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) {
-    uint32_t dxgi = 0; // VkFormat -> DXGI_FORMAT of the formats describe_texture returns
+    // VkFormat -> a DXGI_FORMAT of the same element size and block (the layout only depends on
+    // those) for the formats describe_texture returns.
+    uint32_t dxgi = 0;
     switch (view.format) {
-    case VK_FORMAT_R8_UNORM: dxgi = 61; break;
-    case VK_FORMAT_R32_SFLOAT: dxgi = 41; break;
-    case VK_FORMAT_R8G8B8A8_UNORM: dxgi = 28; break;
+    case VK_FORMAT_R8_UNORM:
+    case VK_FORMAT_R8_SNORM:
+        dxgi = 61;
+        break;
+    case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8_SNORM:
+    case VK_FORMAT_R16_UNORM:
+    case VK_FORMAT_R16_SNORM:
+    case VK_FORMAT_R16_SFLOAT:
+        dxgi = 56;
+        break;
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        dxgi = 28;
+        break;
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32G32_SFLOAT:
+        dxgi = 10;
+        break;
     case VK_FORMAT_R32G32B32A32_SFLOAT: dxgi = 2; break;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+        dxgi = 71;
+        break;
+    case VK_FORMAT_BC2_UNORM_BLOCK:
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC5_UNORM_BLOCK:
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+    case VK_FORMAT_BC7_UNORM_BLOCK:
+    case VK_FORMAT_BC7_SRGB_BLOCK:
+        dxgi = 98;
+        break;
     default: return false;
     }
     if (view.layers == 0 || view.layers > 0xffff)

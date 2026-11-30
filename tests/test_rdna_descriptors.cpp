@@ -1,8 +1,10 @@
 // rt::encode_texture_srv (the T# a shader-resource view leaves in the descriptor heap) against the
 // frontend's decoder, shader::rdna::describe_texture: what one writes, the other must read back.
-#include <cstdint>
 #include <doctest/doctest.h>
+#include <vulkan/vulkan_core.h>
 
+#include <cstdint>
+#include <rt/dxgi_formats.hpp>
 #include <rt/rdna_descriptors.hpp>
 
 #include "../libs/shader/src/rdna/resource.hpp"
@@ -86,8 +88,9 @@ TEST_CASE("rdna T#: channel order, component mapping, mips and arrays") {
 TEST_CASE("rdna T#: views outside the subset are refused and leave the words alone") {
     uint32_t t[8] = {7, 7, 7, 7, 7, 7, 7, 7};
     CHECK_FALSE(rt::encode_texture_srv({0x100010, 28, 64, 32, 1, 1, false, 0x1688}, t)); // unaligned
-    CHECK_FALSE(rt::encode_texture_srv({0x100000, 29, 64, 32, 1, 1, false, 0x1688}, t)); // sRGB
-    CHECK_FALSE(rt::encode_texture_srv({0x100000, 71, 64, 32, 1, 1, false, 0x1688}, t)); // BC1
+    CHECK_FALSE(
+        rt::encode_texture_srv({0x100000, 30, 64, 32, 1, 1, false, 0x1688}, t)); // RGBA8 UINT
+    CHECK_FALSE(rt::encode_texture_srv({0x100000, 42, 64, 32, 1, 1, false, 0x1688}, t)); // R32_UINT
     CHECK_FALSE(rt::encode_texture_srv({0x100000, 28, 64, 32, 1, 1, false, 6u | (1u << 12)}, t));
     CHECK_FALSE(rt::encode_texture_srv({0x100000, 28, 64, 32, 1, 2, false, 0x1688}, t)); // layers
     CHECK_FALSE(rt::encode_texture_srv({0x100000, 28, 64, 32, 17, 1, false, 0x1688}, t)); // levels
@@ -125,5 +128,96 @@ TEST_CASE("rdna V#: structured, raw and typed buffer views") {
         CHECK_FALSE(rt::encode_buffer_view({0x200000, 0, 16, 4, 39, true}, d));     // raw with stride
         for (uint32_t w : d)
             CHECK(w == 9);
+    }
+}
+
+// Oracle for the format table (written from the public tables, not from the code under test):
+// DXGI format, GFX10 IMG_FORMAT (Mesa src/amd/registers/gfx10-rsrc.json, main 34d4699a), the
+// VkFormat a view of it needs (vulkan_core.h) and the D3D channel each of R, G, B, A reads
+// (0-3 = the view's X..W, 'z' = 0, 'o' = 1), for the identity component mapping.
+namespace {
+struct FormatCase {
+    uint32_t dxgi, img;
+    VkFormat vk;
+    const char* rgba; // swizzle oracle
+};
+constexpr FormatCase kFloatFormats[] = {
+    {2, 77, VK_FORMAT_R32G32B32A32_SFLOAT, "0123"},
+    {10, 71, VK_FORMAT_R16G16B16A16_SFLOAT, "0123"},
+    {11, 65, VK_FORMAT_R16G16B16A16_UNORM, "0123"},
+    {13, 66, VK_FORMAT_R16G16B16A16_SNORM, "0123"},
+    {16, 64, VK_FORMAT_R32G32_SFLOAT, "01zo"},
+    {24, 50, VK_FORMAT_A2B10G10R10_UNORM_PACK32, "0123"},
+    {26, 36, VK_FORMAT_B10G11R11_UFLOAT_PACK32, "012o"},
+    {28, 56, VK_FORMAT_R8G8B8A8_UNORM, "0123"},
+    {29, 130, VK_FORMAT_R8G8B8A8_SRGB, "0123"},
+    {31, 57, VK_FORMAT_R8G8B8A8_SNORM, "0123"},
+    {34, 29, VK_FORMAT_R16G16_SFLOAT, "01zo"},
+    {35, 23, VK_FORMAT_R16G16_UNORM, "01zo"},
+    {37, 24, VK_FORMAT_R16G16_SNORM, "01zo"},
+    {41, 22, VK_FORMAT_R32_SFLOAT, "0zzo"},
+    {49, 14, VK_FORMAT_R8G8_UNORM, "01zo"},
+    {51, 15, VK_FORMAT_R8G8_SNORM, "01zo"},
+    {54, 13, VK_FORMAT_R16_SFLOAT, "0zzo"},
+    {56, 7, VK_FORMAT_R16_UNORM, "0zzo"},
+    {58, 8, VK_FORMAT_R16_SNORM, "0zzo"},
+    {61, 1, VK_FORMAT_R8_UNORM, "0zzo"},
+    {63, 2, VK_FORMAT_R8_SNORM, "0zzo"},
+    {65, 1, VK_FORMAT_R8_UNORM, "zzz0"},
+    {67, 132, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, "012o"},
+    {71, 169, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, "0123"},
+    {72, 170, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, "0123"},
+    {74, 171, VK_FORMAT_BC2_UNORM_BLOCK, "0123"},
+    {75, 172, VK_FORMAT_BC2_SRGB_BLOCK, "0123"},
+    {77, 173, VK_FORMAT_BC3_UNORM_BLOCK, "0123"},
+    {78, 174, VK_FORMAT_BC3_SRGB_BLOCK, "0123"},
+    {80, 175, VK_FORMAT_BC4_UNORM_BLOCK, "0zzo"},
+    {81, 176, VK_FORMAT_BC4_SNORM_BLOCK, "0zzo"},
+    {83, 177, VK_FORMAT_BC5_UNORM_BLOCK, "01zo"},
+    {84, 178, VK_FORMAT_BC5_SNORM_BLOCK, "01zo"},
+    {87, 56, VK_FORMAT_R8G8B8A8_UNORM, "2103"},
+    {88, 56, VK_FORMAT_R8G8B8A8_UNORM, "210o"},
+    {91, 130, VK_FORMAT_R8G8B8A8_SRGB, "2103"},
+    {95, 179, VK_FORMAT_BC6H_UFLOAT_BLOCK, "012o"},
+    {96, 180, VK_FORMAT_BC6H_SFLOAT_BLOCK, "012o"},
+    {98, 181, VK_FORMAT_BC7_UNORM_BLOCK, "0123"},
+    {99, 182, VK_FORMAT_BC7_SRGB_BLOCK, "0123"},
+};
+uint32_t expected_swizzle(char c) {
+    return c == 'z'   ? vkenum::kSwizzleZero
+           : c == 'o' ? vkenum::kSwizzleOne
+                      : vkenum::kSwizzleR + static_cast<uint32_t>(c - '0');
+}
+} // namespace
+
+TEST_CASE(
+    "rdna T#: every float-class format round-trips to its VkFormat, swizzle and element size") {
+    for (const FormatCase& f : kFloatFormats) {
+        CAPTURE(f.dxgi);
+        uint32_t t[8] = {};
+        REQUIRE(rt::encode_texture_srv({0x100000, f.dxgi, 64, 32, 1, 1, false, 0x1688}, t));
+        CHECK(((t[1] >> 20) & 0x1ff) == f.img); // DATA_FORMAT [60:52]
+        const TextureView v = decode(t);
+        CHECK(v.format == static_cast<uint32_t>(f.vk));
+        for (unsigned c = 0; c < 4; ++c)
+            CHECK(v.swizzle[c] == expected_swizzle(f.rgba[c]));
+        // The element size the decoder reports is the one the layout (rt/texture_layout.hpp) uses.
+        CHECK(v.texel_bytes == rt::format_info(f.dxgi).bytes);
+    }
+}
+
+TEST_CASE("rdna T#: integer and unknown formats are refused (negative controls)") {
+    uint32_t t[8] = {};
+    for (uint32_t dxgi : {3u, 12u, 17u, 25u, 30u, 36u, 42u, 50u, 57u, 62u, 85u, 86u})
+        CHECK_FALSE(rt::encode_texture_srv({0x100000, dxgi, 64, 32, 1, 1, false, 0x1688}, t));
+    // A valid RGBA8 T# with DATA_FORMAT replaced by 32_UINT (20), an FMASK format (156) or an
+    // unassigned number (155).
+    REQUIRE(rt::encode_texture_srv({0x100000, 28, 64, 32, 1, 1, false, 0x1688}, t));
+    for (uint32_t img : {20u, 156u, 155u}) {
+        uint32_t u[8];
+        for (unsigned i = 0; i < 8; ++i)
+            u[i] = t[i];
+        u[1] = (u[1] & ~(0x1ffu << 20)) | (img << 20);
+        CHECK_FALSE(describe_texture(std::span<const uint32_t, 8>(u, 8)).has_value());
     }
 }

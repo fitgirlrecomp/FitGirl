@@ -136,6 +136,8 @@ uncommitted texels: list executes observed=1 expected=1 ok
 uncommitted texels: draw refused observed=1 expected=1 ok
 border clamp S#: list executes observed=1 expected=1 ok
 border clamp S#: draw refused observed=1 expected=1 ok
+17 texture formats (R16, RG8, RG16, R11G11B10F, RGB10A2, RGBA16, RG32F, RGB9E5, sRGB, BC1/3/4/7) match their reference decode observed=1 expected=1 ok
+control: R16_UNORM texels read as R16_FLOAT miss the R16 oracle observed=1 expected=1 ok
 second render target observed=1 expected=1 ok
 first pass executes observed=1 expected=1 ok
 first target readable observed=1 expected=1 ok

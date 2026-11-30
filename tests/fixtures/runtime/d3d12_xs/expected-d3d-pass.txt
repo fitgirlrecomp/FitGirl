@@ -60,7 +60,7 @@ v19 invalid desc: SizeInBytes = UINT64_MAX observed=1 expected=1 ok
 v20 committed 256x256 RGBA8 texture observed=1 expected=1 ok
 v20 committed memory is 64 KiB aligned and writable observed=1 expected=1 ok
 v20 Texture2D SRV of the committed texture: slot holds its T# observed=1 expected=1 ok
-v20 sRGB SRV (not encodable): null T#; neighbour slot kept observed=1 expected=1 ok
+v20 integer SRV (not encodable): null T#; neighbour slot kept observed=1 expected=1 ok
 v20 RTV of the committed texture and a null RTV observed=1 expected=1 ok
 v20 committed resource Release -> 0 observed=1 expected=1 ok
 v21 serialize 1.1 root signature observed=1 expected=1 ok

@@ -316,6 +316,7 @@ void trace_target(const void* owner, uint32_t width, uint32_t height, bool index
 void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
     static constinit uint64_t n = 0;
     stats::add(stats::kRdnaDrawsRefused);
+    stats::note_refusal(why);
     if (rt::should_log(rt::bump(&n), 16))
         Line().str("d3d12_xs.dll: RDNA draw refused: ").str(why).kv("a", a).kv("b", b).emit();
 }
@@ -424,6 +425,10 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
     if (!va_import_guest(out.view.address, bytes, l->ownership) ||
         !va_to_buffer(out.view.address, bytes, &buffer, &offset, l->ownership) || (offset & 3) != 0)
         return "texel memory is not importable";
+    // A buffer-to-image copy starts at a multiple of the element (texel or BC block) size; the
+    // layout's subresources are 512-byte multiples from the base.
+    if (out.view.texel_bytes == 0 || offset % out.view.texel_bytes != 0)
+        return "texel memory is not aligned to the format's element size";
     out.buffer = reinterpret_cast<uint64_t>(buffer);
     out.offset = offset;
     return nullptr;
