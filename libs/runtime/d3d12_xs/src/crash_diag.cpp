@@ -219,6 +219,73 @@ long handler(void* pointers) {
 // title has a frame watchdog (exe+0x142215c35 after about 30 s); boot s15 measured a 29 s frame.
 constinit volatile int64_t g_last_present = 0;
 constinit int64_t g_qpc_freq = 0;
+
+// D3D12XS_STALL_PEEK=addr:len[,addr:len...] (hex, diagnostic, with the sampler): at each stall
+// sample, the qwords of each range of the title's memory are logged; a qword that points at
+// printable ASCII in committed memory is shown as that string too (stage tables often hold
+// names). Reads only committed, readable pages.
+struct PeekRange {
+    uint64_t address;
+    uint32_t bytes;
+};
+constinit PeekRange g_peek[8] = {};
+constinit uint32_t g_peek_count = 0;
+
+void parse_peek() {
+    char v[256] = {};
+    const rt::DWORD n = GetEnvironmentVariableA("D3D12XS_STALL_PEEK", v, sizeof v);
+    uint64_t cur = 0, addr = 0;
+    bool have_addr = false;
+    for (rt::DWORD i = 0; i <= n && i < sizeof v; ++i) {
+        const char c = i < n ? v[i] : ',';
+        if (c == 'x' || c == 'X') {
+            cur = 0; // "0x" prefix
+        } else if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            cur = cur * 16 + static_cast<uint64_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+        } else if (c == ':') {
+            addr = cur;
+            have_addr = true;
+            cur = 0;
+        } else if (c == ',') {
+            if (have_addr && cur != 0 && g_peek_count < 8)
+                g_peek[g_peek_count++] = PeekRange{addr, static_cast<uint32_t>(cur > 0x400 ? 0x400 : cur)};
+            have_addr = false;
+            cur = 0;
+        }
+    }
+}
+
+void peek_ranges() {
+    for (uint32_t r = 0; r < g_peek_count; ++r) {
+        const PeekRange& pr = g_peek[r];
+        for (uint32_t off = 0; off < pr.bytes; off += 32) {
+            const uint64_t at = pr.address + off;
+            if (!readable(at, 32)) {
+                Line().str("d3d12_xs.dll: stall peek").kv("at", at).str(" (not readable)").emit();
+                break;
+            }
+            const auto* q = reinterpret_cast<const uint64_t*>(at);
+            Line l;
+            l.str("d3d12_xs.dll: stall peek").kv("at", at).str(":");
+            for (unsigned i = 0; i < 4; ++i) {
+                l.str(" ").hex_digits(q[i], 16);
+                if (q[i] >= 0x140000000ull && readable(q[i], 24)) {
+                    const auto* c = reinterpret_cast<const unsigned char*>(q[i]);
+                    unsigned k = 0;
+                    while (k < 24 && c[k] >= 0x20 && c[k] < 0x7f)
+                        ++k;
+                    if (k >= 4 && (k == 24 || c[k] == 0)) {
+                        char s[25] = {};
+                        for (unsigned j = 0; j < k; ++j)
+                            s[j] = static_cast<char>(c[j]);
+                        l.str("(\"").str(s).str("\")");
+                    }
+                }
+            }
+            l.emit();
+        }
+    }
+}
 rt::DWORD __stdcall stall_sampler(void*) {
     for (;;) {
         Sleep(1000);
@@ -239,6 +306,7 @@ rt::DWORD __stdcall stall_sampler(void*) {
         }
         if (ms % 5000 >= 1000) // a busy-thread sample every 5 s
             continue;
+        peek_ranges();
         void* snap = CreateToolhelp32Snapshot(0x4 /* TH32CS_SNAPTHREAD */, 0);
         if (snap == reinterpret_cast<void*>(-1))
             continue;
@@ -298,6 +366,7 @@ void crash_diag_setup() {
     char w[4] = {};
     if (GetEnvironmentVariableA("D3D12XS_STALL_SAMPLER", w, sizeof w) == 1 && w[0] == '1') {
         QueryPerformanceFrequency(&g_qpc_freq);
+        parse_peek();
         CreateThread(nullptr, 0, &stall_sampler, nullptr, 0, nullptr);
     }
 }
