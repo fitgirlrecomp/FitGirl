@@ -499,9 +499,10 @@ uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k); // diagnostics; 0:
 // Helios (compute): an ISA compute pipeline (slot 67) made runnable at Dispatch
 // (D3D12XS_RDNA_COMPUTE=1, commandlist.cpp). One entry of the table the stage reads through its
 // table-pointer user SGPR, from its metadata blob (pipeline.cpp parse_table_records): kind 0x300
-// SRV, 0x302 CBV, 0x303 UAV; dword offset in the table; descriptor dwords (8 T#, 4 V#).
+// SRV, 0x302 CBV, 0x303 UAV; dword offset in the table; descriptor dwords (8 T#, 4 V#); the root
+// parameter whose descriptor table it is in, and the user SGPR that receives that table's address.
 struct IsaTableRecord {
-    uint32_t kind, offset, dwords;
+    uint32_t kind, offset, dwords, param, sgpr;
 };
 constexpr uint32_t kIsaMaxTableRecords = 32;
 constexpr uint32_t kIsaComputePushBytes = 128; // user SGPRs s0..s31, push words 0..31

@@ -660,15 +660,17 @@ void list_set_compute_root_uav(CommandList* l, uint32_t index, uint64_t va) {
 // dispatched programs show it (boot t5-setup: 311b9e5f 1558 of 1560 dispatches, 69d96b2f,
 // 653c7925; all translate): RSRC2 gives 6 user SGPRs, the code reads only s5, as a 32-bit
 // pointer to a table of descriptors (s_mov_b32 s10, s5; s_mov_b32 s11, 0; s_load_dwordx8 /
-// _dwordx4 at 0x00, 0x20, 0x40, 0x60), and the stage's metadata lists exactly those entries
-// (IsaTableRecord). The table is a descriptor table: GPU descriptor handles are title addresses
-// of AMD descriptors (descriptor_heap.cpp). HYPOTHESIS (checked at every Dispatch, refused when
-// it does not hold): the one user SGPR the program reads before writing it receives the low 32
-// bits of the one descriptor-table root argument set, and every table entry the metadata lists
-// is then a descriptor this path can give the GPU (a V#, a linear T# the translator addresses,
-// or a null descriptor the heap's canonical entry says is null). Programs reading other user
-// SGPRs (root constants, a second table) are refused: their mapping is not established.
-// Guest memory a dispatch reaches (the table, each V#'s range, each T#'s level 0) is imported
+// _dwordx4 at 0x00, 0x20, 0x40, 0x60), and the stage's metadata lists exactly those entries,
+// each with the root parameter whose table it is in and the user SGPR receiving that table
+// (IsaTableRecord: param p in s(4 + p); 311b9e5f: param 1 in s5, and its dispatches set root
+// parameters 0 and 1, both tables: boot rdna-compute-on). GPU descriptor handles are title
+// addresses of AMD descriptors (descriptor_heap.cpp), so the SGPR gets the low 32 bits of the
+// table argument. HYPOTHESIS (checked at every Dispatch, refused when it does not hold): every
+// user SGPR the program reads before writing it is one the records name, its root parameter is
+// a descriptor table that is set, and every listed entry is a descriptor this path can give the
+// GPU (a V#, a linear T# the translator addresses, or a null descriptor the heap's canonical
+// entry says is null). Programs reading other user SGPRs (root constants) are refused.
+// Guest memory a dispatch reaches (the tables, each V#'s range, each T#'s level 0) is imported
 // for the recording (held until it retires). Refusals are counted per reason and logged.
 bool rdna_compute_enabled() {
     static constinit int on = 0; // 0 unknown, 1 off, 2 on
@@ -745,8 +747,9 @@ const char* rdna_table_entry(CommandList* l, const IsaTableRecord& rec, uint64_t
                                                                    : "texel memory of a T# is not importable";
 }
 
-// Diagnostic: the root arguments and table entries of the first dispatches of each program.
-void rdna_dispatch_trace(const CommandList* l, const IsaCompute& c, uint64_t table) {
+// Diagnostic: the root arguments and table entries of the first dispatch of each program (before
+// the entries are checked, so refused dispatches show them too).
+void rdna_dispatch_trace(const CommandList* l, const IsaCompute& c, const uint32_t* push) {
     static constinit uint64_t seen[64] = {};
     static constinit uint32_t seen_n = 0;
     static constinit void* lock = nullptr;
@@ -762,19 +765,26 @@ void rdna_dispatch_trace(const CommandList* l, const IsaCompute& c, uint64_t tab
     const RootLayout* r = l->compute_root;
     Line ln;
     ln.str("d3d12_xs.dll: RDNA dispatch inputs").kv("code", c.code_hash).kv("user_sgprs", c.user_sgprs)
-        .kv("user_reads", c.user_sgpr_reads).kv("root_valid", l->root_valid).kv("table", table);
+        .kv("user_reads", c.user_sgpr_reads).kv("root_valid", l->root_valid);
     for (uint32_t i = 0; r != nullptr && i < r->param_count && i < 8; ++i) {
         ln.str(" p").dec(i).str("=").dec(r->params[i].type);
         if (r->params[i].type == 0)
             ln.str(":").hex(l->descriptor_tables[i]);
     }
+    for (uint32_t i = 4; i < 8; ++i)
+        ln.str(" s").dec(i).str("=").hex(push[i]);
     ln.emit();
-    for (uint32_t i = 0; i < c.record_count && table != 0; ++i) {
+    for (uint32_t i = 0; i < c.record_count; ++i) {
         uint32_t w[8] = {};
         const IsaTableRecord& rec = c.records[i];
+        const uint64_t at = push[rec.sgpr] + rec.offset * 4ull;
         Line e;
-        e.str("d3d12_xs.dll: RDNA dispatch table entry").kv("kind", rec.kind).kv("offset", rec.offset);
-        if (read_guest_memory(table + rec.offset * 4ull, w, rec.dwords * 4ull))
+        e.str("d3d12_xs.dll: RDNA dispatch table entry").kv("kind", rec.kind).kv("param", rec.param)
+            .kv("offset", rec.offset).kv("at", at);
+        CanonicalDescriptor cd{};
+        if (heap_snapshot(l->descriptor_heaps[0], at, &cd))
+            e.kv("canonical_kind", static_cast<uint32_t>(cd.kind));
+        if (push[rec.sgpr] != 0 && read_guest_memory(at, w, rec.dwords * 4ull))
             for (uint32_t k = 0; k < rec.dwords; ++k)
                 e.str(" ").hex_digits(w[k], 8);
         else
@@ -795,40 +805,38 @@ void rdna_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     const uint32_t user_mask = c.user_sgprs >= 32 ? ~0u : (1u << c.user_sgprs) - 1;
     const uint32_t reads = c.user_sgpr_reads & user_mask;
     uint32_t push[kIsaComputePushBytes / 4] = {};
-    uint64_t table = 0;
-    if (reads != 0) {
-        if ((reads & (reads - 1)) != 0)
-            return rdna_dispatch_refused("program reads more than one user SGPR (only the table pointer is mapped)",
-                                         code, reads);
-        const RootLayout* r = l->compute_root;
+    uint32_t supplied = 0;
+    const RootLayout* r = l->compute_root;
+    for (uint32_t i = 0; i < c.record_count; ++i) {
+        const IsaTableRecord& rec = c.records[i];
         if (r == nullptr)
-            return rdna_dispatch_refused("no compute root signature for the table pointer", code);
-        uint32_t tables = 0, index = 0;
-        for (uint32_t i = 0; i < r->param_count && i < 64; ++i)
-            if (r->params[i].type == 0 && ((l->root_valid >> i) & 1) != 0) {
-                ++tables;
-                index = i;
-            }
-        if (tables != 1)
-            return rdna_dispatch_refused("table pointer needs exactly one descriptor-table root argument set",
-                                         code, tables, r->param_count);
-        table = l->descriptor_tables[index];
+            return rdna_dispatch_refused("no compute root signature for the descriptor tables", code);
+        if (rec.param >= r->param_count || rec.param >= 64 || r->params[rec.param].type != 0)
+            return rdna_dispatch_refused("a table record's root parameter is not a descriptor table", code,
+                                         rec.param, r->param_count);
+        if (((l->root_valid >> rec.param) & 1) == 0)
+            return rdna_dispatch_refused("a table record's root parameter is not set", code, rec.param);
+        const uint64_t table = l->descriptor_tables[rec.param];
         if ((table >> 32) != 0)
             return rdna_dispatch_refused("descriptor-table address does not fit the 32-bit table SGPR", code, table);
-        push[__builtin_ctz(reads)] = static_cast<uint32_t>(table);
-    } else if (c.record_count != 0) {
-        return rdna_dispatch_refused("metadata lists table entries but the program reads no user SGPR", code);
+        push[rec.sgpr] = static_cast<uint32_t>(table);
+        supplied |= 1u << rec.sgpr;
     }
-    rdna_dispatch_trace(l, c, table);
-    uint32_t bytes = 0;
-    for (uint32_t i = 0; i < c.record_count; ++i)
-        bytes = c.records[i].offset * 4 + c.records[i].dwords * 4 > bytes ? c.records[i].offset * 4 + c.records[i].dwords * 4
-                                                                          : bytes;
-    if (bytes != 0 && !va_import_guest(table, bytes, l->ownership))
-        return rdna_dispatch_refused("descriptor table memory is not importable", code, table, bytes);
+    if ((reads & ~supplied) != 0)
+        return rdna_dispatch_refused("program reads user SGPRs no table record supplies (root constants?)", code,
+                                     reads, supplied);
+    rdna_dispatch_trace(l, c, push);
+    for (uint32_t i = 0; i < c.record_count; ++i) { // each table, as far as its records reach
+        uint32_t bytes = 0;
+        for (uint32_t k = 0; k < c.record_count; ++k)
+            if (c.records[k].sgpr == c.records[i].sgpr && (c.records[k].offset + c.records[k].dwords) * 4 > bytes)
+                bytes = (c.records[k].offset + c.records[k].dwords) * 4;
+        if (!va_import_guest(push[c.records[i].sgpr], bytes, l->ownership))
+            return rdna_dispatch_refused("descriptor table memory is not importable", code, push[c.records[i].sgpr], bytes);
+    }
     for (uint32_t i = 0; i < c.record_count; ++i) {
         uint32_t w[8] = {};
-        const uint64_t at = table + c.records[i].offset * 4ull;
+        const uint64_t at = push[c.records[i].sgpr] + c.records[i].offset * 4ull;
         if (!read_guest_memory(at, w, c.records[i].dwords * 4ull))
             return rdna_dispatch_refused("descriptor table is not readable", code, at);
         if (const char* bad = rdna_table_entry(l, c.records[i], at, w); bad != nullptr)
@@ -845,7 +853,7 @@ void rdna_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     static constinit uint64_t recorded = 0;
     if (rt::should_log(rt::bump(&recorded), 16))
         Line().str("d3d12_xs.dll: RDNA dispatch recorded").kv("code", code).kv("x", x).kv("y", y).kv("z", z)
-            .kv("table", table).kv("recorded", recorded).emit();
+            .kv("s5", push[5]).kv("recorded", recorded).emit();
 }
 
 // 14 Dispatch: binds the pipeline, pushes the whole root block, dispatches. Refused (logged,

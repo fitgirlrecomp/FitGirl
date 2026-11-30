@@ -1497,12 +1497,16 @@ VkPipelineLayout isa_compute_layout() {
 
 // The descriptor-table records of a compute stage's metadata blob ("isa-meta", the second blob
 // of the stage). Layout, observed on the title's compute pipelines (boot s15-cs: the dispatched
-// programs 311b9e5f, 69d96b2f, 653c7925 and the RAI-14 census of the corpus): dword 0 0x403,
+// programs 311b9e5f, 69d96b2f, 653c7925 and the RAI-14 census of all 2680): dword 0 0x403,
 // dword 1 the blob size - 0x14, then from dword 6 records of 8 dwords; tag 0x41 is
-// {0x41, kind, dword offset in the table, register, space, 0x105xx (xx: descriptor dwords),
-// ~0, 0} with kind 0x300 SRV, 0x302 CBV, 0x303 UAV (the code's s_load offsets from its table
-// pointer are these offsets * 4, sizes 8 for T#s and 4 for V#s); tags 0x42 / 0x43 follow (not
-// used here). Every record field other than offset, size and kind is ASSUMED meaningless here.
+// {0x41, kind, dword offset in the table, register, space, param << 16 | sgpr << 8 | dwords,
+// ~0, 0} with kind 0x300 SRV, 0x302 CBV, 0x303 UAV (311b9e5f: four records with param 1, sgpr 5:
+// its table pointer is s5, and its s_load offsets are these offsets * 4, sizes 8 for T#s, 4 for
+// V#s). Over the corpus, the table records carry (param, sgpr) = (0, 4), (1, 5) or (2, 6):
+// sgpr = 4 + param, read here as "root parameter `param` lands in user SGPR 4 + param"
+// (HYPOTHESIS: consistent with every record seen, and with 311b9e5f's dispatches setting root
+// parameters 0 and 1 as tables). Other kinds (0x401, 0x2, 0x100: samplers / constants, not
+// decoded) or another relation make the blob unusable here; tags 0x42 / 0x43 are not used.
 uint32_t parse_table_records(const uint8_t* blob, uint64_t bytes, IsaTableRecord* out, uint32_t max,
                              bool* ok) {
     *ok = false;
@@ -1518,11 +1522,12 @@ uint32_t parse_table_records(const uint8_t* blob, uint64_t bytes, IsaTableRecord
             break;
         if (w[i] != 0x41)
             continue;
-        const uint32_t kind = w[i + 1], size = w[i + 5] & 0xff;
-        if ((kind != 0x300 && kind != 0x302 && kind != 0x303) || (w[i + 5] >> 8) != 0x105 ||
-            (size != 4 && size != 8) || count == max)
+        const uint32_t kind = w[i + 1], size = w[i + 5] & 0xff, sgpr = (w[i + 5] >> 8) & 0xff,
+                       param = (w[i + 5] >> 16) & 0xff;
+        if ((kind != 0x300 && kind != 0x302 && kind != 0x303) || (w[i + 5] >> 24) != 0 ||
+            sgpr != 4 + param || sgpr >= 32 || (size != 4 && size != 8) || count == max)
             return 0;
-        out[count++] = IsaTableRecord{kind, w[i + 2], size};
+        out[count++] = IsaTableRecord{kind, w[i + 2], size, param, sgpr};
     }
     *ok = true;
     return count;

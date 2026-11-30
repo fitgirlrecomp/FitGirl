@@ -5,7 +5,8 @@
  * SetComputeRootSignature (33), SetComputeRootDescriptorTable (35), Dispatch (14), Close,
  * ExecuteCommandLists, a fence. The GPU's outputs must equal the CPU interpreter's
  * (dispatch_oracle.cpp, which also checks them against the closed form) word for word.
- * Negative cases: refused dispatches leave the outputs untouched (no table argument, a UAV whose
+ * Negative cases: refused dispatches leave the outputs untouched (the table's root parameter not
+ * set, a UAV whose
  * descriptor bytes are zero without a null view, a tiled T#); a null UAV view is honoured
  * (stores dropped, the rest runs). Variants: DISPATCH_FLAG_OFF (D3D12XS_RDNA_COMPUTE unset: every
  * dispatch refused), DISPATCH_CONTROL (a perturbed oracle: must fail). Freestanding PE caller. */
@@ -62,6 +63,7 @@ void* memcpy(void* dst, const void* src, unsigned long long n) {
 #define SENTINEL 0xdeadbeefu
 
 static object *dev, *queue, *fence, *heap, *rs;
+static unsigned long long other_table; /* root parameter 0 (the program reads parameter 1, as 311b9e5f) */
 static unsigned long long fence_value;
 static unsigned *out, *in, *image; /* fixture memory: outputs, inputs, the linear image */
 static unsigned char* heap_mem;    /* the heap's title memory: 32-byte descriptors */
@@ -95,8 +97,9 @@ static void reset_memory(void) {
     for (unsigned i = 0; i < DISPATCH_ELEMS; ++i) { image[i] = SENTINEL; in[i] = dispatch_input(i); }
 }
 
-/* Records SetDescriptorHeaps, SetPipelineState, SetComputeRootSignature, the table argument
- * (when `table` is not 0), Dispatch(DISPATCH_GROUPS, 1, 1); executes and waits. */
+/* Records SetDescriptorHeaps, SetPipelineState, SetComputeRootSignature, root parameter 0 (a
+ * table the program does not read), root parameter 1 = `table` (when not 0: the one the metadata
+ * names, user SGPR s5), Dispatch(DISPATCH_GROUPS, 1, 1); executes and waits. */
 static int run(object* pso, unsigned long long table) {
     object *al = 0, *l = 0;
     if (((alloc_create_fn)SLOT(dev, 9))(dev, 0, allocator_iid, (void**)&al) || !al) return 0;
@@ -106,7 +109,8 @@ static int run(object* pso, unsigned long long table) {
     ((void (*)(object*, unsigned, object**))SLOT(l, 32))(l, 1, heaps);
     ((void (*)(object*, object*))SLOT(l, 25))(l, pso);
     ((void (*)(object*, object*))SLOT(l, 33))(l, rs);
-    if (table) ((void (*)(object*, unsigned, unsigned long long))SLOT(l, 35))(l, 0, table);
+    ((void (*)(object*, unsigned, unsigned long long))SLOT(l, 35))(l, 0, other_table);
+    if (table) ((void (*)(object*, unsigned, unsigned long long))SLOT(l, 35))(l, 1, table);
     ((void (*)(object*, unsigned, unsigned, unsigned))SLOT(l, 14))(l, DISPATCH_GROUPS, 1, 1);
     if (((close_fn)SLOT(l, 9))(l)) return 0;
     ((exec_fn)SLOT(queue, 10))(queue, 1, &l);
@@ -185,13 +189,17 @@ void start(void) {
     if (!heap) finish(0, 0);
     const unsigned long long gpu = ((handle_fn)SLOT(heap, 10))(heap);
     pass &= check("heap GPU handle is the title address", gpu == (unsigned long long)mem, 1);
-    /* Root signature: one descriptor table (UAV u6, SRV t0, UAV u7 space 4, as the metadata). */
+    other_table = gpu + 32 * 15;
+    /* Root signature: two descriptor tables as the title's 311b9e5f dispatches set them; the
+     * program's metadata names parameter 1 (UAV u6, SRV t0, UAV u7 space 4) in user SGPR s5. */
+    unsigned ranges0[6] = {0, 1, 1, 0, 0, 0};
     unsigned ranges[18] = {1, 1, 6, 4, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 7, 4, 0, 2};
-    struct { unsigned type; unsigned long long u[2]; unsigned vis; } rp[1];
+    struct { unsigned type; unsigned long long u[2]; unsigned vis; } rp[2];
     memset(rp, 0, sizeof rp);
-    rp[0].type = 0; rp[0].u[0] = 3; rp[0].u[1] = (unsigned long long)ranges;
+    rp[0].type = 0; rp[0].u[0] = 1; rp[0].u[1] = (unsigned long long)ranges0;
+    rp[1].type = 0; rp[1].u[0] = 3; rp[1].u[1] = (unsigned long long)ranges;
     struct { unsigned version; struct { unsigned np; const void* p; unsigned ns; const void* s; unsigned flags; } d; } vd =
-        {2, {1, rp, 0, 0, 0}};
+        {2, {2, rp, 0, 0, 0}};
     object *blob = 0, *error = 0;
     pass &= check("root signature serialized", ser(&vd, &blob, &error) == 0 && blob, 1);
     if (!blob) finish(0, 0);
@@ -231,8 +239,8 @@ void start(void) {
     pass &= check("null UAV view: stores to it dropped, the rest == interpreter",
                   matches(dispatch_w32_out, dispatch_w32_image, 1), 1);
     reset_memory();
-    pass &= check("no table argument: list executes", run(w32, 0), 1);
-    pass &= check("no table argument: dispatch refused, outputs untouched", untouched(), 1);
+    pass &= check("root parameter 1 not set (only 0): list executes", run(w32, 0), 1);
+    pass &= check("root parameter 1 not set: dispatch refused, outputs untouched", untouched(), 1);
     reset_memory();
     pass &= check("zero UAV bytes without a null view: list executes", run(w64, gpu + 32 * 4), 1);
     pass &= check("zero UAV bytes without a null view: refused, outputs untouched", untouched(), 1);
