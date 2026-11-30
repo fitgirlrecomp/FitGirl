@@ -121,6 +121,23 @@ void XErrorReport(HRESULT hr, const char* message) {
     l.str(message != nullptr ? message : "(null)").str("\"").emit();
 }
 
+// Services this layer deliberately does not offer: QueryApiImpl answers REGDB_E_CLASSNOTREG for
+// them in every mode (as for a component that is not present), and each entry records the title
+// code that shows it copes with that answer. Anything not listed still stops (or is refused only
+// in XGR_QUERY=refuse mode).
+struct AbsentService {
+    rt::Guid provider;
+    const char* what;
+};
+constexpr AbsentService kAbsent[] = {
+    // Unidentified; 44 title thunks call it (slots 3..75); the first call (exe+0x141d83064, boot
+    // s16-hints, right after the A press and the save-container enumeration) is slot 3 with
+    // (user handle, &context out), the shape of a per-user context such as a store context
+    // (HYPOTHESIS: XStore). On a failed HRESULT that caller frees its request and marks it failed
+    // (byte +0x61 = 4), the same state as when its own precondition check (exe+0x145cd7b30) fails.
+    {rt::guid("0dd112ac-7c24-448c-b92b-3960fb5bd30c"), "unidentified per-user service (store-like)"},
+};
+
 HRESULT QueryApiImpl(const void* provider, const void* iid, void** object) {
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
@@ -145,6 +162,16 @@ HRESULT QueryApiImpl(const void* provider, const void* iid, void** object) {
                 .emit();
         *object = found.object;
         return kOk;
+    }
+    for (const AbsentService& a : kAbsent) {
+        if (!rt::same(provider, a.provider))
+            continue;
+        static constinit uint64_t absent_calls = 0;
+        if (rt::should_log(rt::bump(&absent_calls), 16))
+            Line().str("xgameruntime: QueryApiImpl #").dec(n).str(" provider=").guid(provider)
+                .str(" iid=").guid(iid).kv("caller", reinterpret_cast<uint64_t>(caller))
+                .str(" -> REGDB_E_CLASSNOTREG (service not offered: ").str(a.what).str(")").emit();
+        return kClassNotRegistered;
     }
     Line l;
     l.str("xgameruntime: QueryApiImpl #").dec(n).str(" provider=").guid(provider);

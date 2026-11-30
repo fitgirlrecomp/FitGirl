@@ -283,6 +283,16 @@ void start(void) {
             typedef void (*gs_close_fn)(object*, void*);
             object* gs = 0;
             pass &= ok("s1 game-save provider served", query(gs_provider, gs_iid, (void**)&gs) == 0 && gs != 0);
+            {
+                /* A service the layer does not offer: refused in every mode, never a stop. */
+                static const unsigned char absent[16] = {0xac, 0x12, 0xd1, 0x0d, 0x24, 0x7c, 0x8c, 0x44,
+                                                         0xb9, 0x2b, 0x39, 0x60, 0xfb, 0x5b, 0xd3, 0x0c};
+                static const unsigned char absent_iid[16] = {0x3c, 0x80, 0x9d, 0xb0, 0x14, 0x24, 0x05, 0x4a,
+                                                             0x82, 0xc6, 0x66, 0xdf, 0xdc, 0x9e, 0x9a, 0x44};
+                void* none = (void*)1;
+                pass &= ok("q1 absent service {0dd112ac-...}: REGDB_E_CLASSNOTREG, null out",
+                           query(absent, absent_iid, &none) == (int)0x80040154 && none == 0);
+            }
             if (gs) {
                 async_block sb = {uq, 0, 0, {0}};
                 void* save = 0;

@@ -47,6 +47,7 @@ u5 small buffer: E_NOT_SUFFICIENT_BUFFER with the size observed=1 expected=1 ok
 u6 not a guest, adult observed=1 expected=1 ok
 u6 privilege granted (no account policy) observed=1 expected=1 ok
 s1 game-save provider served observed=1 expected=1 ok
+q1 absent service {0dd112ac-...}: REGDB_E_CLASSNOTREG, null out observed=1 expected=1 ok
 s2 a config id with a path separator is refused observed=1 expected=1 ok
 s2 a foreign user is refused observed=1 expected=1 ok
 s3 initialize: pending until the work port is dispatched observed=1 expected=1 ok
