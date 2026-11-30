@@ -18,7 +18,11 @@
 // Alignment: 64 KiB, except a small-resource request (rt::small_resource: Alignment 4096 on a
 // single-sample texture that is no render target or depth buffer) whose mip 0 of one slice fits
 // 16 4 KiB tiles (rt::resource_alignment), answered with 4 KiB and sized with 4 KiB blocks; the
-// title then keeps the answer, and asks again with Alignment 0 for a 64 KiB one. Answering
+// title then keeps the answer, and asks again with Alignment 0 for a 64 KiB one. A desc whose
+// Layout names a 4 KiB or 64 KiB AMD swizzle mode (0x100 + mode, rt::explicit_swizzle) gets that
+// block size and alignment whatever it asked: the title's 3D LUTs come with 0x105 (SW_4KB_S) and
+// Alignment 0, and their pack footprints are 4 KiB thick blocks (ttdb_graphics record 901,
+// 256x32x8 R16_FLOAT: 0x40000; 64 KiB blocks answered 0x80000). Answering
 // 64 KiB to all small requests made the title's group of 642 resources need 0x2d2d0000 bytes
 // against its 0x2c600000 budget (assert at exe+0x142473e86, boot s13).
 // The size must be neither small nor large: the title sub-allocates committed render targets
@@ -53,7 +57,7 @@ using rt::Line;
 
 rt::ResourceShape shape(const ResourceDesc& d) {
     return {d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.sample_count,
-            rt::small_resource(d.dimension, d.alignment, d.flags, d.sample_count)};
+            rt::small_resource(d.dimension, d.alignment, d.flags, d.sample_count), d.layout};
 }
 
 uint64_t bound_bytes(const ResourceDesc& d, bool* unknown_format) {
