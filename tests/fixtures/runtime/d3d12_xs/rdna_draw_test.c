@@ -110,6 +110,7 @@ typedef struct {
     unsigned index_format, index_bytes, index_count;
     int base_vertex;
     unsigned vb_vertices;          /* vertices in the IA view (0: 3) */
+    unsigned draw_count;           /* DrawInstanced vertex count (0: 3) */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -147,7 +148,7 @@ static int run(const job* j, object* pso) {
         ((void (*)(object*, const unsigned long long*))SLOT(l, 47))(l, iv);
         ((void (*)(object*, unsigned, unsigned, unsigned, int, unsigned))SLOT(l, 13))(l, j->index_count, 1, 0, j->base_vertex, 0);
     } else {
-        ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
+        ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, j->draw_count ? j->draw_count : 3, 1, 0, 0);
     }
     if (((close_fn)SLOT(l, 9))(l)) return 0;
     if (j->abandon) {
@@ -240,6 +241,205 @@ static int texture_matches(probe_fn probe, void* res, const unsigned* texels, in
         }
         if (!good) {
             put("texture pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
+/* ---- Texture formats (rt/rdna_descriptors.hpp / describe_texture): T#s of other GFX10 image
+ * formats over 4x4 textures written here, point-sampled by the textured shader. Each format's
+ * texels are encoded from float values, then decoded back by an independent CPU reference
+ * decoder (below); the pixel oracle is shade() of the decoded values through the T#'s dst_sel. */
+typedef union { float f; unsigned u; } fbits;
+static void t_sharp_fmt(unsigned* t, unsigned long long address, unsigned w, unsigned h, unsigned sel,
+                        unsigned img) {
+    t_sharp(t, address, w, h, sel);
+    t[1] = (t[1] & ~(0x1ffu << 20)) | (img << 20);
+}
+/* Float -> small float bit patterns for values that are exact in them (multiples of 1/8 in
+ * [0, 1]): exponent rebiased, mantissa truncated (exact inputs lose nothing). */
+static unsigned small_float(float f, unsigned bias, unsigned mant_bits) {
+    fbits b; b.f = f;
+    if (b.u == 0) return 0;
+    const unsigned e = ((b.u >> 23) & 255) - 127 + bias, m = (b.u & 0x7fffff) >> (23 - mant_bits);
+    return (e << mant_bits) | m;
+}
+static float small_float_value(unsigned v, unsigned bias, unsigned mant_bits) { /* reference */
+    const unsigned e = v >> mant_bits, m = v & ((1u << mant_bits) - 1);
+    float scale = 1.0f;
+    if (e == 0) {
+        for (unsigned k = 0; k < bias - 1 + mant_bits; ++k) scale *= 0.5f;
+        return (float)m * scale; /* denormal */
+    }
+    float r = 1.0f + (float)m / (float)(1u << mant_bits);
+    for (int k = (int)e - (int)bias; k > 0; --k) r *= 2.0f;
+    for (int k = (int)e - (int)bias; k < 0; ++k) r *= 0.5f;
+    return r;
+}
+static float pow2_(int e) { float r = 1.0f; for (; e > 0; --e) r *= 2.0f; for (; e < 0; ++e) r *= 0.5f; return r; }
+static unsigned bitfield(const unsigned char* b, unsigned lo, unsigned n) {
+    unsigned v = 0;
+    for (unsigned i = 0; i < n; ++i) v |= ((b[(lo + i) / 8] >> ((lo + i) % 8)) & 1u) << i;
+    return v;
+}
+static void put_bits(unsigned char* b, unsigned* at, unsigned n, unsigned v) {
+    for (unsigned i = 0; i < n; ++i, ++*at)
+        b[*at / 8] = (unsigned char)((b[*at / 8] & ~(1u << (*at % 8))) | (((v >> i) & 1u) << (*at % 8)));
+}
+static float bc_565(unsigned c, int ch) { /* bit-replicated to 8 bits, as the BC1 decode */
+    const unsigned r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
+    const unsigned v = ch == 0 ? (r5 << 3 | r5 >> 2) : ch == 1 ? (g6 << 2 | g6 >> 4) : (b5 << 3 | b5 >> 2);
+    return (float)v / 255.0f;
+}
+enum { F_R16_UNORM, F_R16_FLOAT, F_RG8_UNORM, F_RG8_SNORM, F_RG16_UNORM, F_RG16_FLOAT,
+       F_R11G11B10_FLOAT, F_R10G10B10A2_UNORM, F_RGBA16_UNORM, F_RGBA16_FLOAT, F_RG32_FLOAT,
+       F_RGB9E5, F_RGBA8_SRGB, F_BC1, F_BC4, F_BC3, F_BC7, F_COUNT };
+static const struct { const char* name; unsigned img, sel; } kFmt[F_COUNT] = {
+    {"R16_UNORM", 7, 4u | (0u << 3) | (0u << 6) | (1u << 9)},
+    {"R16_FLOAT", 13, 4u | (0u << 3) | (0u << 6) | (1u << 9)},
+    {"R8G8_UNORM", 14, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R8G8_SNORM", 15, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R16G16_UNORM", 23, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R16G16_FLOAT", 29, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R11G11B10_FLOAT", 36, 4u | (5u << 3) | (6u << 6) | (1u << 9)},
+    {"R10G10B10A2_UNORM", 50, SEL_RGBA},
+    {"R16G16B16A16_UNORM", 65, SEL_RGBA},
+    {"R16G16B16A16_FLOAT", 71, SEL_RGBA},
+    {"R32G32_FLOAT", 64, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R9G9B9E5", 132, 4u | (5u << 3) | (6u << 6) | (1u << 9)},
+    {"R8G8B8A8_SRGB", 130, SEL_RGBA},
+    {"BC1_UNORM", 169, SEL_RGBA},
+    {"BC4_UNORM", 175, 4u | (0u << 3) | (0u << 6) | (1u << 9)},
+    {"BC3_UNORM", 173, SEL_RGBA},
+    {"BC7_UNORM", 181, SEL_RGBA},
+};
+/* Writes the 4x4 texture of format `f` at `at` and its reference decode (X, Y, Z, W per texel). */
+static void make_format_texture(int f, unsigned char* at, float dec[16][4]) {
+    static const unsigned char srgb8[5] = {0, 64, 128, 188, 255};
+    static const float srgb_linear[5] = {0.0f, 0.0512694584f, 0.2158605001f, 0.5028864580f, 1.0f};
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned x = i & 3, y = i >> 2;
+        const unsigned b[4] = {40 * x + 30, 50 * y + 20, 10 * (x + 4 * y) + 5, 255 - 16 * i}; /* bytes */
+        float e[4]; /* multiples of 1/8 in [0, 1] (exact in every float format here) */
+        for (unsigned k = 0; k < 4; ++k) e[k] = (float)((i * 3 + k * 5) % 9) / 8.0f;
+        unsigned short* h = (unsigned short*)at;
+        unsigned* w = (unsigned*)at;
+        float* fl = (float*)at;
+        float* d = dec[i];
+        d[0] = d[1] = d[2] = d[3] = 0;
+        switch (f) {
+        case F_R16_UNORM: h[i] = (unsigned short)(b[0] * 257); d[0] = (float)h[i] / 65535.0f; break;
+        case F_R16_FLOAT: h[i] = (unsigned short)small_float(e[0], 15, 10); d[0] = small_float_value(h[i], 15, 10); break;
+        case F_RG8_UNORM: at[2 * i] = (unsigned char)b[0]; at[2 * i + 1] = (unsigned char)b[1];
+            d[0] = (float)b[0] / 255.0f; d[1] = (float)b[1] / 255.0f; break;
+        case F_RG8_SNORM: at[2 * i] = (unsigned char)(b[0] >> 1); at[2 * i + 1] = (unsigned char)(b[1] >> 1);
+            d[0] = (float)(b[0] >> 1) / 127.0f; d[1] = (float)(b[1] >> 1) / 127.0f; break;
+        case F_RG16_UNORM: h[2 * i] = (unsigned short)(b[0] * 257 + 3); h[2 * i + 1] = (unsigned short)(b[1] * 251);
+            d[0] = (float)h[2 * i] / 65535.0f; d[1] = (float)h[2 * i + 1] / 65535.0f; break;
+        case F_RG16_FLOAT:
+            for (unsigned k = 0; k < 2; ++k) { h[2 * i + k] = (unsigned short)small_float(e[k], 15, 10); d[k] = small_float_value(h[2 * i + k], 15, 10); }
+            break;
+        case F_R11G11B10_FLOAT: {
+            const unsigned r = small_float(e[0], 15, 6), g = small_float(e[1], 15, 6), bb = small_float(e[2], 15, 5);
+            w[i] = r | (g << 11) | (bb << 22);
+            d[0] = small_float_value(w[i] & 0x7ff, 15, 6); d[1] = small_float_value((w[i] >> 11) & 0x7ff, 15, 6);
+            d[2] = small_float_value(w[i] >> 22, 15, 5);
+            break;
+        }
+        case F_R10G10B10A2_UNORM: {
+            const unsigned q[4] = {b[0] * 4 + 1, b[1] * 4 + 2, b[2] * 4, i & 3};
+            w[i] = q[0] | (q[1] << 10) | (q[2] << 20) | (q[3] << 30);
+            for (unsigned k = 0; k < 3; ++k) d[k] = (float)((w[i] >> (10 * k)) & 1023) / 1023.0f;
+            d[3] = (float)(w[i] >> 30) / 3.0f;
+            break;
+        }
+        case F_RGBA16_UNORM:
+            for (unsigned k = 0; k < 4; ++k) { h[4 * i + k] = (unsigned short)(b[k] * 257); d[k] = (float)h[4 * i + k] / 65535.0f; }
+            break;
+        case F_RGBA16_FLOAT:
+            for (unsigned k = 0; k < 4; ++k) { h[4 * i + k] = (unsigned short)small_float(e[k], 15, 10); d[k] = small_float_value(h[4 * i + k], 15, 10); }
+            break;
+        case F_RG32_FLOAT: fl[2 * i] = e[0]; fl[2 * i + 1] = e[1]; d[0] = e[0]; d[1] = e[1]; break;
+        case F_RGB9E5: {
+            float m = e[0] > e[1] ? e[0] : e[1];
+            m = m > e[2] ? m : e[2];
+            unsigned ex = 0; /* smallest shared exponent whose 9-bit mantissas hold the largest channel */
+            while (ex < 31 && m > 511.0f * pow2_((int)ex - 24)) ++ex;
+            unsigned q[3];
+            for (unsigned k = 0; k < 3; ++k) { q[k] = (unsigned)(e[k] * pow2_(24 - (int)ex) + 0.5f); d[k] = (float)q[k] * pow2_((int)ex - 24); }
+            w[i] = q[0] | (q[1] << 9) | (q[2] << 18) | (ex << 27);
+            break;
+        }
+        case F_RGBA8_SRGB:
+            for (unsigned k = 0; k < 3; ++k) { const unsigned j = (i + 2 * k) % 5; at[4 * i + k] = srgb8[j]; d[k] = srgb_linear[j]; }
+            at[4 * i + 3] = (unsigned char)b[3]; d[3] = (float)b[3] / 255.0f;
+            break;
+        default: break;
+        }
+    }
+    if (f == F_BC1 || f == F_BC3) { /* color block: two 565 endpoints (c0 > c1), indices 0 / 1 */
+        unsigned char* blk = f == F_BC3 ? at + 8 : at;
+        const unsigned c0 = (20u << 11) | (40u << 5) | 10u, c1 = (3u << 11) | (60u << 5) | 29u;
+        blk[0] = (unsigned char)c0; blk[1] = (unsigned char)(c0 >> 8); blk[2] = (unsigned char)c1; blk[3] = (unsigned char)(c1 >> 8);
+        unsigned idx = 0;
+        for (unsigned i = 0; i < 16; ++i) idx |= (((i & 3) + (i >> 2)) & 1u) << (2 * i);
+        for (unsigned k = 0; k < 4; ++k) blk[4 + k] = (unsigned char)(idx >> (8 * k));
+        for (unsigned i = 0; i < 16; ++i)
+            for (int ch = 0; ch < 3; ++ch) { dec[i][ch] = bc_565(((idx >> (2 * i)) & 3) ? c1 : c0, ch); dec[i][3] = 1.0f; }
+    }
+    if (f == F_BC4 || f == F_BC3) { /* single-channel block: r0 > r1 (8-value mode), indices 0 / 1 */
+        const unsigned r0 = 200, r1 = 40;
+        at[0] = (unsigned char)r0; at[1] = (unsigned char)r1;
+        unsigned pos = 16;
+        for (unsigned i = 0; i < 16; ++i) put_bits(at, &pos, 3, (i % 3) == 1);
+        for (unsigned i = 0; i < 16; ++i) {
+            const float v = (float)(bitfield(at, 16 + 3 * i, 3) ? r1 : r0) / 255.0f;
+            if (f == F_BC4) dec[i][0] = v; else dec[i][3] = v;
+        }
+    }
+    if (f == F_BC7) { /* mode 6: RGBA 7.7.7.7 endpoints + p-bits, 4-bit indices (0 -> e0, 15 -> e1) */
+        for (unsigned k = 0; k < 16; ++k) at[k] = 0;
+        unsigned pos = 0;
+        put_bits(at, &pos, 7, 1u << 6);
+        const unsigned e0[4] = {100, 20, 60, 127}, e1[4] = {10, 90, 127, 127}, p0 = 1, p1 = 0;
+        for (unsigned ch = 0; ch < 4; ++ch) { put_bits(at, &pos, 7, e0[ch]); put_bits(at, &pos, 7, e1[ch]); }
+        put_bits(at, &pos, 1, p0);
+        put_bits(at, &pos, 1, p1);
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned one = ((i & 3) + (i >> 2)) & 1u;
+            put_bits(at, &pos, i == 0 ? 3 : 4, one ? 15 : 0);
+            for (unsigned ch = 0; ch < 4; ++ch)
+                dec[i][ch] = (float)(one ? (e1[ch] << 1 | p1) : (e0[ch] << 1 | p0)) / 255.0f;
+        }
+    }
+}
+/* Point-sampled oracle of a decoded 4x4 texture through dst_sel `sel` (as texture_matches). */
+static int format_matches(probe_fn probe, void* res, float dec[16][4], unsigned sel, unsigned clear,
+                          int report) {
+    unsigned px[8], xy[16];
+    const unsigned pts[8][2] = {{0, 0}, {31, 31}, {9, 9}, {13, 17}, {22, 10}, {10, 22}, {18, 18}, {23, 23}};
+    for (int i = 0; i < 8; ++i) { xy[2 * i] = pts[i][0]; xy[2 * i + 1] = pts[i][1]; }
+    if (probe(res, xy, 8, px)) return 0;
+    for (int i = 0; i < 8; ++i) {
+        unsigned want = clear;
+        if (!(pts[i][0] < 8 || pts[i][0] >= 24 || pts[i][1] < 8 || pts[i][1] >= 24)) {
+            const float u = ((float)pts[i][0] + 0.5f - 8) / 16, v = ((float)pts[i][1] + 0.5f - 8) / 16;
+            const float* t = dec[(int)(v * 4) * 4 + (int)(u * 4)];
+            float c[4];
+            for (int k = 0; k < 4; ++k) {
+                const unsigned s = (sel >> (3 * k)) & 7;
+                c[k] = s >= 4 ? t[s - 4] : s == 1 ? 1.0f : 0.0f;
+            }
+            want = shade(c);
+        }
+#ifdef RDNA_CONTROL_TEXTURE
+        if (i == 3) want ^= 0x00404040;
+#endif
+        if (!near_(px[i], want)) {
+            if (!report) return 0;
+            put("format pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
             return 0;
         }
     }
@@ -565,7 +765,7 @@ void start(void) {
     }
 
     /* Mipmaps. A mipmapped texture in the layer's linear layout (each level starts at the next
-     * multiple of 512 bytes, rows packed): every level a solid color, so the output names the
+     * multiple of 256 bytes, rows packed): every level a solid color, so the output names the
      * level that was sampled. 64x64 over a 16x16 rectangle: 4 texels per pixel, level 2. */
     {
         const unsigned level_color[7] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xff00ffffu,
@@ -576,7 +776,7 @@ void start(void) {
         unsigned at = 0;
         for (unsigned level = 0; level < 7; ++level) {
             const unsigned side = 64u >> level;
-            at = (at + 511) & ~511u;
+            at = (at + 255) & ~255u;
             for (unsigned k = 0; k < side * side; ++k)
                 ((unsigned*)(base + at))[k] = level_color[level];
             at += side * side * 4;
@@ -612,7 +812,7 @@ void start(void) {
     }
 
     /* 2D array textures. Three 4x4 layers, each a solid color, in the layer's linear layout
-     * (subresource layer * levels + level, each at the next multiple of 512 bytes); the T# is type
+     * (subresource layer * levels + level, each at the next multiple of 256 bytes); the T# is type
      * 13 with DEPTH = last layer. The slice comes from the constant buffer (offset 0x30): the
      * expected layer is clamp(round(slice), 0, 2), computed here, not by the translator. */
     {
@@ -622,7 +822,7 @@ void start(void) {
         if (!layers) finish(0, 0);
         for (unsigned k = 0; k < 3; ++k)
             for (unsigned i = 0; i < 16; ++i)
-                ((unsigned*)(layers + 512 * k))[i] = layer_color[k];
+                ((unsigned*)(layers + 256 * k))[i] = layer_color[k];
         d[5] = (unsigned long long)rdna_arr_ps;
         d[6] = sizeof rdna_arr_ps;
         object *isa_a = 0, *arr = 0;
@@ -802,6 +1002,41 @@ void start(void) {
                 pass &= check(ic[i].name, ran && near_(px[4], want) && near_(px[3], blue), 1);
             }
         }
+        /* Triangle strips (D3D topology 5): four vertices BL, BR, TL, TR. As a strip they cover
+         * the quad: (12, 20) and (20, 12) are drawn. The second triangle (BR, TL, TR) is odd: with
+         * the strip winding rule it is front-facing like the first, so cull back keeps both.
+         * Controls: the same four vertices as a list draw one triangle (BL, BR, TL), which leaves
+         * (20, 12) clear; an indexed strip is refused. */
+        {
+            vertex* quad = (vertex*)(mem + 0x6300);
+            const float qx[4] = {-0.5f, 0.5f, -0.5f, 0.5f}, qy[4] = {-0.5f, -0.5f, 0.5f, 0.5f};
+            for (unsigned k = 0; k < 4; ++k) {
+                quad[k] = vtx[0];
+                quad[k].x = qx[k];
+                quad[k].y = qy[k];
+            }
+            job st = z;
+            st.vb = (unsigned long long)quad;
+            st.vb_vertices = 4;
+            st.draw_count = 4;
+            st.topology = 5;
+            int ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("triangle strip: both triangles drawn", ran && near_(px[4], drawn) && near_(px[3], drawn), 1);
+            ran = run(&st, rs[1]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("triangle strip, cull back: the odd triangle keeps its facing", ran && near_(px[4], drawn) && near_(px[3], drawn), 1);
+            st.topology = 4;
+            ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("control: the same vertices as a list draw one triangle", ran && near_(px[4], drawn) && near_(px[3], blue), 1);
+            unsigned short* si = (unsigned short*)(mem + 0x6200);
+            si[0] = 0; si[1] = 1; si[2] = 2; si[3] = 3;
+            st.topology = 5;
+            st.index_va = (unsigned long long)si;
+            st.index_format = 57;
+            st.index_bytes = 8;
+            st.index_count = 4;
+            ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("indexed triangle strip: refused (nothing drawn)", ran && near_(px[4], blue) && near_(px[3], blue), 1);
+        }
         z.topology = 0;
         blk[1] = 2; /* wireframe */
         object* wire = 0;
@@ -858,6 +1093,36 @@ void start(void) {
     probe(rt, xy, 8, px);
     pass &= check("border clamp S#: draw refused", near_(px[6], 0xff00ff00), 1);
     s_sharp(table + 16, 0);
+
+
+    /* Texture formats beyond RGBA8 (see make_format_texture): one 4x4 texture per format, each
+     * at its own 256-byte-aligned address; point sampling against the reference decode. */
+    {
+        unsigned char* fmem = VirtualAlloc(0, 0x10000, 0x3000, 4);
+        static float dec[16][4];
+        int all = fmem != 0;
+        for (int f = 0; fmem && f < F_COUNT; ++f) {
+            unsigned char* at = fmem + 0x100 * (unsigned)(f + 1);
+            make_format_texture(f, at, dec);
+            t_sharp_fmt(table + 8, (unsigned long long)at, 4, 4, kFmt[f].sel, kFmt[f].img);
+            s_sharp(table + 16, 0);
+            const int ok_f = run(&t, tex) && format_matches(probe, rt, dec, kFmt[f].sel, 0xffff0000, 1);
+            if (!ok_f) { put("format "); put(kFmt[f].name); put(" does not match its oracle\n"); }
+            all &= ok_f;
+        }
+        pass &= check("17 texture formats (R16, RG8, RG16, R11G11B10F, RGB10A2, RGBA16, RG32F, RGB9E5, sRGB, BC1/3/4/7) match their reference decode", all, 1);
+        /* Negative control: the R16_UNORM texels under an R16_FLOAT T# (the same bits read as halves;
+         * an R8G8 T# would not do: b * 257 has equal bytes) are not its oracle. */
+        if (fmem) {
+            unsigned char* at = fmem + 0x100 * (unsigned)(F_R16_UNORM + 1);
+            make_format_texture(F_R16_UNORM, at, dec);
+            t_sharp_fmt(table + 8, (unsigned long long)at, 4, 4, kFmt[F_R16_UNORM].sel, 13);
+            pass &= check("control: R16_UNORM texels read as R16_FLOAT miss the R16 oracle",
+                          run(&t, tex) && !format_matches(probe, rt, dec, kFmt[F_R16_UNORM].sel, 0xffff0000, 0), 1);
+        }
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
+    }
 
     /* Render to texture: draw into the first target, then sample it from a second target with a
      * full-screen rectangle; every pixel is the first target's texel times the constant. */
@@ -991,10 +1256,33 @@ void start(void) {
         put("presented center "); put_int((long)sample); put("\n");
         pass &= check("swapchain center shows the drawn rectangle, not the clear color",
                       near_(sample, px[6]) && !near_(sample, px[0]), 1);
+        /* Past the first three presents the presenter no longer waits: samples arrive when a
+         * slot retires. After 8 more presents and a flush, the newest sample is the last
+         * present's and still shows the rectangle (the source stayed alive in flight). */
+        {
+            typedef void (*info_fn)(unsigned long long*);
+            typedef unsigned (*flush_fn)(void);
+            info_fn info = (info_fn)GetProcAddress(dll, "XRuntimePresentInfo");
+            flush_fn flush = (flush_fn)GetProcAddress(dll, "XRuntimePresentFlush");
+            if (!info || !flush) finish(0, 0);
+            unsigned long long b4[4] = {0}, af[4] = {0};
+            info(b4);
+            for (int k = 0; k < 8; ++k)
+                ((present_fn)SLOT(queue, 32))(queue, 1, entry, 0);
+            const unsigned flushed = flush();
+            info(af);
+            pass &= check("8 asynchronous presents submitted, one swapchain",
+                          af[0] == b4[0] + 8 && af[1] == b4[1], 1);
+            pass &= check("flushed sample is the newest present's", af[2] == af[0], 1);
+            pass &= check("asynchronous present shows the drawn rectangle",
+                          near_(flushed, px[6]) && !near_(flushed, px[0]), 1);
+            pass &= check("present count includes the asynchronous ones",
+                          last(&sample) == before + 9, 1);
+        }
         unsigned long long junk_plane[2] = {(unsigned long long)queue, 0};
         unsigned long long junk[9] = {2, 1, (unsigned long long)junk_plane};
         ((present_fn)SLOT(queue, 32))(queue, 1, junk, 0);
-        pass &= check("a plane that is not a resource is not presented", last(&sample) == before + 1, 1);
+        pass &= check("a plane that is not a resource is not presented", last(&sample) == before + 9, 1);
         destroy_window(window);
     }
     finish(1, pass);

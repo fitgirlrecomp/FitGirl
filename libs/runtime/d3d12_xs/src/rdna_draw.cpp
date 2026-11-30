@@ -316,6 +316,7 @@ void trace_target(const void* owner, uint32_t width, uint32_t height, bool index
 void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
     static constinit uint64_t n = 0;
     stats::add(stats::kRdnaDrawsRefused);
+    stats::note_refusal(why);
     if (rt::should_log(rt::bump(&n), 16))
         Line().str("d3d12_xs.dll: RDNA draw refused: ").str(why).kv("a", a).kv("b", b).emit();
 }
@@ -424,6 +425,10 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
     if (!va_import_guest(out.view.address, bytes, l->ownership) ||
         !va_to_buffer(out.view.address, bytes, &buffer, &offset, l->ownership) || (offset & 3) != 0)
         return "texel memory is not importable";
+    // A buffer-to-image copy starts at a multiple of the element (texel or BC block) size; the
+    // layout's subresources are 256-byte multiples from the base.
+    if (out.view.texel_bytes == 0 || offset % out.view.texel_bytes != 0)
+        return "texel memory is not aligned to the format's element size";
     out.buffer = reinterpret_cast<uint64_t>(buffer);
     out.offset = offset;
     return nullptr;
@@ -566,9 +571,14 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         return refuse("pixel shader samples too many (T#, S#) pairs", st.ps_textures);
     if (st.ps_flat != 0)
         return refuse("flat attributes with the rect list emulation");
-    const bool rect = s->topology == 0x11;
-    if (!rect && s->topology != 4)
+    // D3D_PRIMITIVE_TOPOLOGY: 4 triangle list, 5 triangle strip, 0x11 the console's rect list.
+    // Indexed strips are refused: whether the console pipeline enables primitive restart (cut
+    // indices) is not established, and drawing through a cut index would join unrelated strips.
+    const bool rect = s->topology == 0x11, strip = s->topology == 5;
+    if (!rect && s->topology != 4 && !(strip && vkb::get().cmd_set_primitive_topology))
         return refuse("topology not supported", s->topology);
+    if (strip && index != nullptr)
+        return refuse("indexed triangle strip (primitive restart state not established)");
     if (rect && count != 3)
         return refuse("rect list with a vertex count other than 3", count);
     if (rect && index != nullptr)
@@ -672,6 +682,7 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     d.ps_bytes = st.ps_bytes;
     d.ps_textures = st.ps_textures;
     d.rect_list = rect;
+    d.strip = strip;
     d.cull_mode = st.cull_mode;
     d.front_face = st.front_face;
     if (s->dsv != 0 && st.depth.set && st.depth.test) {
@@ -922,6 +933,10 @@ void rdna_setup(void** vt) {
     vt[75] = reinterpret_cast<void*>(&unresolved<75>);
     vt[126] = reinterpret_cast<void*>(&unresolved<126>);
     vt[142] = reinterpret_cast<void*>(&unresolved<142>);
+}
+
+bool read_guest_memory(uint64_t va, void* out, uint64_t bytes) {
+    return read_guest(va, out, bytes);
 }
 
 } // namespace d3d

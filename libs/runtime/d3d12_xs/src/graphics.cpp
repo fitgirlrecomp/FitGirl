@@ -1022,11 +1022,14 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blend.attachmentCount = 1;
     blend.pAttachments = &attachment;
+    // Non-rect pipelines take the topology per draw (list or strip: one topology class, so one
+    // pipeline serves both); the rect list's geometry shader needs a list.
     VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                                       VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+                                       VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+                                       VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY};
     VkPipelineDynamicStateCreateInfo dynamic{};
     dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = 3;
+    dynamic.dynamicStateCount = !d.rect_list && b.cmd_set_primitive_topology ? 4 : 3;
     dynamic.pDynamicStates = dynamic_states;
     const auto color = static_cast<VkFormat>(d.format);
     VkPipelineRenderingCreateInfo rendering{};
@@ -1374,6 +1377,9 @@ static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const
                    static_cast<uint32_t>(d.scissor[3] - d.scissor[1])}};
     b.cmd_set_scissor(cb, 0, 1, &rect);
     b.cmd_set_blend_constants(cb, d.blend_constants);
+    if (!d.rect_list && b.cmd_set_primitive_topology)
+        b.cmd_set_primitive_topology(cb, d.strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                                                 : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     b.cmd_push_constants(cb, cached->layout,
                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, d.push);
     if (d.indexed) {

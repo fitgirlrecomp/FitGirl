@@ -53,14 +53,18 @@ v18 placed buffer Release -> 0 observed=1 expected=1 ok
 v18 view heap Release -> 0 observed=1 expected=1 ok
 v19 allocation info returns the buffer observed=1 expected=1 ok
 v19 buffer: 128 KiB, 64 KiB aligned observed=1 expected=1 ok
-v19 256x256 RGBA8 asked with Alignment 4096 (small resource): 256 KiB, 4 KiB aligned observed=1 expected=1 ok
+v19 256x256 RGBA8 asked with Alignment 4096 (small resource, 64 tiles): 256 KiB, 64 KiB aligned observed=1 expected=1 ok
+v19 64x64 RGBA8 asked with Alignment 4096 (4 tiles): 16 KiB, 4 KiB aligned observed=1 expected=1 ok
 v19 the same with Alignment 0: 64 KiB aligned observed=1 expected=1 ok
 v19 a render target asking for 4096 still gets 64 KiB observed=1 expected=1 ok
 v19 invalid desc: SizeInBytes = UINT64_MAX observed=1 expected=1 ok
 v20 committed 256x256 RGBA8 texture observed=1 expected=1 ok
 v20 committed memory is 64 KiB aligned and writable observed=1 expected=1 ok
 v20 Texture2D SRV of the committed texture: slot holds its T# observed=1 expected=1 ok
-v20 sRGB SRV (not encodable): null T#; neighbour slot kept observed=1 expected=1 ok
+v20 integer SRV (not encodable): null T#; neighbour slot kept observed=1 expected=1 ok
+v20 SRV from mip 2: T# of the 16x16 texture at mip 2's offset, 2 levels observed=1 expected=1 ok
+v20 2DArray SRV from slice 2: T# at slice 2's offset, 2 layers, 7 levels observed=1 expected=1 ok
+v20 array SRV of part of the mip chain from slice 1: refused (null T#) observed=1 expected=1 ok
 v20 RTV of the committed texture and a null RTV observed=1 expected=1 ok
 v20 committed resource Release -> 0 observed=1 expected=1 ok
 v21 serialize 1.1 root signature observed=1 expected=1 ok

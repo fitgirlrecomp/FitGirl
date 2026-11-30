@@ -6,12 +6,15 @@
 // writes through XG. Both sides use this header, so they cannot disagree.
 //
 // Layout: subresources in D3D order (index = mip + slice * mips; for 3D textures one subresource
-// per mip holding every depth slice), each starting at a multiple of 512 bytes; rows of elements
+// per mip holding every depth slice), each starting at a multiple of 256 bytes (the T# base
+// address unit, rt/rdna_descriptors.hpp); rows of elements
 // (4x4 blocks for BC formats) packed tightly (row pitch = row bytes: a Vulkan buffer-to-image
 // copy takes any row length); depth slices of a 3D mip one after another. It never exceeds the
-// size d3d12_xs reports for the resource (GetResourceAllocationInfo), which pads every dimension
-// (tests/test_texture_layout.cpp; a first version with 256-byte row pitches did exceed it for
-// narrow 3D textures).
+// size d3d12_xs reports for the resource (GetResourceAllocationInfo, rt/resource_size.hpp), which
+// pads the large mips to whole blocks and packs the small ones into one block, the console's
+// mip tail (tests/test_texture_layout.cpp; a first version with 256-byte row pitches did exceed
+// it for narrow 3D textures, and 512-byte subresource offsets did for mip tails of a full
+// block: 64x128 RGBA8 with a full chain, 4 KiB blocks).
 //
 // Pure and freestanding (<stdint.h> and rt/dxgi_formats.hpp only); unit-tested natively.
 #pragma once
@@ -99,7 +102,7 @@ constexpr bool subresource_layout(const TextureShape& t, uint32_t index, Subreso
         SubresourceLayout l{};
         if (!mip_layout(t, i % mips, &l))
             return false;
-        offset = align_up(offset, 512);
+        offset = align_up(offset, 256);
         if (i == index) {
             *out = l;
             out->offset = offset;

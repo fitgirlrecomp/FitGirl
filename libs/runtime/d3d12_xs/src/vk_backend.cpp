@@ -385,6 +385,7 @@ bool create() {
     LOAD(cmd_set_viewport, PFN_vkCmdSetViewport, "vkCmdSetViewport");
     LOAD(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
     LOAD(cmd_set_blend_constants, PFN_vkCmdSetBlendConstants, "vkCmdSetBlendConstants");
+    LOAD(cmd_set_primitive_topology, PFN_vkCmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopology");
     LOAD(cmd_bind_vertex_buffers2, PFN_vkCmdBindVertexBuffers2, "vkCmdBindVertexBuffers2");
     LOAD(cmd_bind_index_buffer, PFN_vkCmdBindIndexBuffer, "vkCmdBindIndexBuffer");
     LOAD(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");

@@ -136,17 +136,63 @@ struct SamplerState {
 };
 // The layer's linear layout of a sampled texture in guest memory; false for a format it lacks.
 inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) {
-    uint32_t dxgi = 0; // VkFormat -> DXGI_FORMAT of the formats describe_texture returns
+    // VkFormat -> a DXGI_FORMAT of the same element size and block (the layout only depends on
+    // those) for the formats describe_texture returns.
+    uint32_t dxgi = 0;
     switch (view.format) {
-    case VK_FORMAT_R8_UNORM: dxgi = 61; break;
-    case VK_FORMAT_R32_SFLOAT: dxgi = 41; break;
-    case VK_FORMAT_R8G8B8A8_UNORM: dxgi = 28; break;
+    case VK_FORMAT_R8_UNORM:
+    case VK_FORMAT_R8_SNORM:
+        dxgi = 61;
+        break;
+    case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8_SNORM:
+    case VK_FORMAT_R16_UNORM:
+    case VK_FORMAT_R16_SNORM:
+    case VK_FORMAT_R16_SFLOAT:
+        dxgi = 56;
+        break;
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        dxgi = 28;
+        break;
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32G32_SFLOAT:
+        dxgi = 10;
+        break;
     case VK_FORMAT_R32G32B32A32_SFLOAT: dxgi = 2; break;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+        dxgi = 71;
+        break;
+    case VK_FORMAT_BC2_UNORM_BLOCK:
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC5_UNORM_BLOCK:
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+    case VK_FORMAT_BC7_UNORM_BLOCK:
+    case VK_FORMAT_BC7_SRGB_BLOCK:
+        dxgi = 98;
+        break;
     default: return false;
     }
     if (view.layers == 0 || view.layers > 0xffff)
         return false;
-    // Subresource i = layer * levels + level (D3D12 order), each at the next 512-byte multiple.
+    // Subresource i = layer * levels + level (D3D12 order), each at the next 256-byte multiple.
     *out = {3 /* TEXTURE2D */, view.width, view.height, static_cast<uint16_t>(view.layers),
             static_cast<uint16_t>(view.levels), dxgi};
     return true;
@@ -161,6 +207,7 @@ struct RdnaDraw {
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures;
     bool rect_list;
+    bool strip;         // triangle strip (dynamic topology of the non-rect pipeline), else a list
     uint32_t gs_params; // rect list: count of vertex outputs (locations 0..n-1), 1..8
     uint32_t cull_mode, front_face; // VkCullModeFlags, VkFrontFace; rect lists are not culled
     BlendState blend;
@@ -305,7 +352,7 @@ void note_present(); // stall sampler: a present happened (crash_diag.cpp)
 uint32_t import_lock_owner(); // hang dump: thread id holding the import lock, 0 = free
 bool fence_value_promised(void* fence, uint64_t value, uint64_t* gpu, uint64_t* now);
 void rdna_trace_dump(const void* presented);
-void srv_census_dump(); // diagnostic: texture SRVs without a T#, by reason / format / dimension // diagnostic: re-read the inputs of the last recorded RDNA draws
+void srv_census_dump(); // diagnostic: texture SRVs by outcome / format / dimension / layout // diagnostic: re-read the inputs of the last recorded RDNA draws
 void resource_watch_protect(void* page); // D3D12XS_RESOURCE_WATCH: diagnostics only
 bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and
@@ -457,6 +504,8 @@ HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void
 // Writes `bytes` at `data` to D3D12XS_SHADER_DUMP as <kind>-<fnv1a64>.bin when that variable is
 // set (derived from the title: outside the repository); returns the hash (pipeline.cpp).
 uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes);
+// Copies guest memory when [va, va + bytes) is committed and readable (rdna_draw.cpp).
+bool read_guest_memory(uint64_t va, void* out, uint64_t bytes);
 
 // Root signatures (rootsig.cpp).
 HRESULT serialize_versioned_root_signature(const void* desc, void** blob, void** error,

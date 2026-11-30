@@ -319,7 +319,8 @@ void dump_shader(const char* kind, const uint8_t* code, uint64_t bytes, uint64_t
     char dir[260];
     // Image readbacks (frame / target PPMs) and traced draws' code also go to D3D12XS_IMAGE_DUMP, so they can be written
     // without dumping every shader (which slows the boot and changes what the title does).
-    const bool image = (kind[0] == 'f' && kind[1] == 'r') || (kind[0] == 't' && (kind[1] == 'a' || kind[1] == 'r'));
+    const bool image = (kind[0] == 'f' && kind[1] == 'r') ||
+                       (kind[0] == 't' && (kind[1] == 'a' || kind[1] == 'r' || kind[1] == 'x'));
     rt::DWORD n = image ? GetEnvironmentVariableA("D3D12XS_IMAGE_DUMP", dir, sizeof dir) : 0;
     if (n == 0)
         n = GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir);
