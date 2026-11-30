@@ -982,6 +982,89 @@ HRESULT speech_set_default_voice(const Object* self, Synthesizer* s) {
     return s != nullptr && s->magic == kSynthesizerMagic ? kOk : kInvalidArg;
 }
 
+// [21] XSpeechSynthesizerCreateStreamFromSsml(synthesizer, const char* ssml, stream*): (our
+// synthesizer, a text, an out pointer) at the call site (boot s14). No voice: the stream is a
+// valid WAVE file with no samples (16 kHz mono 16-bit PCM header, empty data chunk), so the
+// narration is silent. The text is logged (first 120 characters).
+constexpr uint32_t kStreamMagic = 0x4d525453; // "STRM"
+struct SpeechStream {
+    uint32_t magic;
+    uint32_t bytes;
+    uint8_t wave[44];
+};
+HRESULT speech_stream_from_ssml(const Object* self, Synthesizer* s, const char* ssml,
+                                SpeechStream** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 21, "XSpeechSynthesizerCreateStreamFromSsml (no voice: silent)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(s),
+             reinterpret_cast<uint64_t>(ssml));
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    if (s == nullptr || s->magic != kSynthesizerMagic || ssml == nullptr)
+        return kInvalidArg;
+    char shown[121] = {};
+    for (uint32_t i = 0; i < 120 && ssml[i] != 0; ++i)
+        shown[i] = ssml[i] >= 0x20 && ssml[i] < 0x7f ? ssml[i] : '?';
+    rt::Line().str("xgameruntime: speech (silent): \"").str(shown).str("\"").emit();
+    auto* st = static_cast<SpeechStream*>(HeapAlloc(GetProcessHeap(), 0, sizeof(SpeechStream)));
+    if (st == nullptr)
+        return kOutOfMemory;
+    static constexpr uint8_t kWave[44] = {'R', 'I', 'F', 'F', 36, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
+                                          16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0,
+                                          2, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0};
+    st->magic = kStreamMagic;
+    st->bytes = sizeof kWave;
+    for (uint32_t i = 0; i < sizeof kWave; ++i)
+        st->wave[i] = kWave[i];
+    *out = st;
+    return kOk;
+}
+
+// [15] XSpeechSynthesizerGetStreamDataSize(stream, size_t*): (our stream, an out pointer) at the
+// call site (boot s14).
+HRESULT speech_stream_size(const Object* self, const SpeechStream* st, size_t* size) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 15, "XSpeechSynthesizerGetStreamDataSize", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(st), reinterpret_cast<uint64_t>(size));
+    if (size == nullptr)
+        return kPointer;
+    if (st == nullptr || st->magic != kStreamMagic)
+        return kInvalidArg;
+    *size = st->bytes;
+    return kOk;
+}
+
+// [16] XSpeechSynthesizerGetStreamData(stream, size_t size, void* buffer, size_t* used): (our
+// stream, 0x2c = the size [15] gave, a title buffer, ...) at the call site (boot s14).
+HRESULT speech_stream_data(const Object* self, const SpeechStream* st, size_t size, void* buffer,
+                           size_t* used) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 16, "XSpeechSynthesizerGetStreamData", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(st), size, reinterpret_cast<uint64_t>(buffer));
+    if (st == nullptr || st->magic != kStreamMagic)
+        return kInvalidArg;
+    if (buffer == nullptr || size < st->bytes)
+        return static_cast<HRESULT>(0x8007007A); // E_NOT_SUFFICIENT_BUFFER
+    for (uint32_t i = 0; i < st->bytes; ++i)
+        static_cast<uint8_t*>(buffer)[i] = st->wave[i];
+    if (used != nullptr)
+        *used = st->bytes;
+    return kOk;
+}
+
+// [14] XSpeechSynthesizerCloseStreamHandle(stream): one argument at the call site (boot s14).
+HRESULT speech_stream_close(const Object* self, SpeechStream* st) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 14, "XSpeechSynthesizerCloseStreamHandle", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(st));
+    if (st == nullptr || st->magic != kStreamMagic)
+        return kInvalidArg;
+    st->magic = 0;
+    HeapFree(GetProcessHeap(), 0, st);
+    return kOk;
+}
+
 } // namespace
 
 bool is_local_user(const void* user) {
@@ -1026,6 +1109,10 @@ void setup_providers() {
     g_vt_accessibility[8] = reinterpret_cast<void*>(&speech_enumerate_voices);
     g_vt_accessibility[9] = reinterpret_cast<void*>(&speech_create);
     g_vt_accessibility[11] = reinterpret_cast<void*>(&speech_set_default_voice);
+    g_vt_accessibility[21] = reinterpret_cast<void*>(&speech_stream_from_ssml);
+    g_vt_accessibility[15] = reinterpret_cast<void*>(&speech_stream_size);
+    g_vt_accessibility[16] = reinterpret_cast<void*>(&speech_stream_data);
+    g_vt_accessibility[14] = reinterpret_cast<void*>(&speech_stream_close);
 }
 
 // A provider may serve several interfaces (user: the main one and the gamertag one).

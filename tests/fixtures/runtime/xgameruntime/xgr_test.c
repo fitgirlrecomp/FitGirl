@@ -369,6 +369,20 @@ void start(void) {
         typedef int (*default_voice_fn)(object*, void*);
         pass &= ok("a4 SetDefaultVoice on our synthesizer", ((default_voice_fn)acc->vtable[11])(acc, synth) == 0);
         pass &= ok("a4 SetDefaultVoice on a foreign handle is E_INVALIDARG", ((default_voice_fn)acc->vtable[11])(acc, &pass) == (int)0x80070057);
+        typedef int (*ssml_fn)(object*, void*, const char*, void**);
+        typedef int (*ssize_fn)(object*, void*, unsigned long long*);
+        typedef int (*sdata_fn)(object*, void*, unsigned long long, void*, unsigned long long*);
+        typedef int (*sclose_fn)(object*, void*);
+        void* stream = 0;
+        unsigned long long ss = 0, sused = 0;
+        unsigned char wave[64] = {0};
+        pass &= ok("a5 SSML stream: a 44-byte WAVE file with no samples",
+                   ((ssml_fn)acc->vtable[21])(acc, synth, "<speak>hi</speak>", &stream) == 0 && stream &&
+                   ((ssize_fn)acc->vtable[15])(acc, stream, &ss) == 0 && ss == 44 &&
+                   ((sdata_fn)acc->vtable[16])(acc, stream, sizeof wave, wave, &sused) == 0 && sused == 44 &&
+                   wave[0] == 'R' && wave[8] == 'W' && wave[36] == 'd' && wave[40] == 0);
+        pass &= ok("a5 small buffer: E_NOT_SUFFICIENT_BUFFER", ((sdata_fn)acc->vtable[16])(acc, stream, 10, wave, &sused) == (int)0x8007007A);
+        pass &= ok("a5 close the stream", ((sclose_fn)acc->vtable[14])(acc, stream) == 0);
     }
 #ifdef XGR_CALL_SLOT
     put("calling an unimplemented slot\n");
