@@ -183,6 +183,7 @@ struct CensusEntry {
     uint64_t count;
 };
 constexpr const char* kEncoded = "encoded";
+constexpr const char* kEncodedRebased = "encoded, rebased at the first mip / slice";
 constexpr unsigned kCensus = 128;
 constinit CensusEntry g_census[kCensus] = {};
 constinit void* g_census_lock = nullptr;
@@ -316,9 +317,18 @@ void srv_census_dump() {
     for (const CensusEntry& e : g_census) {
         if (e.why == nullptr)
             break;
-        Line().str(e.why == kEncoded ? "d3d12_xs.dll: srv census: T# (linear)" : "d3d12_xs.dll: srv census: no T#")
-            .kv("format", e.format).kv("dim", e.dim).kv("layout", e.layout)
-            .kv("count", e.count).str(" (").str(e.why).str(")").emit();
+        Line()
+            .str(e.why == kEncoded || e.why == kEncodedRebased
+                     ? "d3d12_xs.dll: srv census: T# (linear)"
+                     : "d3d12_xs.dll: srv census: no T#")
+            .kv("format", e.format)
+            .kv("dim", e.dim)
+            .kv("layout", e.layout)
+            .kv("count", e.count)
+            .str(" (")
+            .str(e.why)
+            .str(")")
+            .emit();
     }
     if (g_census_overflow != 0)
         Line().str("d3d12_xs.dll: srv census: other combinations").kv("count", g_census_overflow).emit();
@@ -340,19 +350,44 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
     const uint32_t first_mip = w[4], mips = w[5], first_slice = array ? w[6] : 0,
                    slices = array ? w[7] : 1, plane = array ? w[8] : w[6];
     const uint32_t resource_mips = rd.mip_levels != 0 ? rd.mip_levels : 1;
+    const uint32_t resource_slices = rd.depth_or_array_size != 0 ? rd.depth_or_array_size : 1;
     const uint32_t levels = mips == 0xffffffffu ? resource_mips - (first_mip < resource_mips ? first_mip : 0) : mips;
-    const char* why = (dim != 4 && dim != 5)                 ? "view dimension (Texture2D / 2DArray only)"
-                      : rd.sample_count > 1                  ? "multisampled resource"
-                      : first_mip != 0 || first_slice != 0   ? "most detailed mip / first slice not 0"
-                      : plane != 0                           ? "plane slice not 0"
-                      : levels == 0 || levels > resource_mips ? "mip range"
-                      : slices == 0 || slices > rd.depth_or_array_size ? "array range"
-                      : slot.increment < 32                  ? "descriptor slot smaller than a T#"
-                                                             : nullptr;
+    const char* why =
+        (dim != 4 && dim != 5) ? "view dimension (Texture2D / 2DArray only)"
+        : rd.sample_count > 1  ? "multisampled resource"
+        : plane != 0           ? "plane slice not 0"
+        : first_mip >= resource_mips || levels == 0 || levels > resource_mips - first_mip
+            ? "mip range"
+        : first_slice >= resource_slices || slices == 0 || slices > resource_slices - first_slice
+            ? "array range"
+        : slot.increment < 32 ? "descriptor slot smaller than a T#"
+                              : nullptr;
+    // A view from a later mip / slice is the standalone texture at its first subresource
+    // (rt::rebase_texture_view: exact in the linear layout, or refused).
+    uint64_t base = address;
+    uint32_t width = static_cast<uint32_t>(rd.width), height = rd.height;
+    const bool rebased = why == nullptr && (first_mip != 0 || first_slice != 0);
+    if (rebased) {
+        const rt::TextureShape shape{3,
+                                     rd.width,
+                                     rd.height,
+                                     static_cast<uint16_t>(resource_slices),
+                                     static_cast<uint16_t>(resource_mips),
+                                     rd.format};
+        rt::RebasedView v{};
+        // A render-target / depth resource's contents live in its image, which draws find by the
+        // resource's base address only (resource_rendered_at): such views stay null.
+        if ((rd.flags & 0x3) != 0)
+            why = "most detailed mip / first slice not 0 of a render-target or depth resource";
+        else if (rd.mip_levels == 0 || rd.dimension != 3 ||
+                 !rt::rebase_texture_view(shape, first_mip, levels, first_slice, slices, &v))
+            why = "most detailed mip / first slice not 0 (array view of part of the mip chain)";
+        else
+            base = address + v.offset, width = v.width, height = v.height;
+    }
     uint32_t t[8] = {};
     if (why == nullptr) {
-        const rt::TextureSrv s{address, format, static_cast<uint32_t>(rd.width), rd.height, levels,
-                               slices, array, mapping};
+        const rt::TextureSrv s{base, format, width, height, levels, slices, array, mapping};
         if (!rt::encode_texture_srv(s, t))
             why = "format, address or size outside the T# encoder";
     }
@@ -367,7 +402,7 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
         return;
     }
     __builtin_memcpy(slot.guest, t, sizeof t);
-    srv_census_note(kEncoded, format, dim, rd.layout);
+    srv_census_note(rebased ? kEncodedRebased : kEncoded, format, dim, rd.layout);
     stats::add(stats::kSrvEncoded);
 }
 

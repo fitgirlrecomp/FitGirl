@@ -339,6 +339,49 @@ void start(void) {
                 pass &= ok("v20 integer SRV (not encodable): null T#; neighbour slot kept", z && kept);
                 ((refcount_fn)theap->vtable[2])(theap);
             }
+            /* Views from a later mip / slice: a 64x64 RGBA8 texture with 7 mips and 4 slices. In the
+               layer's linear layout (each subresource at a 512-byte multiple) mip 2 of slice 0 is at
+               20480 and the slice stride is 23552 (computed by hand: 16384, 4096, 1024, 256, 64, 16,
+               4 bytes per mip). Such a view is the standalone texture at its first subresource;
+               an array view of part of the mip chain is refused (null T#). */
+            res_desc mt = {3, 0, 64, 64, 4, 7, 28, 1, 0, 0, 0};
+            object* mr = 0;
+            static unsigned char mv[32 * 4] __attribute__((aligned(64))); /* heap addresses are 64-byte aligned */
+            unsigned mh[8] = {0, 4, 1, 1, (unsigned)(unsigned long long)mv, (unsigned)((unsigned long long)mv >> 32), sizeof mv, 0};
+            object* mheap = 0;
+            if (((committed_fn)dev->vtable[127])(dev, props, 8, &mt, 0, 0, 0, 0, 0, resource_iid, (void**)&mr) == 0 && mr &&
+                ((heap_create_fn)dev->vtable[14])(dev, mh, heap_iid, (void**)&mheap) == 0 && mheap) {
+                const unsigned long long mp = ((gpuva_fn)mr->vtable[11])(mr);
+                for (unsigned i = 0; i < sizeof mv; ++i)
+                    mv[i] = 0xAB;
+                unsigned mip2[10] = {28, 4, 0x1688, 0, 2, 2, 0, 0, 0, 0};                   /* Texture2D, mips 2-3 */
+                unsigned slices[10] = {28, 5, 0x1688, 0, 0, 0xffffffffu, 2, 2, 0, 0};      /* 2DArray, slices 2-3 */
+                unsigned partial[10] = {28, 5, 0x1688, 0, 1, 0xffffffffu, 1, 2, 0, 0};     /* slices 1-2 from mip 1 */
+                typedef void (*srv_fn)(object*, const void*, const void*, unsigned long long);
+                ((srv_fn)dev->vtable[18])(dev, mr, mip2, (unsigned long long)mv);
+                ((srv_fn)dev->vtable[18])(dev, mr, slices, (unsigned long long)mv + 32);
+                ((srv_fn)dev->vtable[18])(dev, mr, partial, (unsigned long long)mv + 64);
+                const unsigned long long a2 = (mp + 20480) >> 8, as = (mp + 2 * 23552) >> 8;
+                const unsigned want2[8] = {(unsigned)a2, (unsigned)((a2 >> 32) & 0xff) | (56u << 20) | (3u << 30),
+                                           (15u >> 2) | (15u << 14) | (1u << 31), 0xfacu | (1u << 16) | (9u << 28), 0, 0, 0, 0};
+                const unsigned wants[8] = {(unsigned)as, (unsigned)((as >> 32) & 0xff) | (56u << 20) | (3u << 30),
+                                           (63u >> 2) | (63u << 14) | (1u << 31), 0xfacu | (6u << 16) | (13u << 28), 1, 0, 0, 0};
+                const unsigned *g2 = (const unsigned*)mv, *gs = (const unsigned*)(mv + 32);
+                int m_ok = 1, s_ok = 1, null_ok = 1;
+                for (unsigned i = 0; i < 8; ++i) {
+                    m_ok &= g2[i] == want2[i];
+                    s_ok &= gs[i] == wants[i];
+                }
+                for (unsigned i = 64; i < 96; ++i)
+                    null_ok &= mv[i] == 0;
+                pass &= ok("v20 SRV from mip 2: T# of the 16x16 texture at mip 2's offset, 2 levels", m_ok);
+                pass &= ok("v20 2DArray SRV from slice 2: T# at slice 2's offset, 2 layers, 7 levels", s_ok);
+                pass &= ok("v20 array SRV of part of the mip chain from slice 1: refused (null T#)", null_ok);
+                ((refcount_fn)mheap->vtable[2])(mheap);
+                ((refcount_fn)mr->vtable[2])(mr);
+            } else {
+                pass &= ok("v20 mipmapped array texture and heap", 0);
+            }
             /* RTV of it into a CPU RTV heap the layer allocates (type 2, increment 128). */
             unsigned rh[8] = {2, 4, 0, 1, 0, 0, 0, 0};
             object* rheap = 0;

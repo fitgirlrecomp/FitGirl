@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "dxgi_formats.hpp"
+#include "texture_layout.hpp"
 
 namespace rt {
 
@@ -216,6 +217,37 @@ inline bool encode_texture_srv(const TextureSrv& v, uint32_t* t) {
         put(d, 128, 13, v.layers - 1); // DEPTH: the last layer
     for (unsigned i = 0; i < 8; ++i)
         t[i] = d[i];
+    return true;
+}
+
+// A view of a 2D texture that starts past mip 0 or slice 0 (MostDetailedMip / FirstArraySlice),
+// encoded as a standalone texture whose mip 0 / layer 0 is the view's first subresource: the
+// decoder takes BASE_LEVEL / BASE_ARRAY 0 only. Exact in the layer's linear layout
+// (rt/texture_layout.hpp), where every subresource starts at a 512-byte multiple from the
+// resource base and its size depends on its own extent only, so a texture of the rebased size
+// lays out the view's subresources at the same relative offsets, when the view is one slice
+// (any mip range) or covers every mip of each of its slices; otherwise (an array view of part of
+// the mip chain: the slice stride would differ) it is refused. `r.mip_levels` must be explicit.
+struct RebasedView {
+    uint64_t offset;        // bytes from the resource base to the view's first subresource
+    uint32_t width, height; // extent of the view's first mip
+};
+constexpr bool rebase_texture_view(const TextureShape& r, uint32_t first_mip, uint32_t levels,
+                                   uint32_t first_slice, uint32_t slices, RebasedView* out) {
+    if (r.dimension != 3 || r.mip_levels == 0 || levels == 0 || slices == 0)
+        return false;
+    const uint32_t mips = r.mip_levels, array = r.depth_or_array_size ? r.depth_or_array_size : 1u;
+    if (first_mip >= mips || levels > mips - first_mip || first_slice >= array ||
+        slices > array - first_slice)
+        return false;
+    if (slices > 1 && (first_mip != 0 || levels != mips))
+        return false;
+    SubresourceLayout at{};
+    if (!subresource_layout(r, first_slice * mips + first_mip, &at))
+        return false;
+    const uint64_t w = r.width >> first_mip;
+    const uint32_t h = r.height >> first_mip;
+    *out = {at.offset, w != 0 ? static_cast<uint32_t>(w) : 1u, h != 0 ? h : 1u};
     return true;
 }
 
