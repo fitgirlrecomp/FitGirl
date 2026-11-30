@@ -412,6 +412,18 @@ void enqueue_read(Queue* q, const Request* r) {
         c.validation = kInvalidArg;
     } else {
         c.read = *r;
+        // Diagnostic: execute() ignores destination_page_offset (its meaning is not verified);
+        // log the first requests that carry one, and every power of two after.
+        if (r->destination_page_offset != 0) {
+            static constinit uint64_t with_offset = 0;
+            const uint64_t k = rt::bump(&with_offset);
+            if (rt::should_log(k, 16))
+                rt::Line().str("XCRDAPI.dll: request with destination_page_offset").kv("n", k)
+                    .kv("page_offset", r->destination_page_offset)
+                    .kv("destination", reinterpret_cast<uint64_t>(r->destination))
+                    .kv("destination_size", r->destination_size).kv("options", r->options)
+                    .kv("offset", r->offset).kv("source_size", r->source_size).emit();
+        }
         if (trace_hit(c.read))
             trace_request("enqueue", c.read, q, kOk);
         if (!q->memory_source && !(r->options & kMemory) && r->source) {
