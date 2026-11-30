@@ -3083,7 +3083,13 @@ uint32_t user_sgpr_reads(std::span<const Inst> program) {
             break;
         case Format::mimg:
             rd(in.srsrc * 4u, 8);
-            rd(in.ssamp * 4u, 4);
+            // The S# only for sampling / gathers: image_load / image_store / image_atomic_* have
+            // no sampler (their SSAMP field is 0, which would read as s[0:3]).
+            if (in.name != nullptr && (std::string_view(in.name).find("sample") != std::string_view::npos ||
+                                       std::string_view(in.name).find("gather") != std::string_view::npos))
+                rd(in.ssamp * 4u, 4);
+            break;
+        case Format::ds: // LDS: VGPR addresses and data (M0 is not tracked); no SGPR operand
             break;
         case Format::global:
         case Format::flat:

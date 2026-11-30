@@ -560,6 +560,26 @@ TEST_CASE("rdna translate: user SGPRs read before written (root-argument checks 
     CHECK(user_sgpr_reads(*used) == (1u << 9));
 }
 
+TEST_CASE("rdna translate: image_load / image_store and ds_* read no sampler or s0 (title compute 311b9e5f)") {
+    using shader::rdna::user_sgpr_reads;
+    // The shape of the title's dispatched 311b9e5f / 69d96b2f: s5 is the table pointer; the T#s
+    // come from it; image_load / image_store have SSAMP 0 (no sampler), ds_* no SGPR operand.
+    auto st = program("s_mov_b32 s10, s5\ns_mov_b32 s11, 0\ns_load_dwordx8 s[16:23], s[10:11], 0x20\n"
+                      "s_waitcnt lgkmcnt(0)\nds_write_b32 v1, v2\n"
+                      "image_load v[8:9], v[0:1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D\n"
+                      "image_store v[8:11], v[2:4], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D\ns_endpgm\n");
+    // Control: a sample reads its S# (here s[0:3], user SGPRs).
+    auto sample = program("s_mov_b32 s10, s5\ns_mov_b32 s11, 0\ns_load_dwordx8 s[16:23], s[10:11], 0x20\n"
+                          "s_waitcnt lgkmcnt(0)\n"
+                          "image_sample v[8:11], v[0:1], s[16:23], s[0:3] dmask:0xf dim:SQ_RSRC_IMG_2D\ns_endpgm\n");
+    if (!st || !sample) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*st) == (1u << 5));
+    CHECK(user_sgpr_reads(*sample) == ((1u << 5) | 0xfu));
+}
+
 TEST_CASE("rdna translate: an attribute read flat and interpolated uses a flat copy at 16 + n") {
     // The shape of the title's f39fabe063eda276 (boot s14): attr1.x interpolated, attr1.y flat.
     auto ps = program("s_mov_b32 m0, s12\n"
