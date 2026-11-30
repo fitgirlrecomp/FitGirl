@@ -447,6 +447,50 @@ void start(void) {
     int shown = present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center);
     pass &= ok("rendered geometry presents with verified swapchain pixel",
                shown == 0 && center == expected(16, 16));
+
+    /* Persistent presenter (presentation.cpp): many presents into one window reuse one
+     * swapchain and every frame shows its own contents; a resize and a new window each rebuild
+     * it once. out = {presents, swapchains created, sample frame, sample}. */
+    typedef void (*info_fn)(unsigned long long*);
+    typedef BOOL (*pos_fn)(void*, void*, int, int, int, int, unsigned);
+    info_fn info = (info_fn)GetProcAddress(dll, "XRuntimePresentInfo");
+    pos_fn set_pos = user ? (pos_fn)GetProcAddress(user, "SetWindowPos") : 0;
+    if (!info || !set_pos)
+        finish(0, 0);
+    unsigned long long before[4] = {0}, after[4] = {0};
+    info(before);
+    int frames_ok = 1;
+    for (unsigned f = 0; f < 60; ++f) {
+        const unsigned color = 0xff000000u | (f * 0x040301u + 0x102030u);
+        for (unsigned i = 0; i < 32 * 32; ++i)
+            pixels[16 + i] = color;
+        center = 0;
+        frames_ok &= present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center) == 0 &&
+                     center == color;
+    }
+    info(after);
+    pass &= ok("60 presents each show their own frame", frames_ok);
+    pass &= ok("60 presents into one window reuse its swapchain",
+               after[0] == before[0] + 60 && after[1] == before[1]);
+    set_pos(hwnd, 0, 80, 80, 200, 150, 0x0004 /* SWP_NOZORDER */);
+    for (unsigned i = 0; i < 32 * 32; ++i)
+        pixels[16 + i] = 0xff4080c0u;
+    center = 0;
+    shown = present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center);
+    info(after);
+    pass &= ok("resized window presents the frame", shown == 0 && center == 0xff4080c0u);
+    pass &= ok("resized window rebuilds the swapchain once", after[1] == before[1] + 1);
+    destroy(hwnd);
+    hwnd = window(0, L"STATIC", L"Second window", 0x10cf0000, 120, 120, 160, 120, 0, 0, 0, 0);
+    if (!hwnd)
+        finish(0, 0);
+    for (unsigned i = 0; i < 32 * 32; ++i)
+        pixels[16 + i] = 0xff20e040u;
+    center = 0;
+    shown = present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center);
+    info(after);
+    pass &= ok("a new window gets its own swapchain and shows the frame",
+               shown == 0 && center == 0xff20e040u && after[1] == before[1] + 2);
     destroy(hwnd);
     CloseHandle(ev);
     drop(read);

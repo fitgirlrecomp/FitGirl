@@ -167,28 +167,33 @@ void write_null_view(const ViewCall& v, const void* desc, const HeapSlot& slot) 
     stats::add(stats::kViewsNull);
 }
 
-// Census of the texture SRVs left without a T#, by (reason, format, view dimension): printed with
-// the periodic frame stats (srv_census_dump), so encoder work follows what the title creates.
+// Census of the texture SRVs, by (outcome, format, view dimension, resource layout): printed with
+// the periodic frame stats (srv_census_dump) and every D3D12XS_CENSUS_EVERY presents, so encoder
+// work follows what the title creates. The outcome is the reason a T# was not encoded, or
+// kEncoded. The layout is the resource desc's Layout (console values 0x100 + an AMD swizzle mode:
+// ASSUMED, xg.cpp); encoded T#s are linear (SW_MODE 0) whatever it says, so the census shows how
+// many encoded views may describe tiled memory as linear.
 struct CensusEntry {
     const char* why; // a string literal of encode_srv_bytes: compared by address
-    uint32_t format, dim;
+    uint32_t format, dim, layout;
     uint64_t count;
 };
-constexpr unsigned kCensus = 64;
+constexpr const char* kEncoded = "encoded";
+constexpr unsigned kCensus = 128;
 constinit CensusEntry g_census[kCensus] = {};
 constinit void* g_census_lock = nullptr;
 constinit uint64_t g_census_overflow = 0;
 
-void srv_census_note(const char* why, uint32_t format, uint32_t dim) {
+void srv_census_note(const char* why, uint32_t format, uint32_t dim, uint32_t layout) {
     AcquireSRWLockExclusive(&g_census_lock);
     bool done = false;
     for (CensusEntry& e : g_census) {
         if (e.why == nullptr) {
-            e = CensusEntry{why, format, dim, 1};
+            e = CensusEntry{why, format, dim, layout, 1};
             done = true;
             break;
         }
-        if (e.why == why && e.format == format && e.dim == dim) {
+        if (e.why == why && e.format == format && e.dim == dim && e.layout == layout) {
             ++e.count;
             done = true;
             break;
@@ -206,7 +211,8 @@ void srv_census_dump() {
     for (const CensusEntry& e : g_census) {
         if (e.why == nullptr)
             break;
-        Line().str("d3d12_xs.dll: srv census: no T#").kv("format", e.format).kv("dim", e.dim)
+        Line().str(e.why == kEncoded ? "d3d12_xs.dll: srv census: T# (linear)" : "d3d12_xs.dll: srv census: no T#")
+            .kv("format", e.format).kv("dim", e.dim).kv("layout", e.layout)
             .kv("count", e.count).str(" (").str(e.why).str(")").emit();
     }
     if (g_census_overflow != 0)
@@ -248,7 +254,7 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
     if (why != nullptr) {
         static constinit uint64_t refused = 0;
         stats::add(stats::kSrvNotEncoded);
-        srv_census_note(why, format, dim);
+        srv_census_note(why, format, dim, rd.layout);
         if (rt::should_log(rt::bump(&refused), 16))
             Line().str("d3d12_xs.dll: CreateShaderResourceView: T# NOT encoded (null descriptor left): ")
                 .str(why).kv("format", format).kv("dim", dim).kv("width", rd.width).kv("height", rd.height)
@@ -256,7 +262,16 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
         return;
     }
     __builtin_memcpy(slot.guest, t, sizeof t);
+    srv_census_note(kEncoded, format, dim, rd.layout);
     stats::add(stats::kSrvEncoded);
+}
+
+// A texture SRV of a 1D or 3D resource: no encoder, the bytes stay zero (a null T#).
+void note_unencoded_texture(const uint8_t* desc, const ResourceDesc& rd) {
+    uint32_t w[2] = {};
+    __builtin_memcpy(w, desc, sizeof w);
+    stats::add(stats::kSrvNotEncoded);
+    srv_census_note("resource dimension (1D / 3D: no T# encoder)", w[0], w[1], rd.layout);
 }
 
 // The guest bytes of a buffer SRV / UAV: its RDNA2 V# (structured and raw views; typed ones stay
@@ -318,6 +333,8 @@ void write_resource_view(const ViewCall& v, const void* resource, const void* de
         slot.guest[i] = 0;
     if (v.type == ViewType::srv && wants == 3)
         encode_srv_bytes(static_cast<const uint8_t*>(desc), address, rd, slot);
+    else if (v.type == ViewType::srv && wants != 1)
+        note_unencoded_texture(static_cast<const uint8_t*>(desc), rd);
     if (wants == 1 && (v.type == ViewType::srv || v.type == ViewType::uav))
         encode_buffer_bytes(v, static_cast<const uint8_t*>(desc), address, slot);
     CanonicalDescriptor* c = slot.canonical;
@@ -502,6 +519,8 @@ void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t de
         encode_buffer_bytes(kSrv, v, address, slot);
     else if (rd->dimension == 3)
         encode_srv_bytes(v, address, *rd, slot);
+    else
+        note_unencoded_texture(v, *rd);
     CanonicalDescriptor* c = slot.canonical;
     *c = CanonicalDescriptor{};
     c->kind = DescriptorKind::srv_at_address;

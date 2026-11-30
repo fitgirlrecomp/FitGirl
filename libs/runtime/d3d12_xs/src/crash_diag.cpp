@@ -179,6 +179,7 @@ long handler(void* pointers) {
                 .kv("thread", tid).emit();
         }
         dump_threads();
+        srv_census_dump(); // a run ended by the watchdog still reports what it created
     }
     Line().str("d3d12_xs.dll: crash-diag access violation")
         .kv("rip", reg(0xf8)).kv("kind", info[0]).kv("address", info[1]).emit();
