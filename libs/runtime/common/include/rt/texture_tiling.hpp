@@ -11,8 +11,15 @@
 // implementation. Here (HYPOTHESIS, not the console's AMD rule): a mip is packed when it is
 // smaller than one tile in any dimension, and from the first such mip on every mip is packed;
 // the packed mips of one array slice take ceil(their linear bytes / 64 KiB) tiles (at least 1).
-// Tile order: array slice by slice; in a slice, the standard mips in order, then the packed
-// tiles. A packed subresource's tiling is {0, 0, 0, D3D12_PACKED_TILE}.
+// Tile order: array slice by slice; in a slice the packed tiles first, then the standard mips
+// from the smallest to mip 0 (the console's AMD order: mip 0 last). Evidence: the title's ttdb
+// packs store a texture level by level in the order of the start tiles it gets here (exe+0x1403441f0
+// keeps start tile 0 for the packed mips), and their compressed chunks line up with this order
+// only: ttdb_graphics record 381 (512x512x32 BC7) holds the packed mips of the 32 slices, then mip
+// 1, then mip 0; with mip 0 first the title read mip 1 inside mip 0's chunks and its read planner
+// stopped (int3 exe+0x144ffd879, boot 20261130T160144Z-v1). tools/ttdb-resource-sizes checks
+// every level-streamed texture of the packs. A packed subresource's tiling is
+// {0, 0, 0, D3D12_PACKED_TILE}.
 #pragma once
 
 #include <stdint.h>
@@ -116,8 +123,7 @@ constexpr bool resource_tiling(const TextureShape& t, ResourceTiling* out) {
         return false;
     r.total_tiles = static_cast<uint32_t>(total);
     r.packed = PackedMipInfo{static_cast<uint8_t>(r.standard_mips),
-                             static_cast<uint8_t>(r.mips - r.standard_mips), packed_tiles,
-                             packed_tiles != 0 ? standard_tiles : 0};
+                             static_cast<uint8_t>(r.mips - r.standard_mips), packed_tiles, 0};
     *out = r;
     return true;
 }
@@ -133,8 +139,9 @@ constexpr bool subresource_tiling(const TextureShape& t, const ResourceTiling& r
         *out = {0, 0, 0, kPackedTile};
         return true;
     }
-    uint32_t start = slice * r.tiles_per_slice;
-    for (uint32_t m = 0; m <= mip; ++m) {
+    // After the slice's packed tiles and the standard mips smaller than this one.
+    uint32_t start = slice * r.tiles_per_slice + r.packed.tiles_for_packed_mips;
+    for (uint32_t m = r.standard_mips; m-- > mip;) {
         const uint32_t w = mip_dim(t.width, m), h = t.dimension == 2 ? 1u : mip_dim(t.height, m),
                        d = t.dimension == 4 ? mip_dim(t.depth_or_array_size, m) : 1u;
         const uint32_t tw = div_up(w, r.shape.width), th = div_up(h, r.shape.height),

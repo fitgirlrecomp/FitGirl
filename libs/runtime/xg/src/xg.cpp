@@ -25,7 +25,9 @@
 // UINT* numSubresourceTilings (in: 16), UINT firstSubresourceTiling (0),
 // D3D12_SUBRESOURCE_TILING*); the title reads the packed-mip counts and every tiling entry.
 // Answered with the public D3D12 rules (rt/texture_tiling.hpp: 64 KiB tiles, standard shapes;
-// which mips are packed is implementation-defined, so that part is a hypothesis). LIMITATION:
+// which mips are packed is implementation-defined, so that part is a hypothesis) in the console's
+// tile order, smallest mips first: the title builds its streaming level table from the start tiles
+// (exe+0x1403441f0) and reads its packs with it (tools/ttdb-resource-sizes). LIMITATION:
 // this layer stores textures linearly, so a tile index is not a rectangle of that memory: a
 // tiled texture's contents placed by tile cannot be sampled correctly yet.
 // Other methods are diagnostic slots.
