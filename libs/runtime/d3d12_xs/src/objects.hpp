@@ -206,6 +206,7 @@ struct FinalStages {
     const uint32_t *vs, *ps;
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
+    uint32_t vs_user_reads, ps_user_reads; // user SGPRs each stage reads before writing (mask)
     const TextureRef* ps_texture_refs; // ps_textures entries
     const ExprNode* ps_nodes;
     uint32_t ps_node_count;

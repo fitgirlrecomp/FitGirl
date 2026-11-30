@@ -96,6 +96,7 @@ struct XshRdnaResult {
     const TextureRef* textures;
     uint32_t node_count;
     const ExprNode* nodes;
+    uint32_t user_sgpr_reads; // xshader ABI 11
 };
 struct Xshader {
     uint32_t (*evaluate)(const ExprNode*, uint32_t, const int32_t*, uint32_t, const uint32_t*,
@@ -148,7 +149,7 @@ const Xshader* xshader() {
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? (api.abi_version() >= 10 && api.translate_rdna != nullptr
+            .str(ok ? (api.abi_version() >= 11 && api.translate_rdna != nullptr
                           ? "xshader.dll (ABI 9, RDNA2 stages available) loaded"
                           : "xshader.dll (ABI 2) loaded")
                     : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
@@ -563,6 +564,7 @@ struct RdnaStage {
     uint32_t* words;
     uint64_t word_count;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words;
+    uint32_t user_sgpr_reads;
     uint32_t texture_count;
     TextureRef textures[kMaxTextures];
     ExprNode* nodes; // HeapAlloc'd
@@ -624,7 +626,7 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         return s.state == 1;
     }
     const Xshader* x = xshader();
-    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 10 || k >= p->stages) {
+    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 11 || k >= p->stages) {
         s.state = 2;
         return false;
     }
@@ -665,6 +667,7 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         s.depth = r->depth;
         s.kills = r->kills;
         s.push_words = r->push_words;
+        s.user_sgpr_reads = r->user_sgpr_reads;
         s.texture_count = r->texture_count;
         if (r->texture_count > kMaxTextures || r->node_count > 4096) {
             s.texture_count = kMaxTextures + 1; // refused at draw time
@@ -1134,6 +1137,8 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->ps_node_count = b->stage[0].node_count;
     out->ps_smooth = b->stage[0].smooth;
     out->ps_flat = b->stage[0].flat;
+    out->ps_user_reads = b->stage[0].user_sgpr_reads;
+    out->vs_user_reads = b->stage[1].user_sgpr_reads;
     out->vs = b->stage[1].words;
     out->vs_bytes = b->stage[1].word_count * 4;
     out->vs_params = b->stage[1].params;

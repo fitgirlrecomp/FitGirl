@@ -418,6 +418,22 @@ void start(void) {
         pass &= check("control: with the V# the color is not zero", px[6] != 0 && !near_(px[6], 0xff00ff00), 1);
     }
 
+    /* User SGPRs: a pixel shader that also reads s11 (no root argument of this path lands there)
+     * is refused; the same inputs drew with rdna_draw_ps above. */
+    {
+        d[5] = (unsigned long long)rdna_sgpr_ps;
+        d[6] = sizeof rdna_sgpr_ps;
+        object *isa_g = 0, *gp = 0;
+        pass &= check("pipeline reading s11", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa_g) == 0 && isa_g &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_g, 1, state, final_iid, (void**)&gp) == 0 && gp, 1);
+        job g = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
+        pass &= check("s11 reader: list executes", gp && run(&g, gp), 1);
+        probe(rt, xy, 8, px);
+        pass &= check("s11 reader: draw refused (the clear stays)", near_(px[6], 0xff00ff00), 1);
+        pass &= check("control: the same draw with rdna_draw_ps is not the clear", run(&g, fin) && probe(rt, xy, 8, px) == 0 &&
+                      !near_(px[6], 0xff00ff00), 1);
+    }
+
     /* Textures. A second pipeline with the textured pixel shader; a 4x4 linear RGBA8 texture in
      * fixture memory; T# at table byte 0x20, S# at 0x40. Vertex colors give the coordinates. */
     d[5] = (unsigned long long)rdna_tex_ps;

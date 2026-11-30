@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 10u /* 10: xsh_sampler_state.max_anisotropy; 9: 2D array textures (xsh_rdna_texture.arrayed, xsh_texture_view.layers / arrayed); 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
+#define XSH_ABI_VERSION 11u /* 11: xsh_rdna_result.user_sgpr_reads; 10: xsh_sampler_state.max_anisotropy; 9: 2D array textures (xsh_rdna_texture.arrayed, xsh_texture_view.layers / arrayed); 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -132,6 +132,7 @@ typedef struct xsh_rdna_result {
     const xsh_rdna_texture* textures;
     uint32_t node_count;
     const xsh_rdna_node* nodes;
+    uint32_t user_sgpr_reads; /* ABI 11: user SGPRs s0..s31 read before written (mask) */
 } xsh_rdna_result;
 
 XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,

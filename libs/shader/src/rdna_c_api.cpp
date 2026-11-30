@@ -154,6 +154,7 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                     o->result.depth = io.depth;
                     o->result.kills = io.kills;
                     o->result.push_words = io.push_words;
+                    o->result.user_sgpr_reads = io.user_sgpr_reads;
                     for (const auto& t : io.textures) {
                         xsh_rdna_texture x{};
                         std::memcpy(x.image, t.image, sizeof x.image);
