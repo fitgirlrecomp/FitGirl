@@ -1325,6 +1325,15 @@ HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void*
     return kOk;
 }
 
+// Diagnostics: the code hash of stage k when `pso` is an ISA pipeline (0 otherwise).
+uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k) {
+    const auto* p = static_cast<const IsaPipeline*>(pso);
+    if (p == nullptr || p->header.magic != rt::com::kObjectMagic || p->header.vtable != g_vt_isa_pipeline ||
+        k >= p->stages)
+        return 0;
+    return p->code_hash[k];
+}
+
 } // namespace d3d
 
 // Layer-owned bridge: attaches a public D3D12_DEPTH_STENCIL_DESC to a final graphics pipeline. The

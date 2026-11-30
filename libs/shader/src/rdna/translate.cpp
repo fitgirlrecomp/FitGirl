@@ -750,6 +750,11 @@ private:
             r = select(F, op2(B, OpFOrdLessThan, x, c(0)), qnan, r);
             r = select(F, op2(B, OpFOrdEqual, x, c(0x7f800000)), x, r);
             r = select(F, is_zero, x, r); // keeps -0
+        } else if (n == "v_rsq_f32") {
+            r = glsl(F, 32 /* InverseSqrt */, {x});
+            r = select(F, op2(B, OpFOrdLessThan, x, c(0)), qnan, r);
+            r = select(F, op2(B, OpFOrdEqual, x, c(0x7f800000)), c(0), r);
+            r = select(F, is_zero, with_sign(0x7f800000), r); // 1 / sqrt(-0) = -inf
         } else if (n == "v_exp_f32") {
             r = glsl(F, 29 /* Exp2 */, {x});
             r = select(F, op2(B, OpFOrdGreaterThanEqual, x, c(0x43000000)), c(0x7f800000), r); // 128
@@ -1133,6 +1138,10 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
                 const bool neg = in.src[0] >= 193 && in.src[0] <= 208;
                 swrite(static_cast<uint16_t>(in.dst + 1), m_.u32(neg ? 0xffffffffu : 0));
             }
+            return {};
+        }
+        if (n == "s_brev_b32") { // SCC unchanged
+            swrite(in.dst, op1(T, 204 /* OpBitReverse */, a));
             return {};
         }
         if (n == "s_not_b32") {
@@ -2221,7 +2230,7 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         r = fres(glsl(F, kGlslFma, {fx(), m_.f32(in.literal), fy()}));
     else if (n == "v_fmaak_f32") // D = S0 * S1 + K
         r = fres(glsl(F, kGlslFma, {fx(), fy(), m_.f32(in.literal)}));
-    else if (n == "v_rcp_f32" || n == "v_sqrt_f32" || n == "v_exp_f32" || n == "v_log_f32" ||
+    else if (n == "v_rcp_f32" || n == "v_sqrt_f32" || n == "v_rsq_f32" || n == "v_exp_f32" || n == "v_log_f32" ||
              n == "v_fract_f32" || n == "v_sin_f32" || n == "v_cos_f32")
         r = fres(transcendental(n, fx()));
     else if (n == "v_max3_f32")
