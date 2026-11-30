@@ -251,7 +251,14 @@ void start(void) {
         pass &= ok("v19 buffer: 128 KiB, 64 KiB aligned", info[0] == 131072 && info[1] == 65536);
         res_desc t = {3, 4096, 256, 256, 1, 1, 28, 1, 0, 0, 0};
         ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
-        pass &= ok("v19 256x256 RGBA8: 256 KiB, 64 KiB aligned", info[0] == 262144 && info[1] == 65536);
+        pass &= ok("v19 256x256 RGBA8 asked with Alignment 4096 (small resource): 256 KiB, 4 KiB aligned", info[0] == 262144 && info[1] == 4096);
+        t.align = 0;
+        ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
+        pass &= ok("v19 the same with Alignment 0: 64 KiB aligned", info[0] == 262144 && info[1] == 65536);
+        t.align = 4096;
+        t.flags = 1; /* ALLOW_RENDER_TARGET */
+        ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
+        pass &= ok("v19 a render target asking for 4096 still gets 64 KiB", info[1] == 65536);
         res_desc bad = {3, 0, 0, 256, 1, 1, 28, 1, 0, 0, 0};
         ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &bad);
         pass &= ok("v19 invalid desc: SizeInBytes = UINT64_MAX", info[0] == ~0ull);
