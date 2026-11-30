@@ -215,6 +215,7 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
                                             // title's watchdog (rdna_draw.cpp, target dumps)
             stats::print_summary(); // runs ended by a timeout never reach the detach summary
             rdna_trace_dump(plane != nullptr ? reinterpret_cast<const void*>(plane[0]) : nullptr);
+            srv_census_dump();
         }
     }
     note_present();

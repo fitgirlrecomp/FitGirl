@@ -16,6 +16,11 @@ typedef struct { const char* name; const char* display; unsigned blobs; unsigned
 static int g_containers;
 static container_info g_container;
 static unsigned char on_container(const container_info* info, void* ctx) { (void)ctx; ++g_containers; g_container = *info; return 1; }
+typedef struct { const char* name; unsigned size; } gs_blob_info;
+typedef struct { const char* name; unsigned size; unsigned char* data; } gs_blob;
+static int g_blobs;
+static unsigned g_blob_size;
+static unsigned char on_blob(const gs_blob_info* info, void* ctx) { (void)ctx; ++g_blobs; g_blob_size = info->size; return 1; }
 
 typedef unsigned long long u64;
 typedef int (*init2_fn)(u64, u64, u64, const void*);
@@ -307,6 +312,72 @@ void start(void) {
                                wrote == 10 && info(gs, save, "Slot1", (void*)7, on_container) == 0 && g_containers == 1 &&
                                g_container.blobs == 1 && g_container.size == 10 && streq(g_container.name, "Slot1") && !g_container.needs_sync);
                     pass &= ok("s4 null callback: E_INVALIDARG", info(gs, save, "Slot1", 0, 0) == (int)0x80070057);
+                    /* s5: the write / read path through the title's slots 14..29. */
+                    typedef int (*gs_enum_fn)(object*, void*, void*, unsigned char (*)(const container_info*, void*));
+                    typedef int (*gs_create_fn)(object*, void*, const char*, void**);
+                    typedef void (*gs_close1_fn)(object*, void*);
+                    typedef int (*gs_update_fn)(object*, void*, const char*, void**);
+                    typedef int (*gs_write_fn)(object*, void*, const char*, const void*, unsigned long long);
+                    typedef int (*gs_delete_fn)(object*, void*, const char*);
+                    typedef int (*gs_submit_fn)(object*, void*);
+                    typedef int (*gs_submit_async_fn)(object*, void*, async_block*);
+                    typedef int (*gs_submit_result_fn)(object*, async_block*);
+                    typedef int (*gs_blobs_fn)(object*, void*, const char*, void*, unsigned char (*)(const gs_blob_info*, void*));
+                    typedef int (*gs_enum_blobs_fn)(object*, void*, void*, unsigned char (*)(const gs_blob_info*, void*));
+                    typedef int (*gs_read_fn)(object*, void*, const char**, unsigned*, unsigned long long, gs_blob*);
+                    typedef int (*gs_read_async_fn)(object*, void*, const char**, unsigned, async_block*);
+                    typedef int (*gs_read_result_fn)(object*, async_block*, unsigned long long, gs_blob*, unsigned*);
+                    void* c = 0;
+                    void* u = 0;
+                    g_containers = 0;
+                    pass &= ok("s5 enumerate containers: Slot1 among them",
+                               ((gs_enum_fn)gs->vtable[14])(gs, save, 0, on_container) == 0 && g_containers >= 1);
+                    pass &= ok("s5 create container and update",
+                               ((gs_create_fn)gs->vtable[16])(gs, save, "Slot2", &c) == 0 && c != 0 &&
+                               ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 && u != 0);
+                    pass &= ok("s5 blob write queued",
+                               ((gs_write_fn)gs->vtable[25])(gs, u, "profile", "hello", 5) == 0);
+                    pass &= ok("s5 submit writes the container folder and blob", ((gs_submit_fn)gs->vtable[27])(gs, u) == 0);
+                    ((gs_close1_fn)gs->vtable[24])(gs, u);
+                    g_blobs = 0;
+                    pass &= ok("s5 the blob is enumerated with its size",
+                               ((gs_blobs_fn)gs->vtable[19])(gs, c, "prof", 0, on_blob) == 0 && g_blobs == 1 && g_blob_size == 5);
+                    {
+                        static unsigned long long buf[16];
+                        const char* names[1] = {"profile"};
+                        unsigned count = 1;
+                        gs_blob* b = (gs_blob*)buf;
+                        pass &= ok("s5 sync read returns the data",
+                                   ((gs_read_fn)gs->vtable[20])(gs, c, names, &count, sizeof buf, b) == 0 &&
+                                   b[0].size == 5 && b[0].data[0] == 'h' && b[0].data[4] == 'o' && streq(b[0].name, "profile"));
+                        const char* missing[1] = {"nothere"};
+                        pass &= ok("s5 reading a missing blob: E_GS_BLOB_NOT_FOUND (negative control)",
+                                   ((gs_read_fn)gs->vtable[20])(gs, c, missing, &count, sizeof buf, b) == (int)0x80830008);
+                        async_block rb = {uq, 0, 0, {0}};
+                        unsigned long long need = 0;
+                        unsigned got = 0;
+                        pass &= ok("s5 async read: begun, then done after dispatch",
+                                   ((gs_read_async_fn)gs->vtable[21])(gs, c, names, 1, &rb) == 0 &&
+                                   ((dispatch_fn)tq->vtable[16])(tq, uq, 0, 0) && ((get_status_fn)tq->vtable[3])(tq, &rb, 0) == 0 &&
+                                   ((get_result_size_fn)tq->vtable[4])(tq, &rb, &need) == 0 && need > 0 && need <= sizeof buf);
+                        pass &= ok("s5 async result: one blob with the data",
+                                   ((gs_read_result_fn)gs->vtable[22])(gs, &rb, need, b, &got) == 0 && got == 1 &&
+                                   b[0].size == 5 && b[0].data[0] == 'h');
+                    }
+                    pass &= ok("s5 async delete submit",
+                               ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 &&
+                               ((gs_delete_fn)gs->vtable[26])(gs, u, "profile") == 0);
+                    {
+                        async_block db = {uq, 0, 0, {0}};
+                        pass &= ok("s5 delete applied after dispatch",
+                                   ((gs_submit_async_fn)gs->vtable[28])(gs, u, &db) == 0 &&
+                                   ((dispatch_fn)tq->vtable[16])(tq, uq, 0, 0) &&
+                                   ((gs_submit_result_fn)gs->vtable[29])(gs, &db) == 0);
+                    }
+                    ((gs_close1_fn)gs->vtable[24])(gs, u);
+                    g_blobs = 0;
+                    pass &= ok("s5 no blob left", ((gs_enum_blobs_fn)gs->vtable[18])(gs, c, 0, on_blob) == 0 && g_blobs == 0);
+                    ((gs_close1_fn)gs->vtable[17])(gs, c);
                     ((gs_close_fn)gs->vtable[6])(gs, save);
                 }
             }

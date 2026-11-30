@@ -48,6 +48,11 @@
 #include "stats.hpp"
 #include <rt/rdna_descriptors.hpp>
 
+extern "C" {
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+}
+
 namespace d3d {
 namespace {
 
@@ -162,6 +167,55 @@ void write_null_view(const ViewCall& v, const void* desc, const HeapSlot& slot) 
     stats::add(stats::kViewsNull);
 }
 
+// Census of the texture SRVs left without a T#, by (reason, format, view dimension): printed with
+// the periodic frame stats (srv_census_dump), so encoder work follows what the title creates.
+struct CensusEntry {
+    const char* why; // a string literal of encode_srv_bytes: compared by address
+    uint32_t format, dim;
+    uint64_t count;
+};
+constexpr unsigned kCensus = 64;
+constinit CensusEntry g_census[kCensus] = {};
+constinit void* g_census_lock = nullptr;
+constinit uint64_t g_census_overflow = 0;
+
+void srv_census_note(const char* why, uint32_t format, uint32_t dim) {
+    AcquireSRWLockExclusive(&g_census_lock);
+    bool done = false;
+    for (CensusEntry& e : g_census) {
+        if (e.why == nullptr) {
+            e = CensusEntry{why, format, dim, 1};
+            done = true;
+            break;
+        }
+        if (e.why == why && e.format == format && e.dim == dim) {
+            ++e.count;
+            done = true;
+            break;
+        }
+    }
+    if (!done)
+        ++g_census_overflow;
+    ReleaseSRWLockExclusive(&g_census_lock);
+}
+
+} // namespace
+
+void srv_census_dump() {
+    AcquireSRWLockExclusive(&g_census_lock);
+    for (const CensusEntry& e : g_census) {
+        if (e.why == nullptr)
+            break;
+        Line().str("d3d12_xs.dll: srv census: no T#").kv("format", e.format).kv("dim", e.dim)
+            .kv("count", e.count).str(" (").str(e.why).str(")").emit();
+    }
+    if (g_census_overflow != 0)
+        Line().str("d3d12_xs.dll: srv census: other combinations").kv("count", g_census_overflow).emit();
+    ReleaseSRWLockExclusive(&g_census_lock);
+}
+
+namespace {
+
 // The guest bytes of a texture SRV: the RDNA2 T# the console GPU would read (rt/rdna_descriptors.hpp)
 // when the view is in the encoder's subset; otherwise they stay zero (a null T#), counted and
 // logged with what was not encodable.
@@ -194,6 +248,7 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
     if (why != nullptr) {
         static constinit uint64_t refused = 0;
         stats::add(stats::kSrvNotEncoded);
+        srv_census_note(why, format, dim);
         if (rt::should_log(rt::bump(&refused), 16))
             Line().str("d3d12_xs.dll: CreateShaderResourceView: T# NOT encoded (null descriptor left): ")
                 .str(why).kv("format", format).kv("dim", dim).kv("width", rd.width).kv("height", rd.height)
