@@ -18,12 +18,32 @@
 // from a page other than its first (exe+0x144ffd868) or only in part (exe+0x144ffd879). This
 // tool computes the size this layer answers (rt::resource_bound_bytes, the code d3d12_xs uses)
 // for every resource record without level info and runs the planner's checks on the pack's
-// chunk table. Exit: 0 no read would stop, 1 some would, 2 usage or a pack not understood.
+// chunk table.
+//
+// Level layout (second check): for a texture streamed by level the title builds its level table
+// from XG GetResourceTiling (exe+0x1403441f0, computer slot 10): per mip of slice 0 the start tile
+// and size in tiles; the packed mips keep start tile 0 (the table is zeroed and only their tile
+// count is stored). The streamer (exe+0x1443c4850) then reads level L of slice s from pack page
+// base + (start(L) * slices + s * tiles(L)) * 16, tiles(L) * 64 KiB (offset exe+0x144ed31e0,
+// loop exe+0x1443c4af2): the pack is stored level by level in the order of the start tiles. The
+// levels: the descriptor's streamed mips (bits 32..34: mips 0 .. n-1) one by one, and all other
+// mips (bits 28..31, the packed ones included) as one base level from tile 0 (2048x2048 BC7 with
+// 3 streamed mips: chunks of 2, 4, 16 and 64 tiles: packed mips + mip 3, mip 2, mip 1, mip 0). Boot
+// 20261130T160144Z-v1 stopped on ttdb_graphics record 381 (512x512x32 BC7, 10 mips) reading mip 1
+// at start tile 4 (0x800 pages in: inside mip 0's chunks) where the pack has the packed mips,
+// then mip 1, then mip 0. Checked for every texture whose footprint is a whole number of 64 KiB
+// tiles and that has more than one level or slice, with this layer's rt::resource_tiling.
+// Exit: 0 no read would stop, 1 some would, 2 usage or a pack not understood.
 //
 // Descriptor decode, as the type builder: width = bits 0..13 + 1, height = bits 14..27 + 1,
 // mips = bits 28..31 + bits 32..34, DXGI format = bits 35..41, depth or array size = bits
-// 42..52 + 1; dimension TEXTURE2D (the packs checked have no 3D records: ASSUMED).
+// 42..52 + 1, type = bits 54..55: 0 a 2D texture (always one slice in the packs), 2 a 2D array
+// (127 of the 131 records), 1 a 3D texture (TEXTURE3D; 3 records, all LUT-shaped: 32x32x32 and
+// 32x64x32 RGBA16F, 256x32x8 R16_FLOAT, whose pack data is 1 KiB of texels and 1 KiB of zeros in
+// every 4 KiB, the empty half of a 16-deep 4 KiB 3D block). 3 is not seen. INFERRED from the
+// packs, not from the type builder's code.
 #include <rt/resource_size.hpp>
+#include <rt/texture_tiling.hpp>
 
 #include <cstdio>
 #include <cstdlib>
@@ -87,9 +107,10 @@ bool load(const char* path, Pack* p) {
 }
 
 // The size this layer answers for the title's request (small-resource request first).
-uint64_t layer_size(uint32_t w, uint32_t h, uint32_t depth, uint32_t mips, uint32_t format) {
+uint64_t layer_size(uint32_t dimension, uint32_t w, uint32_t h, uint32_t depth, uint32_t mips,
+                    uint32_t format) {
     bool unknown = false;
-    rt::ResourceShape s{3, w, h, static_cast<uint16_t>(depth), static_cast<uint16_t>(mips), format, 1, true};
+    rt::ResourceShape s{dimension, w, h, static_cast<uint16_t>(depth), static_cast<uint16_t>(mips), format, 1, true};
     uint64_t b = rt::resource_bound_bytes(s, &unknown);
     if (b > 0x80000) { // the title asks with Alignment 0 for these
         s.small = false;
@@ -126,6 +147,42 @@ Plan plan(const Pack& p, uint32_t page, uint64_t bytes) {
     return Plan::ok;
 }
 
+// The level reads of the title's streamer for one texture (see the header); a stop or Plan::ok.
+Plan plan_levels(const Pack& p, uint32_t page, uint64_t footprint, const rt::TextureShape& t, uint32_t streamed,
+                 bool* checked) {
+    *checked = false;
+    rt::ResourceTiling r{};
+    if (footprint % rt::kTileBytes != 0 || !rt::resource_tiling(t, &r) ||
+        uint64_t{r.total_tiles} * rt::kTileBytes != footprint)
+        return Plan::ok;
+    if (streamed == 0 || streamed > r.standard_mips || streamed >= r.mips)
+        return Plan::ok; // read whole (the size check), or not describable as levels
+    struct Level {
+        uint32_t start, tiles;
+    } levels[17];
+    uint32_t n = 0, base_end = 0;
+    for (uint32_t m = 0; m < streamed; ++m) {
+        rt::SubresourceTiling st{};
+        if (!rt::subresource_tiling(t, r, m, &st))
+            return Plan::ok;
+        levels[n++] = {st.start_tile, st.width_in_tiles * st.height_in_tiles * st.depth_in_tiles};
+        if (m == streamed - 1)
+            base_end = st.start_tile;
+    }
+    // The base level: from tile 0 (the title keeps the packed mips' start tile 0) to the smallest
+    // streamed mip. With mip 0 first this is not where those mips are; the reads then stop.
+    levels[n++] = {0, base_end == 0 ? r.tiles_per_slice - (levels[0].start + levels[0].tiles) : base_end};
+    *checked = true;
+    for (uint32_t l = 0; l < n; ++l)
+        for (uint32_t s = 0; s < r.slices; ++s) {
+            const uint64_t tile = uint64_t{levels[l].start} * r.slices + uint64_t{s} * levels[l].tiles;
+            const Plan q = plan(p, static_cast<uint32_t>(page + tile * 16), uint64_t{levels[l].tiles} * rt::kTileBytes);
+            if (q != Plan::ok)
+                return q;
+        }
+    return Plan::ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -139,6 +196,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     long checked = 0, equal = 0, smaller = 0, larger = 0, unknown = 0, stops = 0, listed = 0;
+    long layout_checked = 0, layout_stops = 0;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, long> stop_shapes;
     for (int a = first; a < argc; ++a) {
         Pack p;
@@ -154,8 +212,9 @@ int main(int argc, char** argv) {
             const uint32_t w = (q & 0x3fff) + 1, h = ((q >> 14) & 0x3fff) + 1;
             const uint32_t mips = ((q >> 28) & 0xf) + ((q >> 32) & 7), format = (q >> 35) & 0x7f;
             const uint32_t depth = ((q >> 42) & 0x7ff) + 1;
+            const uint32_t dimension = ((q >> 54) & 3) == 1 ? 4 /* TEXTURE3D */ : 3 /* TEXTURE2D */;
             ++checked;
-            const uint64_t size = layer_size(w, h, depth, mips, format);
+            const uint64_t size = layer_size(dimension, w, h, depth, mips, format);
             if (size == 0) {
                 ++unknown;
                 continue;
@@ -165,22 +224,29 @@ int main(int argc, char** argv) {
             larger += size > footprint;
             // The title reads whole pages.
             const Plan r = plan(p, page, (size + 0xfff) & ~uint64_t{0xfff});
-            if (r == Plan::ok)
+            bool layout = false;
+            const rt::TextureShape t{dimension, w, h, static_cast<uint16_t>(depth), static_cast<uint16_t>(mips), format};
+            const Plan lr = plan_levels(p, page, footprint, t, (q >> 32) & 7, &layout);
+            layout_checked += layout;
+            if (r == Plan::ok && lr == Plan::ok)
                 continue;
-            ++stops;
+            const bool level_stop = r == Plan::ok;
+            ++(level_stop ? layout_stops : stops);
             ++stop_shapes[{w, h, depth, mips, format}];
+            const Plan why = level_stop ? lr : r;
             if (listed++ < list)
                 printf("%s record %zu page %#x: %ux%u depth/array %u mips %u format %u: layer size %#llx, "
-                       "pack footprint %#llx: %s\n",
+                       "pack footprint %#llx: %s%s\n",
                        argv[a], i, page, w, h, depth, mips, format, static_cast<unsigned long long>(size),
-                       static_cast<unsigned long long>(footprint),
-                       r == Plan::partial     ? "partial read of a compressed chunk (int3 exe+0x144ffd879)"
-                       : r == Plan::mid_chunk ? "read from inside a compressed chunk (int3 exe+0x144ffd868)"
-                                              : "read past the pack's end");
+                       static_cast<unsigned long long>(footprint), level_stop ? "level read: " : "",
+                       why == Plan::partial     ? "partial read of a compressed chunk (int3 exe+0x144ffd879)"
+                       : why == Plan::mid_chunk ? "read from inside a compressed chunk (int3 exe+0x144ffd868)"
+                                                : "read past the pack's end");
         }
     }
     printf("resources %ld: layer size equal to the pack footprint %ld, smaller %ld, larger %ld, "
-           "unknown format %ld; reads the title's planner would stop on: %ld (%zu shapes)\n",
-           checked, equal, smaller, larger, unknown, stops, stop_shapes.size());
-    return stops ? 1 : 0;
+           "unknown format %ld; reads the title's planner would stop on: %ld; level layouts checked %ld, "
+           "level reads that would stop: %ld (%zu shapes)\n",
+           checked, equal, smaller, larger, unknown, stops, layout_checked, layout_stops, stop_shapes.size());
+    return stops || layout_stops ? 1 : 0;
 }
