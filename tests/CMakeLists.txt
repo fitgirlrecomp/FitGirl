@@ -101,10 +101,23 @@ add_test(NAME memread_smoke
 set_tests_properties(memread_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK gpu)
 
 # T4: null descriptors read zero (ADR-0001), under the validation layer with controls.
-add_subdirectory(gpu/null_descriptor)
-add_subdirectory(gpu/rdna_exec)
-add_subdirectory(gpu/rdna_gfx)
-add_subdirectory(gpu/rect_list)
+# FitGirl GPU serialization: native GPU test executables under tests/gpu run through the shared
+# exclusive GPU lock (CMAKE_TEST_LAUNCHER); script tests take the lock themselves.
+function(fitgirl_gpu_subdirectory dir)
+    set(_gpu_run "$ENV{FITGIRL_GPU_RUN}")
+    if(NOT _gpu_run)
+        set(_gpu_run "/home/raineri/fitgirl-work/bin/gpu-run")
+    endif()
+    if(EXISTS "${_gpu_run}")
+        set(CMAKE_TEST_LAUNCHER "${_gpu_run};--label;ctest;--")
+    endif()
+    add_subdirectory(${dir})
+endfunction()
+
+fitgirl_gpu_subdirectory(gpu/null_descriptor)
+fitgirl_gpu_subdirectory(gpu/rdna_exec)
+fitgirl_gpu_subdirectory(gpu/rdna_gfx)
+fitgirl_gpu_subdirectory(gpu/rect_list)
 
 # Shader translation over a corpus of dumped title shaders (outside the repository; set
 # HARNESS_SHADER_CORPUS_DIR to a directory of .bin files and HARNESS_SHADER_CORPUS_EXPECT to the
@@ -112,7 +125,7 @@ add_subdirectory(gpu/rect_list)
 set(HARNESS_SHADER_CORPUS_DIR "" CACHE PATH "Directory of dumped shader blobs for shader_corpus")
 set(HARNESS_SHADER_CORPUS_EXPECT "" CACHE STRING "Expected shader-translate summary for the corpus")
 if(HARNESS_HAVE_DXIL_SPIRV)
-    add_subdirectory(gpu/xbox_shader_exec)
+    fitgirl_gpu_subdirectory(gpu/xbox_shader_exec)
 endif()
 if(HARNESS_HAVE_DXIL_SPIRV AND HARNESS_SHADER_CORPUS_DIR AND HARNESS_SHADER_CORPUS_EXPECT)
     add_test(NAME shader_corpus
@@ -131,4 +144,4 @@ if(HARNESS_RDNA_CORPUS_DIR)
                          TIMEOUT 900)
 endif()
 
-add_subdirectory(gpu/lifecycle)
+fitgirl_gpu_subdirectory(gpu/lifecycle)

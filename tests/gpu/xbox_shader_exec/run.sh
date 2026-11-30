@@ -3,6 +3,8 @@
 # its --fault control must fail. PrefixSum128 (64-thread groups, which the console runs as one
 # 64-lane wave and the host as two 32-lane subgroups) must match too (wave64 evidence, ADR-0004).
 set -u
+# FitGirl GPU serialization: re-run this script under the shared exclusive GPU lock (no-op when held).
+[ -z "${FITGIRL_GPU_LOCK_HELD:-}" ] && [ -x "${FITGIRL_GPU_RUN:=/home/raineri/fitgirl-work/bin/gpu-run}" ] && exec "$FITGIRL_GPU_RUN" --label "$(basename "$0")" -- "$0" "$@"
 bin=$1 dir=$2
 export VK_LOADER_LAYERS_ENABLE='*validation*'
 p64="$dir/cs-e7dfe3c0cd5384dd.bin"

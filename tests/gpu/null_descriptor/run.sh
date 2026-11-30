@@ -7,6 +7,8 @@
 #                                nullDescriptor, which shows it is loaded for the clean runs.
 # The verdict comes from the `result` line and the exit code together. Exit 77 without a GPU.
 set -u
+# FitGirl GPU serialization: re-run this script under the shared exclusive GPU lock (no-op when held).
+[ -z "${FITGIRL_GPU_LOCK_HELD:-}" ] && [ -x "${FITGIRL_GPU_RUN:=/home/raineri/fitgirl-work/bin/gpu-run}" ] && exec "$FITGIRL_GPU_RUN" --label "$(basename "$0")" -- "$0" "$@"
 bin=$1
 export VK_LOADER_LAYERS_ENABLE='*validation*'
 fail=0
