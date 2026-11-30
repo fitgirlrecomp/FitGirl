@@ -138,12 +138,13 @@ endif()
 # This layer's texture sizes against the title's ttdb packs (outside the repository: set
 # HARNESS_TTDB_DIR to the game's data/ttdb directory): no resource read may hit the title's
 # compressed-chunk read-planning assertion (tools/ttdb-resource-sizes/main.cpp). CPU only.
+# A contract test (label contract, docs/decisions/contract-tests.md): always registered, skipped
+# (77) without the packs; HARNESS_TTDB_DIR in the environment overrides the configured directory.
 set(HARNESS_TTDB_DIR "" CACHE PATH "The title's data/ttdb directory for ttdb_resource_sizes")
-if(HARNESS_TTDB_DIR)
-    file(GLOB_RECURSE _ttdb_packs "${HARNESS_TTDB_DIR}/*.ttpf")
-    add_test(NAME ttdb_resource_sizes COMMAND ttdb-resource-sizes ${_ttdb_packs})
-    set_tests_properties(ttdb_resource_sizes PROPERTIES TIMEOUT 300)
-endif()
+add_test(NAME ttdb_resource_sizes
+         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_ttdb_resource_sizes.sh"
+                 $<TARGET_FILE:ttdb-resource-sizes> "${HARNESS_TTDB_DIR}")
+set_tests_properties(ttdb_resource_sizes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 # Every test carries exactly one of the labels cpu/gpu (cmake/TestLabels.cmake), with a control:
 # a listing with an unlabeled test must fail the check.
