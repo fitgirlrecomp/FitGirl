@@ -9,6 +9,7 @@
 //                XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter,
 //                XMemAllocDefault, XMemFreeDefault.
 //                XMemAlloc, XMemFree.
+// Host interface: XMemHostWritePhysicalPages (XCRDAPI.dll's physical-page destinations).
 // Diagnostic stubs (they log "harness-stub: ... called (unimplemented)" and exit with 86,
 // the same contract as cmake/StubDll.cmake): XMemGetWorkingSetStatistics,
 // XMemTransferMemory, XMemVirtualQuery.
@@ -1111,6 +1112,45 @@ BOOL XMemMapPhysicalPagesScatter(void* const* addresses, size_t n, const uint64_
     g_scatter_runs = runs;
     note_map_cost("XMemMapPhysicalPagesScatter", t0, n);
     return ok;
+}
+
+// Host interface, not a console function: writes `size` bytes from `src` into physical pages by
+// number, from byte `offset` of pages[0] on (pages[offset / 64 KiB] gets the first byte), as the
+// console's DirectStorage writes a request whose destination is a list of physical pages
+// (XCRDAPI.dll, option bit 21). Independent of where (or whether) the pages are mapped: each page
+// is written through a view of its own section. Fails (ERROR_INVALID_PARAMETER, nothing more
+// written) at the first page number that is not an allocated page.
+BOOL XMemHostWritePhysicalPages(const uint64_t* pages, uint64_t offset, const void* src, size_t size) {
+    if (pages == nullptr || (src == nullptr && size != 0)) {
+        SetLastError(kErrorInvalidParameter);
+        return 0;
+    }
+    const auto* s = static_cast<const char*>(src);
+    for (uint64_t k = offset / kPage, at = offset % kPage; size != 0; ++k, at = 0) {
+        const size_t n = size < kPage - at ? size : static_cast<size_t>(kPage - at);
+        void* view = nullptr;
+        {
+            Guard g; // a page being freed meanwhile is the caller's error, as on the console
+            uintptr_t section = 0;
+            uint64_t index = 0;
+            if (!g_pages.is_live(pages[k]) || !g_pages.lookup(pages[k], section, index)) {
+                Line().str("xmem: XMemHostWritePhysicalPages: not an allocated page").kv("k", k)
+                    .kv("page", pages[k]).emit();
+                SetLastError(kErrorInvalidParameter);
+                return 0;
+            }
+            // The view keeps the section alive until it is unmapped, whatever happens to the handle.
+            view = MapViewOfFile3(reinterpret_cast<HANDLE>(section), kSelf, nullptr, index * kPage, kPage, 0,
+                                  kPageReadWrite, nullptr, 0);
+        }
+        if (view == nullptr)
+            return 0;
+        __builtin_memcpy(static_cast<char*>(view) + at, s, n);
+        UnmapViewOfFile2(kSelf, view, 0);
+        s += n;
+        size -= n;
+    }
+    return 1;
 }
 
 void* XMemAllocDefault(size_t size, uint64_t attributes);

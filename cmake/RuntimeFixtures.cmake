@@ -573,8 +573,36 @@ foreach(variant IN LISTS _ds_variants)
         VERBATIM)
     list(APPEND _ds_outputs "${out}/ds_${variant}.exe")
 endforeach()
+# Physical-page destinations (option bit 21, boot t1-tiling): XCRDAPI.dll writes into xmem.dll's
+# physical pages by number. Control: the same requests without bit 21 never reach the pages.
+foreach(variant pages pages-control)
+    set(out "${_ds_out}/${variant}")
+    set(flags)
+    if(variant STREQUAL "pages-control")
+        set(flags -DCONTROL_PLAIN)
+    endif()
+    add_custom_command(
+        OUTPUT "${out}/ds_${variant}.exe"
+        BYPRODUCTS "${out}/XCRDAPI.dll" "${out}/xmem.dll"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${out}/XCRDAPI.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${out}/xmem.dll"
+        COMMAND ${_rt_cc} ${flags} -o "${out}/ds_${variant}.exe" "${_ds_src}/pages_test.c"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_ds_src}/pages_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_xm_dll}/xmem.dll"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture xcrdapi/ds_${variant}.exe"
+        VERBATIM)
+    list(APPEND _ds_outputs "${out}/ds_${variant}.exe")
+endforeach()
+add_test(NAME wine_xcrdapi_physical_pages
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-pages.txt"
+                 "${_ds_out}/pages/ds_pages.exe")
+add_test(NAME wine_xcrdapi_physical_pages_control_plain
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_ds_out}/pages-control/ds_pages-control.exe")
+list(APPEND _ds_tests wine_xcrdapi_physical_pages wine_xcrdapi_physical_pages_control_plain)
 add_custom_target(xcrdapi_fixtures ALL DEPENDS ${_ds_outputs})
-add_dependencies(xcrdapi_fixtures xcrdapi_dll)
+add_dependencies(xcrdapi_fixtures xcrdapi_dll xmem_dll)
 add_test(NAME wine_xcrdapi_factory
          COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-ds-pass.txt"
                  "${_ds_out}/test/ds_test.exe")
