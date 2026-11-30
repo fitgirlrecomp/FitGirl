@@ -72,4 +72,9 @@ constexpr uint64_t kMemory = 1ull << 22;
 constexpr HRESULT kUnsupported = static_cast<HRESULT>(0x80070032);
 HRESULT execute(const Request& request, bool memory_queue);
 
+// Opt-in diagnostics (title_diag.cpp): XCRDAPI_INT3_DUMP and XCRDAPI_TRACE.
+void setup_title_diag();
+bool trace_hit(const Request& request);
+void trace_request(const char* what, const Request& request, const void* queue, HRESULT hr);
+
 } // namespace ds
