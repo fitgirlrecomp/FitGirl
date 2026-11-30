@@ -39,6 +39,7 @@ add_subdirectory(tools/topology)
 add_subdirectory(tools/vkmem-inventory)
 add_subdirectory(tools/vkcaps-inventory)
 add_subdirectory(tools/executable-inspector)
+add_subdirectory(tools/ttdb-resource-sizes)
 add_subdirectory(bench/pcie)
 add_subdirectory(bench/memread)
 
