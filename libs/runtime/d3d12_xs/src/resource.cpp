@@ -34,6 +34,9 @@ __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 __declspec(dllimport) void* VirtualAlloc(void*, size_t, rt::DWORD, rt::DWORD);
+__declspec(dllimport) rt::BOOL QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) rt::DWORD GetCurrentThreadId();
+__declspec(dllimport) rt::BOOL QueryPerformanceFrequency(int64_t*);
 struct MemoryInfo { // MEMORY_BASIC_INFORMATION
     void* base;
     void* allocation_base;
@@ -155,6 +158,16 @@ const XMemHooks* title_hooks() {
     return result;
 }
 constinit void* g_import_lock = nullptr;
+// Owner of g_import_lock (thread id, 0 = free), for the hang dump (crash_diag.cpp).
+constinit volatile uint32_t g_import_owner = 0;
+inline void import_lock() {
+    AcquireSRWLockExclusive(&g_import_lock);
+    g_import_owner = GetCurrentThreadId();
+}
+inline void import_unlock() {
+    g_import_owner = 0;
+    ReleaseSRWLockExclusive(&g_import_lock);
+}
 
 uint32_t find_type(uint32_t bits) {
     const auto& m = vkb::get().memory;
@@ -499,7 +512,7 @@ uint32_t allocation_add_ref(Allocation* a) {
 uint32_t allocation_release(Allocation* a) {
     // The registry is weak. Remove its last reference under the same lock as VA lookup,
     // so lookup cannot resurrect an allocation that has already reached zero references.
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     const uint32_t left = __atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
     if (!left) {
         Allocation** link = &g_allocations;
@@ -510,7 +523,7 @@ uint32_t allocation_release(Allocation* a) {
         if (a->in_table)
             g_va.unmap_if(a->start, a->bytes, a->device);
     }
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     if (!left) {
         const auto& b = vkb::get();
         b.destroy_buffer(b.device, a->buffer, nullptr);
@@ -590,9 +603,9 @@ uint32_t resource_release(Resource* r) {
         rt::stub("d3d12_xs.dll", "ID3D12Resource::Release below zero", __builtin_return_address(0),
                  reinterpret_cast<uint64_t>(r), left, 0, 0);
     if (left == 0) {
-        AcquireSRWLockExclusive(&g_import_lock);
+        import_lock();
         live_remove(r);
-        ReleaseSRWLockExclusive(&g_import_lock);
+        import_unlock();
         if (r->vk_image != VK_NULL_HANDLE) {
             // ASSUMPTION: the title does not release a render target while the GPU still uses
             // it (D3D12 requires the same); deferred destruction of images is not implemented
@@ -672,12 +685,12 @@ extern "C" int32_t XRuntimeGetBufferAllocation(void* resource, XrmAllocationInfo
     if (!resource_vk_buffer(resource, &buffer, &offset))
         return kInvalidArg;
     auto* r = static_cast<Resource*>(resource);
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     const Allocation* a = r->allocation;
     *info = {sizeof(*info),
              (a->owners ? 1u : 0u) | (a->borrowers ? 2u : 0u) | (a->in_table ? 4u : 0u), a->start,
              a->bytes, a->device};
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     return kOk;
 }
 extern "C" int32_t XRuntimeAttachAllocationOwner(void* resource, void* owner) {
@@ -705,7 +718,7 @@ extern "C" int32_t XRuntimeAttachAllocationOwner(void* resource, void* owner) {
     bool attached = false;
     HRESULT result = kInvalidArg;
     if (identity->vtable != g_vt_resource && identity->vtable != g_vt_allocation) {
-        AcquireSRWLockExclusive(&g_import_lock);
+        import_lock();
         auto* a = static_cast<Resource*>(resource)->allocation;
         if (!a->owners) {
             bool duplicate = false;
@@ -718,7 +731,7 @@ extern "C" int32_t XRuntimeAttachAllocationOwner(void* resource, void* owner) {
             }
             result = kOk;
         }
-        ReleaseSRWLockExclusive(&g_import_lock);
+        import_unlock();
     }
     // Foreign QueryInterface/Release can reenter this runtime. Neither runs under the lock.
     if (!attached) {
@@ -734,9 +747,9 @@ bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset) {
     if (r == nullptr || r->header.magic != rt::com::kObjectMagic ||
         r->header.vtable != g_vt_resource)
         return false;
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     const bool ok = r->vk_buffer != VK_NULL_HANDLE || import_backing(r);
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     if (!ok)
         return false;
     *buffer = r->vk_buffer;
@@ -747,7 +760,7 @@ bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset) {
 bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* ownership) {
     if (!bytes || va > UINT64_MAX - bytes)
         return false;
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     bool ok = false;
     for (Allocation* a = g_allocations; a; a = a->next)
         if (a->device && va >= a->start && bytes <= a->bytes && va - a->start <= a->bytes - bytes) {
@@ -756,7 +769,7 @@ bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* owne
                 *device = a->device + (va - a->start);
             break;
         }
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     return ok;
 }
 
@@ -764,7 +777,7 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
                   Recording* ownership) {
     if (!bytes || va > UINT64_MAX - bytes)
         return false;
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     bool ok = false;
     for (Allocation* a = g_allocations; a; a = a->next)
         if (va >= a->start && bytes <= a->bytes && va - a->start <= a->bytes - bytes) {
@@ -775,14 +788,14 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
             }
             break;
         }
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     return ok;
 }
 
 bool acquire_buffer_range(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Object** owner) {
     if (!bytes || va > UINT64_MAX - bytes)
         return false;
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     bool found = false;
     for (Allocation* a = g_allocations; a; a = a->next)
         if (va >= a->start && bytes <= a->bytes && va - a->start <= a->bytes - bytes) {
@@ -793,23 +806,23 @@ bool acquire_buffer_range(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_
             found = true;
             break;
         }
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     return found;
 }
 
 bool retain_gpu_allocations(Recording* recording) {
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     bool ok = true;
     for (Allocation* a = g_allocations; a && ok; a = a->next)
         ok = recording_hold(recording, a);
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     return ok;
 }
 
 uint64_t va_table_device_address() {
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     const uint64_t d = va_ready() ? g_va_device : 0;
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     return d;
 }
 
@@ -1343,13 +1356,27 @@ static HRESULT create_resource_at(uint64_t address, const ResourceDesc* desc,
                   VK_NULL_HANDLE,
                   VK_FORMAT_UNDEFINED,
                   0};
-    AcquireSRWLockExclusive(&g_import_lock);
+    int64_t t0 = 0, t1 = 0, t2 = 0;
+    QueryPerformanceCounter(&t0);
+    import_lock();
+    QueryPerformanceCounter(&t1);
     live_add(r);
     // Buffers are imported at creation: shaders may reach them through raw addresses, which
     // must be in the VA table before any dispatch.
-    if (desc->dimension == 1)
-        import_backing(r);
-    ReleaseSRWLockExclusive(&g_import_lock);
+    const bool imported = desc->dimension == 1 && import_backing(r);
+    import_unlock();
+    QueryPerformanceCounter(&t2);
+    {
+        // Diagnostic: imports (or the wait for the import lock) taking over 50 ms.
+        static constinit int64_t freq = 0;
+        if (freq == 0)
+            QueryPerformanceFrequency(&freq);
+        const int64_t wait_ms = (t1 - t0) * 1000 / freq, hold_ms = (t2 - t1) * 1000 / freq;
+        if (wait_ms > 50 || hold_ms > 50)
+            Line().str("d3d12_xs.dll: slow placed-resource import").kv("wait_ms", wait_ms)
+                .kv("hold_ms", hold_ms).kv("at", address).kv("width", desc->width)
+                .kv("dim", desc->dimension).kv("imported", imported ? 1 : 0).emit();
+    }
     static constinit uint64_t created = 0;
     static constinit uint64_t bytes = 0;
     const uint64_t n = rt::bump(&created);
@@ -1501,11 +1528,11 @@ namespace d3d {
 // True when a live GPU allocation (an import of title memory) overlaps [va, va + bytes): the GPU
 // would still see the pages it imported, whatever the CPU mapping is now.
 bool allocation_overlaps(uint64_t va, uint64_t bytes) {
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     bool overlap = false;
     for (Allocation* a = g_allocations; a != nullptr && !overlap; a = a->next)
         overlap = va < a->start + a->bytes && a->start < va + bytes;
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     return overlap;
 }
 
@@ -1529,9 +1556,9 @@ bool va_import_guest(uint64_t va, uint64_t bytes, Recording* recording) {
     pseudo.address = va;
     pseudo.desc.dimension = 1;
     pseudo.desc.width = bytes;
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     const bool imported = import_range(&pseudo, kVaPage);
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     if (!imported)
         return false;
     // The import was created with one reference (the pseudo owner's). The recording takes its own;
@@ -1628,9 +1655,9 @@ static bool arena_create() {
     ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     ai.buffer = buffer;
     const uint64_t device = b.buffer_device_address_of(b.device, &ai);
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     const bool mapped = g_va.map(va, g_arena_bytes, device);
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     if (!mapped)
         return false;
     g_arena_host = static_cast<uint8_t*>(host);
@@ -1691,7 +1718,7 @@ bool arena_alloc(Recording* recording, uint64_t bytes, uint8_t** host, uint64_t*
 
 void* resource_rendered_at(uint64_t address, ImageRef* out) {
     Resource* found = nullptr;
-    AcquireSRWLockExclusive(&g_import_lock);
+    import_lock();
     for (auto* r : g_live) {
         if (r == nullptr || r->address != address || r->image_state != 1 || (r->desc.flags & 0x1) == 0)
             continue;
@@ -1705,7 +1732,7 @@ void* resource_rendered_at(uint64_t address, ImageRef* out) {
             break;
         }
     }
-    ReleaseSRWLockExclusive(&g_import_lock);
+    import_unlock();
     if (found != nullptr && !resource_image(found, out)) {
         resource_release(found);
         return nullptr;
@@ -1719,6 +1746,10 @@ bool resource_render_target(const void* resource, ImageRef* out) {
 }
 bool resource_is_live(const void* p) {
     return live_contains(p);
+}
+
+uint32_t import_lock_owner() {
+    return g_import_owner;
 }
 
 } // namespace d3d

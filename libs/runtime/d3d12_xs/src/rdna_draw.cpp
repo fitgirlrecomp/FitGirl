@@ -229,6 +229,21 @@ bool read_guest(uint64_t va, void* out, uint64_t bytes) {
     return true;
 }
 
+// Input tracing (diagnostic): the inputs of the last recorded draws, re-read later (at a frame dump,
+// after their lists were submitted) to tell values the title writes late from values that stay 0.
+struct TracedDraw {
+    const void* pso;
+    uint64_t table, cb, cb_bytes;
+};
+constinit TracedDraw g_traced[4] = {};
+constinit uint32_t g_traced_next = 0;
+void trace_inputs(const void* pso, uint64_t table, uint64_t cb, uint64_t cb_bytes) {
+    for (const TracedDraw& t : g_traced)
+        if (t.pso == pso && t.table == table && t.cb == cb)
+            return;
+    g_traced[g_traced_next++ % 4] = {pso, table, cb, cb_bytes};
+}
+
 void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
     static constinit uint64_t n = 0;
     stats::add(stats::kRdnaDrawsRefused);
@@ -509,6 +524,7 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
             ln.emit();
         }
     }
+    trace_inputs(s->pso, table_va, cb_base, cb_bytes);
     // The vertex fetch table: one V# (4 dwords): base, stride, records, dst_sel XYZW.
     uint8_t* host = nullptr;
     uint64_t vs_table = 0;
@@ -655,6 +671,48 @@ void rdna_destroy(CommandList* l) {
 void rdna_pipeline_bound(CommandList* l, const void* final_pipeline) {
     if (auto* s = rdna(l))
         s->pso = final_pipeline;
+}
+
+void rdna_trace_dump() {
+    for (const TracedDraw& t : g_traced) {
+        if (t.pso == nullptr)
+            continue;
+        Line l;
+        l.str("d3d12_xs.dll: traced draw inputs now").kv("pso", reinterpret_cast<uint64_t>(t.pso))
+            .kv("table", t.table).str(" table:");
+        uint32_t w[32] = {};
+        const bool got = read_guest(t.table, w, sizeof w);
+        if (got)
+            for (uint32_t v : w)
+                l.str(" ").hex_digits(v, 8);
+        l.emit();
+        // Every 4-dword group of the table that looks like a buffer V# (records != 0, a 48-bit
+        // base): the first dwords of its buffer now.
+        for (uint32_t g = 0; got && g < 32; g += 4) {
+            const uint64_t base = w[g] | (uint64_t{w[g + 1] & 0xffff} << 32);
+            const uint32_t stride = (w[g + 1] >> 16) & 0x3fff, records = w[g + 2];
+            if (base == 0 || records == 0 || records > (1u << 24))
+                continue;
+            Line v;
+            v.str("d3d12_xs.dll: traced V# at table +").hex(g * 4).kv("base", base).kv("stride", stride)
+                .kv("records", records).str(" data:");
+            uint32_t d[16] = {};
+            if (read_guest(base, d, sizeof d))
+                for (uint32_t x : d)
+                    v.str(" ").hex_digits(x, 8);
+            else
+                v.str(" (not readable)");
+            v.emit();
+        }
+        Line c;
+        c.str("d3d12_xs.dll: traced draw inputs now").kv("cb", t.cb).kv("bytes", t.cb_bytes).str(" cb:");
+        uint32_t cbw[24] = {};
+        const uint64_t n = t.cb_bytes < sizeof cbw ? t.cb_bytes : sizeof cbw;
+        if (n != 0 && read_guest(t.cb, cbw, n))
+            for (uint64_t i = 0; i < n / 4; ++i)
+                c.str(" ").hex_digits(cbw[i], 8);
+        c.emit();
+    }
 }
 
 void rdna_setup(void** vt) {

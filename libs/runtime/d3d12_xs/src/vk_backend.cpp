@@ -10,10 +10,13 @@ __declspec(dllimport) void AcquireSRWLockExclusive(void*);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 }
 
+extern "C" __declspec(dllimport) rt::DWORD GetCurrentThreadId();
+
 namespace vkb {
 namespace {
 
 constinit Backend g_backend{};
+constinit volatile uint32_t g_queue_owner = 0; // thread id holding queue_lock (hang dump)
 constinit int g_state = 0; // 0 not tried, 1 ready, 2 failed
 constinit void* g_lock = nullptr;
 
@@ -452,22 +455,30 @@ bool init() {
     return ok;
 }
 
+uint32_t queue_lock_owner() {
+    return g_queue_owner;
+}
+
 const Backend& get() {
     return g_backend;
 }
 
 VkResult submit(const VkSubmitInfo2* infos, uint32_t count) {
     AcquireSRWLockExclusive(&g_backend.queue_lock);
+    g_queue_owner = GetCurrentThreadId();
     const VkResult r = g_backend.queue_submit2(g_backend.queue, count, infos, VK_NULL_HANDLE);
+    g_queue_owner = 0;
     ReleaseSRWLockExclusive(&g_backend.queue_lock);
     return r;
 }
 
 VkResult submit_and_wait(const VkSubmitInfo2* infos, uint32_t count) {
     AcquireSRWLockExclusive(&g_backend.queue_lock);
+    g_queue_owner = GetCurrentThreadId();
     VkResult r = g_backend.queue_submit2(g_backend.queue, count, infos, VK_NULL_HANDLE);
     if (r == VK_SUCCESS)
         r = g_backend.queue_wait_idle(g_backend.queue);
+    g_queue_owner = 0;
     ReleaseSRWLockExclusive(&g_backend.queue_lock);
     return r;
 }
