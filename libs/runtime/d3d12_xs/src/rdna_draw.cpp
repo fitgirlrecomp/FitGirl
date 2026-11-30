@@ -423,8 +423,16 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
     VkBuffer buffer = VK_NULL_HANDLE;
     uint64_t offset = 0;
     if (!va_import_guest(out.view.address, bytes, l->ownership) ||
-        !va_to_buffer(out.view.address, bytes, &buffer, &offset, l->ownership) || (offset & 3) != 0)
+        !va_to_buffer(out.view.address, bytes, &buffer, &offset, l->ownership) || (offset & 3) != 0) {
+        static constinit uint64_t missed = 0;
+        uint64_t alias = 0;
+        const bool aliased = gpu_alias_resolve(out.view.address, bytes, &alias);
+        if (rt::should_log(rt::bump(&missed), 16))
+            Line().str("d3d12_xs.dll: texel memory not importable").kv("address", out.view.address)
+                .kv("bytes", bytes).kv("width", out.view.width).kv("height", out.view.height)
+                .kv("vk_format", out.view.format).kv("gpu_only_alias", aliased ? alias : 0).emit();
         return "texel memory is not importable";
+    }
     // A buffer-to-image copy starts at a multiple of the element (texel or BC block) size; the
     // layout's subresources are 256-byte multiples from the base.
     if (out.view.texel_bytes == 0 || offset % out.view.texel_bytes != 0)

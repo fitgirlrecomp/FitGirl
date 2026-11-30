@@ -345,6 +345,12 @@ bool resource_image(const void* resource, ImageRef* out);
 void* resource_rendered_at(uint64_t address, ImageRef* out);
 bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba);
 bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
+// GPU-only page mappings (queue slot 31) as aliases in the CPU view of a registered page pool
+// (device slot 74; resource.cpp, rt/page_alias.hpp). va_to_device, va_to_buffer and
+// va_import_guest fall back to the alias of a GPU address that has no CPU mapping of its own.
+bool gpu_alias_map(uint64_t pool, uint64_t pool_page, uint64_t va, uint64_t pages);
+void gpu_alias_unmap(uint64_t va, uint64_t pages);
+bool gpu_alias_resolve(uint64_t va, uint64_t bytes, uint64_t* cpu);
 bool allocation_overlaps(uint64_t va, uint64_t bytes);
 bool resource_is_live(const void* p); // diagnostics only (no lock)
 void crash_diag_setup();

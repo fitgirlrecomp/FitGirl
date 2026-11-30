@@ -1139,8 +1139,14 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
         !rdna_translate_stage(b, 1, msg[1], sizeof msg[1])) {
         static constinit uint64_t refused = 0;
         if (rt::should_log(rt::bump(&refused), 8))
+            // The translator's text is only returned by the first attempt of a stage (often made
+            // elsewhere): the code hashes find it in the D3D12XS_RDNA_PROBE=1 log.
             Line()
                 .str("d3d12_xs.dll: final pipeline not executable: a stage did not translate")
+                .kv("ps_code", b->code_hash[0])
+                .kv("ps_state", b->stage[0].state)
+                .kv("vs_code", b->stages > 1 ? b->code_hash[1] : 0)
+                .kv("vs_state", b->stages > 1 ? b->stage[1].state : 0)
                 .str(" ps: ").str(msg[0]).str(" vs: ").str(msg[1])
                 .emit();
         return false;
