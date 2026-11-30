@@ -21,6 +21,7 @@
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
+#include <shader/rdna_compute_regs.hpp>
 
 #include "objects.hpp"
 #include "stats.hpp"
@@ -89,7 +90,19 @@ struct XshRdnaOptions {
     uint32_t local_id_vgprs;
     uint32_t va_table_spec_id;
     uint32_t param_copies; // xshader ABI 12
+    int32_t tg_size_sgpr;  // xshader ABI 13, compute: SGPR of the thread-group word (-1: none)
+    uint32_t lds_bytes;    // xshader ABI 13, compute: LDS of a workgroup
 };
+static_assert(sizeof(XshRdnaOptions) == 72); // tests/contract/xsh_abi/xsh_abi.golden
+// Options of this size (ABI 12) keep the result's textures in TextureRef's layout and refuse
+// pairs sampled as 3D: the graphics stages pass it. The compute stage passes ABI 13 (LDS, TG word)
+// and gets XshRdnaTexture13 entries.
+constexpr uint32_t kXshRdnaOptionsSize12 = 64;
+struct XshRdnaTexture13 {
+    TextureRef ref;
+    uint32_t dim; // MIMG dim: 1 2D, 2 3D, 5 2D array
+};
+static_assert(sizeof(TextureRef) == 52 && sizeof(XshRdnaTexture13) == 56);
 struct XshRdnaResult {
     XshResult base;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words,
@@ -620,12 +633,55 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
 }
 } // namespace
 
-// Translates stage `k` of a graphics pipeline (once; the result stays in the pipeline). Stage 0
-// is the pixel shader and stage 1 the vertex shader in every pipeline observed (2 stages). The
-// push block layout is the title's ABI as the VS/PS GPU test decodes it from its code: VS user
-// SGPRs s0..s9 at push word 0, PS s0..s12 at word 16; the user SGPR count of a given pipeline
-// is not read from its metadata yet (13 covers both), and wave64 is assumed (observed for every
-// PS; the VS size is undetermined). `message` receives the translator's text on failure.
+void copy_message(char* message, uint32_t message_bytes, const char* text) {
+    if (message_bytes == 0)
+        return;
+    uint32_t i = 0;
+    for (; text != nullptr && text[i] != 0 && i + 1 < message_bytes; ++i)
+        message[i] = text[i];
+    message[i] = 0;
+}
+
+// The options of the stage of an ISA compute pipeline (slot 67), from the dispatch registers in
+// its blob a (shader/rdna_compute_regs.hpp): NUM_THREAD -> workgroup size, w4 bit 20 (the
+// DISPATCH_INITIATOR CS_W32_EN bit, inferred from the title's code) -> wave32, RSRC2 -> user
+// SGPRs, workgroup-id and thread-group-word SGPRs, local-id VGPRs, LDS bytes. The user SGPRs come
+// from push word 0 (ASSUMED, as for the graphics stages: the compute root layout's push block is
+// not decoded yet). Needs xshader ABI 13 (tg_size_sgpr, lds_bytes).
+bool rdna_compute_options(const IsaPipeline* p, XshRdnaOptions* o, xsh_rdna_compute_regs* regs,
+                          const char** refusal) {
+    if (!xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], regs)) {
+        *refusal = "compute register blob a is not of the observed layout (28 bytes, header "
+                   "0x4005cf00 0x6c090102)";
+        return false;
+    }
+    if (regs->scratch != 0) {
+        *refusal = "compute program uses scratch (RSRC2.SCRATCH_EN): no scratch buffer";
+        return false;
+    }
+    o->size = sizeof *o;
+    o->stage = 1; // XSH_RDNA_COMPUTE
+    o->push_offset = 0;
+    o->user_sgprs = regs->user_sgprs;
+    o->wave_size = regs->wave_size;
+    for (int i = 0; i < 3; ++i) {
+        o->tgid_sgpr[i] = regs->tgid_sgpr[i];
+        o->local_size[i] = regs->threads[i];
+    }
+    o->local_id_vgprs = regs->local_id_vgprs;
+    o->tg_size_sgpr = regs->tg_size_sgpr;
+    o->lds_bytes = regs->lds_bytes;
+    return true;
+}
+
+// Translates stage `k` of an ISA pipeline (once; the result stays in the pipeline).
+// Graphics: stage 0 is the pixel shader and stage 1 the vertex shader in every pipeline observed
+// (2 stages). The push block layout is the title's ABI as the VS/PS GPU test decodes it from its
+// code: VS user SGPRs s0..s9 at push word 0, PS s0..s12 at word 16; the user SGPR count of a given
+// pipeline is not read from its metadata yet (13 covers both), and wave64 is assumed (observed for
+// every PS; the VS size is undetermined). Compute: the one stage, with rdna_compute_options; its
+// texture pairs sampled as 3D are refused (TextureRef has no dim yet). `message` receives the
+// translator's text (or the refusal) on failure.
 bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t message_bytes) {
     RdnaStage& s = p->stage[k];
     if (s.state != 0) {
@@ -639,24 +695,36 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         return false;
     }
     XshRdnaOptions o{};
-    o.size = sizeof o;
-    o.stage = k == 0 ? 3 : 2; // fragment, vertex
-    o.wave_size = 64;
-    o.bary_i = 0; // pixel shaders: center barycentrics I, J in v0, v1
-    o.bary_j = 1;
-    o.user_sgprs = 13;
-    o.push_offset = k == 0 ? 16 : 0;
-    o.tgid_sgpr[0] = o.tgid_sgpr[1] = o.tgid_sgpr[2] = -1;
-    o.local_size[0] = 32;
-    o.local_size[1] = o.local_size[2] = 1;
-    o.local_id_vgprs = 1;
     o.va_table_spec_id = kVaTableSpecId; // guest addresses go through the VA table (SpecId 100)
-    // The vertex stage writes the flat copies its pixel stage reads (attributes read both flat and
-    // interpolated): the pixel stage (0) is translated first.
-    if (k == 1 && p->stages > 0) {
-        char ignored[8] = {};
-        if (rdna_translate_stage(p, 0, ignored, sizeof ignored))
-            o.param_copies = p->stage[0].flat_copies;
+    if (!p->graphics) {
+        xsh_rdna_compute_regs regs{};
+        const char* refusal = nullptr;
+        if (x->abi_version() < 13)
+            refusal = "compute stages need xshader ABI 13 (LDS, thread-group word)";
+        if (refusal != nullptr || !rdna_compute_options(p, &o, &regs, &refusal)) {
+            copy_message(message, message_bytes, refusal);
+            s.state = 2;
+            return false;
+        }
+    } else {
+        o.size = kXshRdnaOptionsSize12;
+        o.stage = k == 0 ? 3 : 2; // fragment, vertex
+        o.wave_size = 64;
+        o.bary_i = 0; // pixel shaders: center barycentrics I, J in v0, v1
+        o.bary_j = 1;
+        o.user_sgprs = 13;
+        o.push_offset = k == 0 ? 16 : 0;
+        o.tgid_sgpr[0] = o.tgid_sgpr[1] = o.tgid_sgpr[2] = -1;
+        o.local_size[0] = 32;
+        o.local_size[1] = o.local_size[2] = 1;
+        o.local_id_vgprs = 1;
+        // The vertex stage writes the flat copies its pixel stage reads (attributes read both flat
+        // and interpolated): the pixel stage (0) is translated first.
+        if (k == 1 && p->stages > 0) {
+            char ignored[8] = {};
+            if (rdna_translate_stage(p, 0, ignored, sizeof ignored))
+                o.param_copies = p->stage[0].flat_copies;
+        }
     }
     XshRdnaResult* r = x->translate_rdna(p->blob[2 + 2 * k], p->bytes[2 + 2 * k], &o);
     if (r == nullptr) {
@@ -688,7 +756,16 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         if (r->texture_count > kMaxTextures || r->node_count > 4096) {
             s.texture_count = kMaxTextures + 1; // refused at draw time
         } else if (r->texture_count != 0) {
-            __builtin_memcpy(s.textures, r->textures, r->texture_count * sizeof(TextureRef));
+            if (o.size == kXshRdnaOptionsSize12) {
+                __builtin_memcpy(s.textures, r->textures, r->texture_count * sizeof(TextureRef));
+            } else {
+                const auto* t13 = reinterpret_cast<const XshRdnaTexture13*>(r->textures);
+                for (uint32_t i = 0; i < r->texture_count; ++i) {
+                    s.textures[i] = t13[i].ref;
+                    if (t13[i].dim == 2)
+                        s.texture_count = kMaxTextures + 1; // a 3D pair: refused at dispatch
+                }
+            }
             s.nodes = static_cast<ExprNode*>(
                 HeapAlloc(GetProcessHeap(), 0, r->node_count * sizeof(ExprNode)));
             if (s.nodes != nullptr) {
@@ -697,20 +774,16 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
             }
         }
     }
-    if (message_bytes != 0) {
-        uint32_t i = 0;
-        for (; r->base.message != nullptr && r->base.message[i] != 0 && i + 1 < message_bytes; ++i)
-            message[i] = r->base.message[i];
-        message[i] = 0;
-    }
+    copy_message(message, message_bytes, r->base.message);
     x->release_rdna(r);
     s.state = ok ? 1 : 2;
     return ok;
 }
 
 // Diagnostic (D3D12XS_RDNA_PROBE=1, off by default): translate every distinct stage code of the
-// graphics pipelines as they are registered, to measure how many of the title's stages the
-// RDNA2 frontend accepts. Translation is otherwise on demand. Counts are per distinct code hash.
+// ISA pipelines as they are registered, to measure how many of the title's stages the RDNA2
+// frontend accepts. Translation is otherwise on demand. Counts are per distinct code hash (for
+// compute, per code and register blob: the same code may run as wave32 and wave64).
 void rdna_probe(IsaPipeline* p) {
     static constinit int enabled = 0; // 0 unknown, 1 off, 2 on
     if (enabled == 0) {
@@ -721,8 +794,11 @@ void rdna_probe(IsaPipeline* p) {
         return;
     static constinit uint64_t seen[1 << 15] = {};
     static constinit uint32_t failed_logged = 0;
+    static constinit uint32_t compute_ok = 0, compute_failed = 0;
     for (uint32_t k = 0; k < p->stages && k < 2; ++k) {
-        const uint64_t h = p->code_hash[k] | 1;
+        uint64_t h = p->code_hash[k] | 1;
+        if (!p->graphics)
+            h = (h ^ fnv1a64(p->blob[0], p->bytes[0]) * 0x9e3779b97f4a7c15ull) | 1;
         uint32_t i = static_cast<uint32_t>(h >> 7) & ((1u << 15) - 1);
         bool known = false;
         while (seen[i] != 0) {
@@ -737,6 +813,30 @@ void rdna_probe(IsaPipeline* p) {
         seen[i] = h;
         char msg[200];
         const bool ok = rdna_translate_stage(p, k, msg, sizeof msg);
+        if (!p->graphics) {
+            const uint32_t n = ok ? ++compute_ok : ++compute_failed;
+            xsh_rdna_compute_regs regs{};
+            const bool decoded = xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], &regs) != 0;
+            if ((!ok && failed_logged++ < 20000) || (ok && rt::should_log(n, 32))) {
+                Line l;
+                l.str(ok ? "d3d12_xs.dll: rdna compute stage translated"
+                         : "d3d12_xs.dll: rdna compute stage NOT translated")
+                    .kv("code_hash", p->code_hash[0])
+                    .kv("code_bytes", p->bytes[2]);
+                if (decoded)
+                    l.kv("wave", regs.wave_size)
+                        .kv("threads_x", regs.threads[0])
+                        .kv("threads_y", regs.threads[1])
+                        .kv("threads_z", regs.threads[2])
+                        .kv("lds_bytes", regs.lds_bytes)
+                        .kv("tg_size_sgpr", static_cast<uint32_t>(regs.tg_size_sgpr));
+                l.kv("translated", compute_ok).kv("failed", compute_failed);
+                if (!ok)
+                    l.str(" message=").str(msg);
+                l.emit();
+            }
+            continue;
+        }
         stats::add(ok ? (k == 0 ? stats::kRdnaPsOk : stats::kRdnaVsOk)
                       : (k == 0 ? stats::kRdnaPsFailed : stats::kRdnaVsFailed));
         if (!ok && failed_logged++ < 20000)
@@ -874,8 +974,7 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
                graphics ? "ID3D12PipelineState(ISA graphics)" : "ID3D12PipelineState(ISA compute)",
                &kPipelineIid};
     p->refs = 1;
-    if (graphics)
-        rdna_probe(p);
+    rdna_probe(p);
     *out = p;
     return kOk;
 }
