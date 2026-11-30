@@ -54,4 +54,22 @@ constexpr FormatInfo format_info(uint32_t f) {
     return {0, 0, false};
 }
 
+// Depth-stencil formats as AMD stores them: a depth plane and, when the format has stencil, a
+// separate 8-bit stencil plane (Mesa radv / AMD addrlib, MIT: depth and stencil are distinct
+// surfaces; D24 is kept in a 32-bit depth word). depth_bytes 0: not a depth-stencil format.
+struct DepthPlanes {
+    uint8_t depth_bytes;
+    bool stencil;
+};
+constexpr DepthPlanes depth_planes(uint32_t f) {
+    switch (f) {
+    case 19: case 20: return {4, true};  // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT
+    case 40: return {4, false};          // D32_FLOAT
+    case 44: case 45: return {4, true};  // R24G8_TYPELESS, D24_UNORM_S8_UINT
+    case 55: return {2, false};          // D16_UNORM
+    case 118: return {2, true};          // D16_UNORM_S8_UINT (Xbox)
+    default: return {0, false};
+    }
+}
+
 } // namespace rt

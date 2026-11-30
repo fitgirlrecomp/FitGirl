@@ -89,7 +89,11 @@ HRESULT computer_copy_into_subresource(Computer* c, void* memory, uint32_t plane
     rt::SubresourceLayout l{};
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
+    // Depth-stencil data is not stored in the linear layout (depth lives in Vulkan images, and
+    // the size reported for depth formats counts separate depth and stencil planes, which the
+    // linear layout of their DXGI element size can exceed): refused.
     const bool ok = memory != nullptr && src != nullptr && plane == 0 &&
+                    rt::depth_planes(c->shape.format).depth_bytes == 0 &&
                     rt::subresource_layout(c->shape, subresource, &l) && src_row_pitch >= l.row_bytes;
     if (rt::should_log(n, 32) || !ok)
         Line()
