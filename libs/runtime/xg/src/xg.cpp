@@ -30,6 +30,13 @@
 // (exe+0x1403441f0) and reads its packs with it (tools/ttdb-resource-sizes). LIMITATION:
 // this layer stores textures linearly, so a tile index is not a rectangle of that memory: a
 // tiled texture's contents placed by tile cannot be sampled correctly yet.
+// Method 6 (vtable +0x30): GetTexelElementOffsetBytes, as the title calls it (exe+0x145151e7d,
+// boot vulkan combined-diag-headless: the stop after d3d12_xs slot 62): (this, plane 0, mip,
+// UINT64 x, UINT y, UINT z_or_slice, UINT sample 0, 0) -> UINT64 byte offset, which the title adds
+// to the resource's memory. Its fallback for other layouts (exe+0x145151db8) computes the same by
+// hand, x and y in texels (>> 2 for BC blocks). Answered in the layer's linear layout, the one
+// CopyIntoSubresource writes and d3d12_xs reads. Offsets it cannot describe (another plane, MSAA,
+// a mip or slice out of range) stop with a diagnostic instead of letting the title write elsewhere.
 // Other methods are diagnostic slots.
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
@@ -125,6 +132,41 @@ HRESULT computer_copy_into_subresource(Computer* c, void* memory, uint32_t plane
             __builtin_memcpy(dst + z * l.slice_pitch + uint64_t{y} * l.row_pitch,
                              s + z * src_slice + uint64_t{y} * src_row_pitch, l.row_bytes);
     return kOk;
+}
+
+uint64_t computer_texel_offset(Computer* c, uint32_t plane, uint32_t mip, uint64_t x, uint32_t y,
+                               uint32_t z_or_slice, uint32_t sample) {
+    const bool is_3d = c->shape.dimension == 4;
+    const uint32_t mips = rt::mip_count(c->shape);
+    const rt::FormatInfo f = rt::format_info(c->shape.format);
+    rt::SubresourceLayout l{};
+    const bool ok = plane == 0 && sample == 0 && mip < mips && f.bytes != 0 &&
+                    rt::subresource_layout(c->shape, mip + (is_3d ? 0 : z_or_slice * mips), &l) &&
+                    (!is_3d || z_or_slice < l.depth) && y / f.block < l.rows &&
+                    (x / f.block) * f.bytes < l.row_bytes;
+    const uint64_t offset = !ok ? 0
+                                : l.offset + (is_3d ? z_or_slice * l.slice_pitch : 0) +
+                                      uint64_t{y / f.block} * l.row_pitch + (x / f.block) * f.bytes;
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 32) || !ok)
+        Line()
+            .str("xg_xs.dll: GetTexelElementOffsetBytes #")
+            .dec(n)
+            .kv("plane", plane)
+            .kv("mip", mip)
+            .kv("x", x)
+            .kv("y", y)
+            .kv("z_or_slice", z_or_slice)
+            .kv("sample", sample)
+            .kv("offset", offset)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(ok ? "" : " (not describable: stop)")
+            .emit();
+    if (!ok)
+        rt::stub("xg_xs.dll", "GetTexelElementOffsetBytes (texel not in the layer's layout)",
+                 __builtin_return_address(0), plane, mip, x, z_or_slice);
+    return offset;
 }
 
 HRESULT computer_resource_tiling(Computer* c, uint32_t* num_tiles, rt::PackedMipInfo* packed,
@@ -245,6 +287,7 @@ HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
     rt::com::init_vtable_once(g_vt_computer, &once, [](void**) {
         g_vt_computer[1] = reinterpret_cast<void*>(&computer_add_ref);
         g_vt_computer[2] = reinterpret_cast<void*>(&computer_release);
+        g_vt_computer[6] = reinterpret_cast<void*>(&computer_texel_offset);
         g_vt_computer[8] = reinterpret_cast<void*>(&computer_copy_into_subresource);
         g_vt_computer[10] = reinterpret_cast<void*>(&computer_resource_tiling);
     });
