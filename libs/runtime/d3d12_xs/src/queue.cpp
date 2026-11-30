@@ -218,6 +218,18 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
             srv_census_dump();
         }
     }
+    // D3D12XS_CENSUS_EVERY=N (diagnostic): the SRV census every Nth present, without a readback.
+    static constinit uint32_t census_every = 0xffffffffu;
+    if (census_every == 0xffffffffu) {
+        char v[12] = {};
+        const rt::DWORD len = GetEnvironmentVariableA("D3D12XS_CENSUS_EVERY", v, sizeof v);
+        uint32_t e = 0;
+        for (rt::DWORD i = 0; i < len && v[i] >= '0' && v[i] <= '9'; ++i)
+            e = e * 10 + static_cast<uint32_t>(v[i] - '0');
+        census_every = e;
+    }
+    if (census_every != 0 && n % census_every == 0)
+        srv_census_dump();
     note_present();
     // Show the first plane's render target (the plane description starts with the resource).
     if (entries != nullptr && count != 0 && entries[2] != 0)

@@ -991,10 +991,33 @@ void start(void) {
         put("presented center "); put_int((long)sample); put("\n");
         pass &= check("swapchain center shows the drawn rectangle, not the clear color",
                       near_(sample, px[6]) && !near_(sample, px[0]), 1);
+        /* Past the first three presents the presenter no longer waits: samples arrive when a
+         * slot retires. After 8 more presents and a flush, the newest sample is the last
+         * present's and still shows the rectangle (the source stayed alive in flight). */
+        {
+            typedef void (*info_fn)(unsigned long long*);
+            typedef unsigned (*flush_fn)(void);
+            info_fn info = (info_fn)GetProcAddress(dll, "XRuntimePresentInfo");
+            flush_fn flush = (flush_fn)GetProcAddress(dll, "XRuntimePresentFlush");
+            if (!info || !flush) finish(0, 0);
+            unsigned long long b4[4] = {0}, af[4] = {0};
+            info(b4);
+            for (int k = 0; k < 8; ++k)
+                ((present_fn)SLOT(queue, 32))(queue, 1, entry, 0);
+            const unsigned flushed = flush();
+            info(af);
+            pass &= check("8 asynchronous presents submitted, one swapchain",
+                          af[0] == b4[0] + 8 && af[1] == b4[1], 1);
+            pass &= check("flushed sample is the newest present's", af[2] == af[0], 1);
+            pass &= check("asynchronous present shows the drawn rectangle",
+                          near_(flushed, px[6]) && !near_(flushed, px[0]), 1);
+            pass &= check("present count includes the asynchronous ones",
+                          last(&sample) == before + 9, 1);
+        }
         unsigned long long junk_plane[2] = {(unsigned long long)queue, 0};
         unsigned long long junk[9] = {2, 1, (unsigned long long)junk_plane};
         ((present_fn)SLOT(queue, 32))(queue, 1, junk, 0);
-        pass &= check("a plane that is not a resource is not presented", last(&sample) == before + 1, 1);
+        pass &= check("a plane that is not a resource is not presented", last(&sample) == before + 9, 1);
         destroy_window(window);
     }
     finish(1, pass);

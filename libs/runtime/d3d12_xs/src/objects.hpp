@@ -305,7 +305,7 @@ void note_present(); // stall sampler: a present happened (crash_diag.cpp)
 uint32_t import_lock_owner(); // hang dump: thread id holding the import lock, 0 = free
 bool fence_value_promised(void* fence, uint64_t value, uint64_t* gpu, uint64_t* now);
 void rdna_trace_dump(const void* presented);
-void srv_census_dump(); // diagnostic: texture SRVs without a T#, by reason / format / dimension // diagnostic: re-read the inputs of the last recorded RDNA draws
+void srv_census_dump(); // diagnostic: texture SRVs by outcome / format / dimension / layout // diagnostic: re-read the inputs of the last recorded RDNA draws
 void resource_watch_protect(void* page); // D3D12XS_RESOURCE_WATCH: diagnostics only
 bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and

@@ -159,5 +159,9 @@ window created observed=1 expected=1 ok
 render target presented observed=1 expected=1 ok
 presented center 1083794995
 swapchain center shows the drawn rectangle, not the clear color observed=1 expected=1 ok
+8 asynchronous presents submitted, one swapchain observed=1 expected=1 ok
+flushed sample is the newest present's observed=1 expected=1 ok
+asynchronous present shows the drawn rectangle observed=1 expected=1 ok
+present count includes the asynchronous ones observed=1 expected=1 ok
 a plane that is not a resource is not presented observed=1 expected=1 ok
 result PASS

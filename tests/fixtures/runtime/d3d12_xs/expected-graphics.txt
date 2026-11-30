@@ -10,4 +10,9 @@ viewport and scissor preserve exact clear region observed=1 expected=1 ok
 graphics readback preserves buffer canaries observed=1 expected=1 ok
 graphics retirement reclaims vertex index and upload allocation observed=1 expected=1 ok
 rendered geometry presents with verified swapchain pixel observed=1 expected=1 ok
+60 presents each show their own frame observed=1 expected=1 ok
+60 presents into one window reuse its swapchain observed=1 expected=1 ok
+resized window presents the frame observed=1 expected=1 ok
+resized window rebuilds the swapchain once observed=1 expected=1 ok
+a new window gets its own swapchain and shows the frame observed=1 expected=1 ok
 result PASS
