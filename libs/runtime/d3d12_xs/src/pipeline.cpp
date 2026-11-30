@@ -604,6 +604,11 @@ struct IsaPipeline {
     // RDNA2 stage translation, on demand (rdna_stage): 0 not tried, 1 translated, 2 failed.
     RdnaStage stage[kIsaMaxStages];
     void* gpu_cache[2]; // executable VkPipelines when the title binds this pipeline directly
+    // Compute (D3D12XS_RDNA_COMPUTE=1): the VkPipeline of the translated stage, built at the
+    // first Dispatch (isa_compute_prepare). State 0 not tried, 1 built, 2 refused (`refusal`).
+    uint8_t compute_state;
+    VkPipeline compute_vk;
+    const char* compute_refusal;
 };
 uint32_t isa_pipeline_add_ref(IsaPipeline* p) {
     return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
@@ -622,6 +627,10 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
         }
         graphics_release_pipeline(p->gpu_cache[0]);
         graphics_release_pipeline(p->gpu_cache[1]);
+        if (p->compute_vk != VK_NULL_HANDLE) {
+            const auto& b = vkb::get();
+            b.destroy_pipeline(b.device, p->compute_vk, nullptr);
+        }
         if (p->root_signature) {
             auto* root = static_cast<Object*>(p->root_signature);
             using Release = uint32_t (*)(Object*);
@@ -1437,6 +1446,191 @@ uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k) {
         k >= p->stages)
         return 0;
     return p->code_hash[k];
+}
+
+namespace {
+// The device runs the translator's model: one 32-wide subgroup per wave (translate.hpp), with
+// ballot and shuffle in compute. Queried once through vkGetPhysicalDeviceProperties2.
+bool subgroups_fit() {
+    static constinit int state = 0; // 0 unknown, 1 yes, 2 no
+    if (state != 0)
+        return state == 1;
+    const auto& b = vkb::get();
+    auto props2 = b.get_instance_proc != nullptr
+                      ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+                            b.get_instance_proc(b.instance, "vkGetPhysicalDeviceProperties2"))
+                      : nullptr;
+    VkPhysicalDeviceSubgroupProperties sub{};
+    sub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 p{};
+    p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p.pNext = &sub;
+    if (props2 != nullptr && b.physical != VK_NULL_HANDLE)
+        props2(b.physical, &p);
+    const VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool ok = sub.subgroupSize == 32 && (sub.supportedOperations & need) == need &&
+                    (sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+    Line().str("d3d12_xs.dll: RDNA compute: device subgroups").kv("size", sub.subgroupSize)
+        .kv("operations", sub.supportedOperations).str(ok ? " (usable)" : " (NOT usable: compute ISA dispatch refused)").emit();
+    state = ok ? 1 : 2;
+    return ok;
+}
+
+// One pipeline layout for every ISA compute stage: the user SGPRs s0..s31 as push words 0..31
+// (translate.hpp: s[0 .. user_sgprs) from push constants at push_offset 0); no descriptor sets
+// (image_sample is not bound on this path yet).
+VkPipelineLayout isa_compute_layout() {
+    static constinit VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (layout != VK_NULL_HANDLE)
+        return layout;
+    const auto& b = vkb::get();
+    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, kIsaComputePushBytes};
+    VkPipelineLayoutCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    ci.pushConstantRangeCount = 1;
+    ci.pPushConstantRanges = &push;
+    if (b.max_push_constants < kIsaComputePushBytes ||
+        b.create_pipeline_layout(b.device, &ci, nullptr, &layout) != VK_SUCCESS)
+        layout = VK_NULL_HANDLE;
+    return layout;
+}
+
+// The descriptor-table records of a compute stage's metadata blob ("isa-meta", the second blob
+// of the stage). Layout, observed on the title's compute pipelines (boot s15-cs: the dispatched
+// programs 311b9e5f, 69d96b2f, 653c7925 and the RAI-14 census of the corpus): dword 0 0x403,
+// dword 1 the blob size - 0x14, then from dword 6 records of 8 dwords; tag 0x41 is
+// {0x41, kind, dword offset in the table, register, space, 0x105xx (xx: descriptor dwords),
+// ~0, 0} with kind 0x300 SRV, 0x302 CBV, 0x303 UAV (the code's s_load offsets from its table
+// pointer are these offsets * 4, sizes 8 for T#s and 4 for V#s); tags 0x42 / 0x43 follow (not
+// used here). Every record field other than offset, size and kind is ASSUMED meaningless here.
+uint32_t parse_table_records(const uint8_t* blob, uint64_t bytes, IsaTableRecord* out, uint32_t max,
+                             bool* ok) {
+    *ok = false;
+    if (blob == nullptr || bytes < 24 || (bytes & 3) != 0)
+        return 0;
+    const auto* w = reinterpret_cast<const uint32_t*>(blob);
+    const uint64_t n = bytes / 4;
+    if (w[0] != 0x403 || uint64_t{w[1]} + 0x14 != bytes)
+        return 0;
+    uint32_t count = 0;
+    for (uint64_t i = 6; i + 8 <= n; i += 8) {
+        if (w[i] == 0x43)
+            break;
+        if (w[i] != 0x41)
+            continue;
+        const uint32_t kind = w[i + 1], size = w[i + 5] & 0xff;
+        if ((kind != 0x300 && kind != 0x302 && kind != 0x303) || (w[i + 5] >> 8) != 0x105 ||
+            (size != 4 && size != 8) || count == max)
+            return 0;
+        out[count++] = IsaTableRecord{kind, w[i + 2], size};
+    }
+    *ok = true;
+    return count;
+}
+} // namespace
+
+bool isa_compute_prepare(const void* pso, IsaCompute* out, const char** refusal, char* message,
+                         uint32_t message_bytes) {
+    auto* p = const_cast<IsaPipeline*>(static_cast<const IsaPipeline*>(pso));
+    if (p == nullptr || p->header.magic != rt::com::kObjectMagic || p->header.vtable != g_vt_isa_pipeline ||
+        p->graphics || p->stages != 1) {
+        *refusal = "not an ISA compute pipeline";
+        return false;
+    }
+    static constinit void* lock = nullptr;
+    AcquireSRWLockExclusive(&lock);
+    copy_message(message, message_bytes, "");
+    if (p->compute_state == 0) {
+        const char* why = nullptr;
+        char msg[160] = {};
+        xsh_rdna_compute_regs regs{};
+        const bool decoded = xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], &regs) != 0;
+        bool records_ok = false;
+        IsaTableRecord records[kIsaMaxTableRecords];
+        p->compute_state = 2;
+        if (!rdna_translate_stage(p, 0, msg, sizeof msg))
+            why = "compute stage did not translate";
+        else if (!decoded)
+            why = "compute register blob a is not of the observed layout";
+        else if (p->stage[0].texture_count != 0)
+            why = "compute stage samples textures (image_sample): not bound on this path yet";
+        else if (parse_table_records(p->blob[3], p->bytes[3], records, kIsaMaxTableRecords, &records_ok),
+                 !records_ok)
+            why = "compute metadata blob is not of the observed layout";
+        else if (!subgroups_fit())
+            why = "device subgroups are not 32 wide with ballot and shuffle";
+        else if (regs.lds_bytes > vkb::get().limits.maxComputeSharedMemorySize)
+            why = "workgroup LDS exceeds the device's shared memory";
+        else if ((regs.threads[0] * regs.threads[1] * regs.threads[2] + regs.wave_size - 1) / regs.wave_size * 32 >
+                 vkb::get().limits.maxComputeWorkGroupInvocations)
+            why = "workgroup exceeds the device's invocations";
+        else if (isa_compute_layout() == VK_NULL_HANDLE)
+            why = "compute pipeline layout could not be created";
+        if (why == nullptr) {
+            const auto& b = vkb::get();
+            VkShaderModuleCreateInfo smci{};
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = p->stage[0].word_count * 4;
+            smci.pCode = p->stage[0].words;
+            VkShaderModule module = VK_NULL_HANDLE;
+            // Guest addresses are only meaningful through the VA table (SpecId 100; its default 0
+            // would take them as device addresses).
+            const uint64_t table = va_table_device_address();
+            VkResult vr = table != 0 ? b.create_shader_module(b.device, &smci, nullptr, &module)
+                                     : VK_ERROR_FEATURE_NOT_PRESENT;
+            if (vr == VK_SUCCESS) {
+                const VkSpecializationMapEntry entry{kVaTableSpecId, 0, 8};
+                VkSpecializationInfo spec{1, &entry, 8, &table};
+                VkComputePipelineCreateInfo ci{};
+                ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                ci.stage.module = module;
+                ci.stage.pName = "main";
+                ci.stage.pSpecializationInfo = &spec;
+                ci.layout = isa_compute_layout();
+                vr = b.create_compute_pipelines(b.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p->compute_vk);
+                b.destroy_shader_module(b.device, module, nullptr);
+            }
+            if (vr != VK_SUCCESS) {
+                p->compute_vk = VK_NULL_HANDLE;
+                why = table == 0 ? "no VA table (guest addresses cannot be translated)"
+                                 : "compute VkPipeline creation failed";
+            }
+            Line().str(vr == VK_SUCCESS ? "d3d12_xs.dll: RDNA compute VkPipeline built"
+                                        : "d3d12_xs.dll: RDNA compute VkPipeline FAILED")
+                .kv("code_hash", p->code_hash[0]).kv("VkResult", static_cast<uint32_t>(vr))
+                .kv("wave", regs.wave_size).kv("threads_x", regs.threads[0]).kv("threads_y", regs.threads[1])
+                .kv("threads_z", regs.threads[2]).kv("lds_bytes", regs.lds_bytes)
+                .kv("user_sgprs", regs.user_sgprs).kv("user_reads", p->stage[0].user_sgpr_reads).emit();
+        } else {
+            Line().str("d3d12_xs.dll: RDNA compute stage refused: ").str(why)
+                .kv("code_hash", p->code_hash[0]).str(msg[0] != 0 ? " message=" : "").str(msg).emit();
+        }
+        copy_message(message, message_bytes, msg);
+        if (why == nullptr) {
+            p->compute_state = 1;
+            stats::add(stats::kComputePipelines);
+        }
+        p->compute_refusal = why;
+    }
+    const bool ok = p->compute_state == 1;
+    if (ok) {
+        xsh_rdna_compute_regs regs{};
+        xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], &regs);
+        bool records_ok = false;
+        out->pipeline = p->compute_vk;
+        out->layout = isa_compute_layout();
+        out->user_sgprs = regs.user_sgprs;
+        out->user_sgpr_reads = p->stage[0].user_sgpr_reads;
+        out->code_hash = p->code_hash[0];
+        out->record_count =
+            parse_table_records(p->blob[3], p->bytes[3], out->records, kIsaMaxTableRecords, &records_ok);
+    } else {
+        *refusal = p->compute_refusal;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return ok;
 }
 
 // Diagnostics: the RDNA2 code of stage k (0 pixel, 1 vertex) of a final graphics pipeline.

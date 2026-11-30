@@ -496,6 +496,28 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
 // pipeline objects; false for anything else (pipeline.cpp).
 bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);
 uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k); // diagnostics; 0: not ISA
+// Helios (compute): an ISA compute pipeline (slot 67) made runnable at Dispatch
+// (D3D12XS_RDNA_COMPUTE=1, commandlist.cpp). One entry of the table the stage reads through its
+// table-pointer user SGPR, from its metadata blob (pipeline.cpp parse_table_records): kind 0x300
+// SRV, 0x302 CBV, 0x303 UAV; dword offset in the table; descriptor dwords (8 T#, 4 V#).
+struct IsaTableRecord {
+    uint32_t kind, offset, dwords;
+};
+constexpr uint32_t kIsaMaxTableRecords = 32;
+constexpr uint32_t kIsaComputePushBytes = 128; // user SGPRs s0..s31, push words 0..31
+struct IsaCompute {
+    VkPipeline pipeline;
+    VkPipelineLayout layout; // push constants only (kIsaComputePushBytes)
+    uint32_t user_sgprs;      // RSRC2.USER_SGPR
+    uint32_t user_sgpr_reads; // s0..s31 the program reads before writing them
+    uint64_t code_hash;
+    uint32_t record_count;
+    IsaTableRecord records[kIsaMaxTableRecords];
+};
+// Translates the stage and builds its VkPipeline on first use (kept in the pipeline). False with
+// `refusal` (a string literal) and the translator's `message` when the stage cannot run.
+bool isa_compute_prepare(const void* pso, IsaCompute* out, const char** refusal, char* message,
+                         uint32_t message_bytes);
 
 // Console device slots 67 (compute) and 57 (graphics) (pipeline.cpp).
 HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void* caller,
