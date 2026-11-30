@@ -301,6 +301,67 @@ void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint32_t
     full_barrier(l);
 }
 
+// Console list slot 62 (source VA, destination VA, bytes, flags), return ignored: a GPU copy of
+// `bytes` bytes between two guest addresses (ASSUMED from the one call site, exe+0x140979699:
+// not the public order's EndEvent, which takes no arguments). The title's buffer-creation helper
+// (exe+0x140979650) passes its object's optional initial-data pointer (+0x50; no call when it is
+// null), the new buffer's GPU address (+0x30 resolved through GetGPUVirtualAddress) and its size
+// (+0x24), flags 0, then flushes the list (exe+0x1409796d0): an upload, so the first address is
+// read and the second written (the order is ASSUMED from that; the public convention would put
+// the destination first). Recorded as vkCmdCopyBuffer between full barriers; title memory no
+// import holds yet is imported on demand (slot 71). NOT written, logged: flags other than 0
+// (not examined), overlapping ranges, and either range not importable, which includes every GPU-only
+// page mapping (queue slot 31: not visible to this layer's GPU yet; the first call in boot
+// vulkan-rai12 combined-headless wrote 16 KiB into such a mapping). A missed copy leaves the
+// destination stale; the title carries on (its next stop was later in the boot).
+void list_copy_bytes(CommandList* l, uint64_t source, uint64_t destination, uint32_t bytes,
+                     uint32_t flags) {
+    if (graphics_active(l)) { l->ownership->valid = false; return; }
+    static constinit uint64_t calls = 0, missed = 0;
+    log_call(&l->meta, 62, "copy bytes (source VA, destination VA, bytes, flags) -> vkCmdCopyBuffer",
+             &calls, __builtin_return_address(0), source, destination, bytes);
+    if (bytes == 0)
+        return;
+    VkBuffer src_buffer = VK_NULL_HANDLE, dst_buffer = VK_NULL_HANDLE;
+    uint64_t src_offset = 0, dst_offset = 0;
+    const char* missing = nullptr;
+    if (!l->recording)
+        missing = "closed list";
+    else if (flags != 0)
+        missing = "flags not examined";
+    else if (source > UINT64_MAX - bytes || destination > UINT64_MAX - bytes)
+        missing = "range wraps";
+    else if (source < destination + bytes && destination < source + bytes)
+        missing = "ranges overlap";
+    else {
+        if (!va_to_buffer(source, bytes, &src_buffer, &src_offset, l->ownership))
+            va_import_guest(source, bytes, l->ownership);
+        if (!va_to_buffer(destination, bytes, &dst_buffer, &dst_offset, l->ownership))
+            va_import_guest(destination, bytes, l->ownership);
+        if (!va_to_buffer(source, bytes, &src_buffer, &src_offset, l->ownership))
+            missing = "source not importable";
+        else if (!va_to_buffer(destination, bytes, &dst_buffer, &dst_offset, l->ownership))
+            missing = "destination not importable (a GPU-only page mapping?)";
+    }
+    if (missing != nullptr) {
+        if (rt::should_log(rt::bump(&missed), 16))
+            Line()
+                .str("d3d12_xs.dll: list slot 62: bytes NOT copied: ")
+                .str(missing)
+                .kv("source", source)
+                .kv("destination", destination)
+                .kv("bytes", bytes)
+                .kv("flags", flags)
+                .kv("missed", missed)
+                .emit();
+        return;
+    }
+    full_barrier(l);
+    const VkBufferCopy region{src_offset, dst_offset, bytes};
+    vkb::get().cmd_copy_buffer(l->cb, src_buffer, dst_buffer, 1, &region);
+    full_barrier(l);
+}
+
 // Console list slot 72 (address, a, b, c): the title passes base + index * 8 of its own array, 0,
 // 0, 1 (exe+0x142482b31): ASSUMED a 64-bit GPU timestamp write to `address` (slot 71's shape,
 // 8-byte entries). NOT IMPLEMENTED: nothing is written and every call is logged (the title reads
@@ -742,6 +803,7 @@ void list_setup() {
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
     g_vt_list[139] = reinterpret_cast<void*>(&list_reset_x);
     g_vt_list[32] = reinterpret_cast<void*>(&list_set_descriptor_heaps);
+    g_vt_list[62] = reinterpret_cast<void*>(&list_copy_bytes);
     g_vt_list[71] = reinterpret_cast<void*>(&list_write_value);
     g_vt_list[72] = reinterpret_cast<void*>(&list_write_timestamp);
     g_vt_list[146] = reinterpret_cast<void*>(&list_barrier);
