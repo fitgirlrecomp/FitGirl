@@ -175,6 +175,12 @@ struct RdnaDraw {
     int32_t scissor[4];
     alignas(4) uint8_t push[128];
     uint32_t vertex_count, instances, first_vertex, first_instance;
+    // DrawIndexedInstanced: vertex_count is the index count, first_vertex the first index, and
+    // vertex_offset the base vertex; the index buffer is the import holding the IA view.
+    bool indexed;
+    int32_t vertex_offset;
+    uint64_t index_buffer, index_offset; // VkBuffer handle, byte offset
+    uint32_t index_type;                 // VkIndexType
     void** cache;
     VkDescriptorSet* set_out; // receives the draw's texture set (may be null)
     // The pixel shader's textures (ps_textures of them). Each is either a render-target resource's
