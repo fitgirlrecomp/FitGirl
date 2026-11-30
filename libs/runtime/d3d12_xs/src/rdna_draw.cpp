@@ -58,11 +58,13 @@ struct RdnaState {
     float blend_factor[4];
     bool blend_factor_set; // D3D12 default is (1, 1, 1, 1)
     uint32_t stencil_ref;
-    // Root arguments by root index: kind 1 table handle, 2 CBV, 3 SRV, 4 UAV; value = handle / VA.
+    // Root arguments by root index: kind 1 table handle, 2 CBV, 3 SRV, 4 UAV; value = handle / VA;
+    // kind 5 root 32-bit constants, kept in consts[index] (up to 16 words per parameter).
     struct Arg {
         uint8_t kind;
         uint64_t value;
     } args[16];
+    uint32_t consts[16][16];
     uint32_t vertex_views; // count of IA vertex buffer views set (slot 48)
     struct Vb {
         uint64_t address;
@@ -135,6 +137,28 @@ void set_arg(CommandList* l, uint32_t index, uint8_t kind, uint64_t value) {
         return;
     }
     s->args[index] = {kind, value};
+}
+// Console slots 38 / 40: SetGraphicsRoot32BitConstant(index, value, offset) and
+// SetGraphicsRoot32BitConstants(index, count, data, offset) (public 34 / 36 plus the list shift;
+// 40 seen with (1, 2, data) at exe+0x140032472, boot s14). The values are recorded; which user
+// SGPRs a root constant reaches is not known yet, so a draw with root constants set is refused
+// (rdna_draw: "root constants") rather than run with shader inputs this layer does not supply.
+void set_root_constants(CommandList* l, uint32_t index, uint32_t count, const void* data,
+                        uint32_t offset) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 40, "SetGraphicsRoot32BitConstants (recorded; draws with them refused)",
+             &calls, __builtin_return_address(0), index, count, offset);
+    auto* s = rdna(l);
+    if (s == nullptr || index >= 16 || data == nullptr || offset + count > 16) {
+        Line().str("d3d12_xs.dll: graphics root constants out of range").kv("index", index)
+            .kv("count", count).kv("offset", offset).emit();
+        return;
+    }
+    __builtin_memcpy(&s->consts[index][offset], data, count * 4);
+    s->args[index] = {5, 0};
+}
+void set_root_constant(CommandList* l, uint32_t index, uint32_t value, uint32_t offset) {
+    set_root_constants(l, index, 1, &value, offset);
 }
 void set_root_table(CommandList* l, uint32_t index, uint64_t handle) { set_arg(l, index, 1, handle); }
 void set_root_cbv(CommandList* l, uint32_t index, uint64_t va) { set_arg(l, index, 2, va); }
@@ -436,6 +460,9 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         return refuse("no usable vertex buffer 0");
     if (s->args[0].kind != 1)
         return refuse("root parameter 0 is not a descriptor table");
+    for (uint32_t i = 0; i < 16; ++i)
+        if (s->args[i].kind == 5)
+            return refuse("root constants set (their user SGPRs are not mapped yet)", i);
     const uint64_t table_va = s->args[0].value;
     if ((table_va >> 32) != 0)
         return refuse("pixel-shader table address does not fit 32 bits", table_va);
@@ -629,6 +656,8 @@ void rdna_setup(void** vt) {
     vt[24] = reinterpret_cast<void*>(&set_stencil_ref);
     vt[34] = reinterpret_cast<void*>(&set_root_signature);
     vt[36] = reinterpret_cast<void*>(&set_root_table);
+    vt[38] = reinterpret_cast<void*>(&set_root_constant);
+    vt[40] = reinterpret_cast<void*>(&set_root_constants);
     vt[42] = reinterpret_cast<void*>(&set_root_cbv);
     vt[44] = reinterpret_cast<void*>(&set_root_srv);
     vt[46] = reinterpret_cast<void*>(&set_root_uav);
