@@ -221,3 +221,63 @@ TEST_CASE("rdna T#: integer and unknown formats are refused (negative controls)"
         CHECK_FALSE(describe_texture(std::span<const uint32_t, 8>(u, 8)).has_value());
     }
 }
+
+// The rebased view's claim, checked against the layout itself: every subresource of the view lies
+// at the same relative offset in the resource as in a texture of the rebased extent; and the
+// refused case (an array view of part of the mip chain) is one where that does not hold.
+TEST_CASE("rebased texture views: exact for one slice or whole mip chains, refused otherwise") {
+    struct Shape {
+        uint32_t w, h, layers, mips, format;
+    };
+    const Shape shapes[] = {{256, 256, 1, 9, 28},
+                            {1280, 720, 6, 11, 56},
+                            {100, 37, 3, 7, 71},
+                            {64, 64, 8, 7, 98},
+                            {3, 5, 2, 3, 10}};
+    int checked = 0;
+    for (const Shape& sh : shapes) {
+        const rt::TextureShape r{
+            3,        sh.w, sh.h, static_cast<uint16_t>(sh.layers), static_cast<uint16_t>(sh.mips),
+            sh.format};
+        for (uint32_t fm = 0; fm < sh.mips; ++fm)
+            for (uint32_t lv = 1; fm + lv <= sh.mips; ++lv)
+                for (uint32_t fs = 0; fs < sh.layers; ++fs)
+                    for (uint32_t ns = 1; fs + ns <= sh.layers; ++ns) {
+                        rt::RebasedView v{};
+                        const bool ok = rt::rebase_texture_view(r, fm, lv, fs, ns, &v);
+                        const rt::TextureShape t{3,
+                                                 v.width,
+                                                 v.height,
+                                                 static_cast<uint16_t>(ns),
+                                                 static_cast<uint16_t>(lv),
+                                                 sh.format};
+                        bool same = ok;
+                        for (uint32_t s = 0; ok && s < ns; ++s)
+                            for (uint32_t m = 0; m < lv; ++m) {
+                                rt::SubresourceLayout a{}, b{};
+                                REQUIRE(rt::subresource_layout(r, (fs + s) * sh.mips + fm + m, &a));
+                                REQUIRE(rt::subresource_layout(t, s * lv + m, &b));
+                                same &= a.offset == v.offset + b.offset && a.bytes == b.bytes &&
+                                        a.row_pitch == b.row_pitch;
+                            }
+                        CAPTURE(sh.w);
+                        CAPTURE(fm);
+                        CAPTURE(lv);
+                        CAPTURE(fs);
+                        CAPTURE(ns);
+                        CHECK(ok == (ns == 1 || (fm == 0 && lv == sh.mips)));
+                        if (ok)
+                            CHECK(same);
+                        ++checked;
+                    }
+    }
+    CHECK(checked > 300);
+    // Control: the refused shape really is inexact (slices 1-2, mips 1..: the slice stride of a
+    // texture of the rebased size is smaller than the resource's).
+    const rt::TextureShape r{3, 64, 64, 4, 7, 28};
+    rt::SubresourceLayout a{}, b{}, first{};
+    REQUIRE(rt::subresource_layout(r, 1 * 7 + 1, &first));
+    REQUIRE(rt::subresource_layout(r, 2 * 7 + 1, &a));
+    REQUIRE(rt::subresource_layout({3, 32, 32, 2, 6, 28}, 1 * 6 + 0, &b));
+    CHECK(a.offset != first.offset + b.offset);
+}
