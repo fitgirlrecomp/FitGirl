@@ -1,0 +1,92 @@
+# Nexus handoff: progression past Legal Notices (RAI-6)
+
+Branch `nexus/progression` (worktree /home/raineri/fitgirl-work/nexus, from `main` @ 74b85dd).
+Own build (`build/debug`), boot prefixes and logs under `out/` (untracked). Boots: `out/boot-nexus.sh`
+(fresh WINEPREFIX per run, prefix and game copy deleted after the run, GPU held only around the
+title run through `/home/raineri/fitgirl-work/bin/gpu-run`).
+
+## State (2026-11-30)
+
+The ~4 s-after-A boot failures were two distinct defects.
+
+1. **Access violations on live title objects in scatter-mapped pages (xmem): fixed** in 76aee2e
+   (unmaps inside a view hide pages with VirtualProtect instead of re-mapping their neighbours; a
+   ring of recent remap windows in the fault handler). Reproducer `xmem_window_late` (fails 5/5 on
+   74b85dd) and `xmem_hidden` with its `XMEM_HIDE=0` control. Boots n2, n4, b1-1..3 after the fix:
+   no access violation in 5/5. Remaining exposure: a different page into one slot of a multi-page
+   view still splits the view (counter `xmem: split maps shown pages again`, fires in every boot;
+   no fault seen from it yet).
+
+2. **The title's read-planner int3 (exe+0x144ffd879): root cause CONFIRMED, fix belongs to Vulkan
+   (d3d12_xs texture sizing).** With (1) fixed it is deterministic: 5/5 boots stop at the same int3,
+   same request (offset 0xe3a20000 of `data/ttdb/maps/ttdb_maps_5_7.ttpf`, 0x1000 bytes).
+   Chain, from the stack dumps (`XCRDAPI_INT3_DUMP=1`) and the disassembly:
+   - the planner (exe+0x144ffd520) splits a read along the pack's chunk table and stops when a
+     compressed chunk would be read in part; chunk 37753 at page 0xe3a20 is zlib, 4 pages;
+   - the read comes from the resource streamer (exe+0x1443c4850), which reads
+     `typeTable[type].levelPages[k] * 4 KiB`; type 0x261 says 1 page;
+   - the type table (BSS at exe+0x149c3e1d0) is filled by exe+0x1451fb7c7 from the pack's ETPF
+     resource record (descriptor 0x012000581000c07f: 128x4, 1 mip, DXGI 11 R16G16B16A16_UNORM) with
+     the size from **ID3D12Device::GetResourceAllocationInfo** (exe+0x140343e80, device slot 25,
+     Alignment 4096 first);
+   - d3d12_xs answers 0x1000 (`rt::resource_bound_bytes` treats mip 0 as a packed mip tail because
+     its height 4 is below the 16-row 4 KiB block); the console's footprint is 4 KiB blocks of 32x16
+     elements, 4 x 1 blocks = 0x4000, which is the pack's own span for that resource.
+   Excluded: xcrdapi data delivery (no `request failed`; codec-8 chunks inflate to exactly their
+   span), `destination_page_offset` (b1-3 logged none), a wrong shard (only shard 5 has a chunk
+   boundary at that page), memory corruption (the offset is a real chunk start).
+
+## Reproducer (CPU only)
+
+`tools/ttdb-resource-sizes` (79437fc): decodes every RDS5 pack's chunk table and ETPF records,
+sizes each resource with the layer's `rt::resource_bound_bytes` and runs the planner's checks.
+`ctest -R ttdb_resource_sizes` after configuring with
+`-DHARNESS_TTDB_DIR=/home/raineri/GTA6/GrandTheftAuto6/data/ttdb` (opt-in: game data outside the
+repository; the test FAILS until the estimate is corrected).
+
+| Size rule | Resources | Equal to pack footprint | Smaller | Larger | Planner stops |
+|---|---|---|---|---|---|
+| current (`main`) | 87993 | 84587 | 3384 | 22 | 3392 (incl. record 13651 = the boot failure) |
+| candidate mip-tail rule (below) | 87993 | 87941 | 30 | 22 | 38 |
+
+Candidate rule (tested only in a copy of the header, `out/rds5/candidate-tail-rule.diff`, not
+committed: the file is Vulkan's): a 2D mip joins the packed tail only when it fits the tail in
+both axes (`w <= blk.w / 2 && h <= blk.h`, AMD addrlib's mip-tail dimensions), not when it is
+narrower than a block in either axis. The other 29 of the 30 smaller ones fit the D3D12 rule for
+small placement: 4 KiB alignment only when mip 0 of one slice fits 16 4 KiB tiles (64 KiB), else
+64 KiB alignment and blocks (1024x128 BC: 0x40000, not 0x20000). Open: 256x32 x8 R16_FLOAT
+arrays (1 record), and 22 mipmapped BC1 64x64 / 128x128 that the layer sizes one page larger than
+the pack (8 of them also stop the planner).
+
+## Requested from Vulkan (RAI-7, by comment)
+
+Correct `rt::resource_bound_bytes` / `small_resource` (libs/runtime/common/include/rt/
+resource_size.hpp, d3d12_xs allocation.cpp) as above, and check it against
+`ttdb_resource_sizes`. Expected after the fix: the boot passes exe+0x144ffd879.
+
+## Tests
+
+CPU-only subset (50 tests, GPU work refused by a wrapper set as `FITGIRL_GPU_RUN`) at 79437fc:
+50/50. GPU-dependent tests not run: suspended by the board until Vulkan confirms the centralized
+GPU lock. Last full suite: 116/116 at the start (needs DISPLAY=:1 for the swapchain fixtures).
+
+## Next
+
+1. After the size fix: boot (GPU, once allowed and disk above the 12 GiB guard) and look for the
+   next stop; then the progression items (stuck title states, platform services).
+2. The remaining xmem split case (different page into a slot of a multi-page view). Host
+   limits measured with out/scratch/host_window.c (Proton 10, CPU only): the plain split reads
+   zeros without a fault (194 zero reads in 1 of 4 runs of 2000 splits); mapping the surviving
+   parts inaccessible first is not possible here: MapViewOfFile3 with PAGE_GUARD | RW fails (87),
+   and a view mapped PAGE_NOACCESS cannot be made PAGE_READWRITE (VirtualProtect 87). Left:
+   avoid multi-page views where the title replaces single slots (XMEM_VIEW_PAGES cap; boot n3
+   with cap 1: no split at all, but it died of a null write at exe+0x142215c35 in a title
+   thread, cause unknown, one sample), or a Wine change.
+
+## Coordination
+
+The board's "multi-agent engineering architecture" brief was posted on RAI-6 but addresses the
+technical director; forwarded to Atlas on RAI-5 (comment eba80392) with Nexus's evidence-based
+input (consumer-owned contract tests like ttdb_resource_sizes, an ownership map for
+libs/runtime/common, ctest LABELS gpu, boot stop signatures as a regression metric, tracked
+handoffs, WIP commits before long runs).
