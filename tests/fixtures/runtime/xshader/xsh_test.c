@@ -50,7 +50,7 @@ void start(void) {
     free_fn release = (free_fn)GetProcAddress(dll, "xsh_result_free");
     pass &= ok("x1 exports present", version && translate && release);
     if (!(version && translate && release)) finish(1, 0);
-    pass &= ok("x2 ABI version 11 (user SGPR reads)", version() == 11);
+    pass &= ok("x2 ABI version 12 (flat copies)", version() == 12);
     translate_with_fn translate_with = (translate_with_fn)GetProcAddress(dll, "xsh_translate_with");
     pass &= ok("x2 xsh_translate_with exported", translate_with != 0);
     xsh_result* r = translate(0, 0);
@@ -70,6 +70,7 @@ void start(void) {
         unsigned size, stage, push_offset, user_sgprs, wave_size, bary_i, bary_j;
         int tgid_sgpr[3];
         unsigned local_size[3], local_id_vgprs, va_table_spec_id;
+        unsigned param_copies; /* ABI 12 */
     } rdna_options;
     typedef struct {
         xsh_result base;
@@ -87,7 +88,7 @@ void start(void) {
     if (rdna && rdna_free) {
         static const unsigned char code[] = {0xbc, 0x70, 0x00, 0x7e, 0x0f, 0x1c, 0x00, 0xf8,
                                              0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0xbf};
-        rdna_options o = {sizeof(rdna_options), 3, 16, 13, 64, 0, 1, {-1, -1, -1}, {32, 1, 1}, 1, 100};
+        rdna_options o = {sizeof(rdna_options), 3, 16, 13, 64, 0, 1, {-1, -1, -1}, {32, 1, 1}, 1, 100, 0};
         rdna_result* rr = rdna(code, sizeof code, &o);
         pass &= ok("x5 fragment stage translates: SPIR-V magic, MRT0 written, no textures",
                    rr && rr->base.status == 0 && rr->base.word_count > 5 &&
