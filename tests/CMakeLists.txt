@@ -135,6 +135,16 @@ if(HARNESS_HAVE_DXIL_SPIRV AND HARNESS_SHADER_CORPUS_DIR AND HARNESS_SHADER_CORP
     set_tests_properties(shader_corpus PROPERTIES TIMEOUT 600)
 endif()
 
+# This layer's texture sizes against the title's ttdb packs (outside the repository: set
+# HARNESS_TTDB_DIR to the game's data/ttdb directory): no resource read may hit the title's
+# compressed-chunk read-planning assertion (tools/ttdb-resource-sizes/main.cpp). CPU only.
+set(HARNESS_TTDB_DIR "" CACHE PATH "The title's data/ttdb directory for ttdb_resource_sizes")
+if(HARNESS_TTDB_DIR)
+    file(GLOB_RECURSE _ttdb_packs "${HARNESS_TTDB_DIR}/*.ttpf")
+    add_test(NAME ttdb_resource_sizes COMMAND ttdb-resource-sizes ${_ttdb_packs})
+    set_tests_properties(ttdb_resource_sizes PROPERTIES TIMEOUT 300)
+endif()
+
 # RDNA2 decoder against llvm-mc on the title's code blobs (isa-code-*.bin dumped by a boot
 # through D3D12XS_SHADER_DUMP; outside the repository). Needs llvm-mc-19.
 set(HARNESS_RDNA_CORPUS_DIR "" CACHE PATH "Directory of dumped RDNA2 code blobs (isa-code-*.bin) for rdna_corpus")
