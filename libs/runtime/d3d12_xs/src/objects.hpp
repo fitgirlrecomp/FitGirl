@@ -293,6 +293,9 @@ bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
 bool allocation_overlaps(uint64_t va, uint64_t bytes);
 bool resource_is_live(const void* p); // diagnostics only (no lock)
 void crash_diag_setup();
+uint32_t import_lock_owner(); // hang dump: thread id holding the import lock, 0 = free
+bool fence_value_promised(void* fence, uint64_t value, uint64_t* gpu, uint64_t* now);
+void rdna_trace_dump(); // diagnostic: re-read the inputs of the last recorded RDNA draws
 void resource_watch_protect(void* page); // D3D12XS_RESOURCE_WATCH: diagnostics only
 bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and

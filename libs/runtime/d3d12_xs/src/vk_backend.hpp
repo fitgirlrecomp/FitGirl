@@ -125,6 +125,7 @@ struct Backend {
 bool init();
 
 const Backend& get();
+uint32_t queue_lock_owner(); // hang dump: thread id holding the queue lock, 0 = free
 
 // Submits under the queue lock. Returns the VkResult.
 VkResult submit(const VkSubmitInfo2* infos, uint32_t count);

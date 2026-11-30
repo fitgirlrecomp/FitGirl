@@ -5,6 +5,7 @@
 #include <rt/diag.hpp>
 
 #include "objects.hpp"
+#include "vk_backend.hpp"
 
 extern "C" {
 struct MemInfo {
@@ -20,6 +21,15 @@ __declspec(dllimport) void* AddVectoredExceptionHandler(uint32_t, long (*)(void*
 __declspec(dllimport) rt::BOOL VirtualProtect(void*, size_t, rt::DWORD, rt::DWORD*);
 __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
 __declspec(dllimport) rt::DWORD GetCurrentThreadId();
+__declspec(dllimport) rt::DWORD GetCurrentProcessId();
+__declspec(dllimport) void* CreateToolhelp32Snapshot(rt::DWORD, rt::DWORD);
+__declspec(dllimport) rt::BOOL Thread32First(void*, void*);
+__declspec(dllimport) rt::BOOL Thread32Next(void*, void*);
+__declspec(dllimport) void* OpenThread(rt::DWORD, rt::BOOL, rt::DWORD);
+__declspec(dllimport) rt::DWORD SuspendThread(void*);
+__declspec(dllimport) rt::DWORD ResumeThread(void*);
+__declspec(dllimport) rt::BOOL GetThreadContext(void*, void*);
+__declspec(dllimport) rt::BOOL CloseHandle(void*);
 }
 
 namespace d3d {
@@ -85,6 +95,55 @@ long watch(const uint8_t* rec, uint8_t* ctx) {
     return -1;
 }
 
+// Every other thread of the process: its rip and the code-like addresses on its stack (the title's
+// image 0x140000000..0x14b000000, or a DLL above 0x6fff00000000). Logged when the title's hang
+// watchdog writes to address 0 (exe+0x142215c35): where the stalled threads wait.
+struct ThreadEntry { // THREADENTRY32
+    rt::DWORD size, usage, thread, process;
+    long base_priority, delta_priority;
+    rt::DWORD flags;
+};
+void dump_threads() {
+    void* snap = CreateToolhelp32Snapshot(0x4 /* TH32CS_SNAPTHREAD */, 0);
+    if (snap == reinterpret_cast<void*>(-1))
+        return;
+    const rt::DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    ThreadEntry e{};
+    e.size = sizeof e;
+    alignas(16) static uint8_t ctx[1232];
+    for (bool ok = Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e)) {
+        if (e.process != pid || e.thread == self)
+            continue;
+        void* t = OpenThread(0x1fffff /* THREAD_ALL_ACCESS */, 0, e.thread);
+        if (t == nullptr)
+            continue;
+        if (SuspendThread(t) != 0xffffffffu) {
+            __builtin_memset(ctx, 0, sizeof ctx);
+            *reinterpret_cast<uint32_t*>(ctx + 0x30) = 0x100003; // CONTEXT_AMD64 | CONTROL | INTEGER
+            if (GetThreadContext(t, ctx)) {
+                const uint64_t rip = *reinterpret_cast<uint64_t*>(ctx + 0xf8);
+                const uint64_t rsp = *reinterpret_cast<uint64_t*>(ctx + 0x98);
+                Line l;
+                l.str("d3d12_xs.dll: hang-dump thread").kv("tid", e.thread).kv("rip", rip).str(" stack:");
+                unsigned shown = 0;
+                // Our DLLs load below 0x6fffff100000 here (ntdll / kernel32 / wine above), the title
+                // at 0x140000000: those frames say where the thread waits.
+                for (unsigned i = 0; i < 2048 && shown < 24 && readable(rsp + 8 * i, 8); ++i) {
+                    const uint64_t v = reinterpret_cast<const uint64_t*>(rsp)[i];
+                    if ((v >= 0x140000000ull && v < 0x14b000000ull) || (v >= 0x6ffffe000000ull && v < 0x6fffff100000ull)) {
+                        l.str(" ").hex(v);
+                        ++shown;
+                    }
+                }
+                l.emit();
+            }
+            ResumeThread(t);
+        }
+        CloseHandle(t);
+    }
+    CloseHandle(snap);
+}
+
 long handler(void* pointers) {
     auto* const* ep = static_cast<void* const*>(pointers);
     const auto* rec = static_cast<const uint8_t*>(ep[0]);
@@ -99,6 +158,11 @@ long handler(void* pointers) {
         return 0; // EXCEPTION_CONTINUE_SEARCH
     const auto* info = reinterpret_cast<const uint64_t*>(rec + 0x20);
     auto reg = [&](unsigned off) { return *reinterpret_cast<const uint64_t*>(ctx + off); };
+    if (reg(0xf8) == 0x142215c35ull && info[1] == 0) {
+        Line().str("d3d12_xs.dll: the title's hang watchdog fired (exe+0x142215c35): threads now")
+            .kv("import_lock_owner", import_lock_owner()).kv("queue_lock_owner", vkb::queue_lock_owner()).emit();
+        dump_threads();
+    }
     Line().str("d3d12_xs.dll: crash-diag access violation")
         .kv("rip", reg(0xf8)).kv("kind", info[0]).kv("address", info[1]).emit();
     static const struct { const char* name; unsigned off; } regs[] = {

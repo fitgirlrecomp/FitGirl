@@ -73,6 +73,17 @@ HRESULT semaphore_op(Object* self, unsigned slot, void* fence, uint64_t value, b
     const VkSemaphore sem = fence_semaphore(fence);
     if (sem == VK_NULL_HANDLE)
         return kInvalidArg;
+    if (!signal) {
+        uint64_t gpu = 0, now = 0;
+        if (!fence_value_promised(fence, value, &gpu, &now)) {
+            static constinit uint64_t early = 0;
+            if (rt::should_log(rt::bump(&early), 16))
+                rt::Line().str("d3d12_xs.dll: GPU Wait before any Signal of that value")
+                    .kv("fence", reinterpret_cast<uint64_t>(fence)).kv("value", value)
+                    .kv("gpu_signaled", gpu).kv("now", now)
+                    .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
+        }
+    }
     VkSemaphoreSubmitInfo ss{};
     ss.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     ss.semaphore = sem;
@@ -200,8 +211,10 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
         const auto* plane = reinterpret_cast<const uint64_t*>(entries[2]);
         if (plane != nullptr)
             resource_dump_ppm(reinterpret_cast<const void*>(plane[0]), "frame");
-        if (every != 0)
+        if (every != 0) {
             stats::print_summary(); // runs ended by a timeout never reach the detach summary
+            rdna_trace_dump();
+        }
     }
     // Show the first plane's render target (the plane description starts with the resource).
     if (entries != nullptr && count != 0 && entries[2] != 0)
