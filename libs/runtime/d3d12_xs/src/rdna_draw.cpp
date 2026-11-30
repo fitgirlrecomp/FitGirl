@@ -38,6 +38,8 @@ struct ProbeMemInfo {
     rt::DWORD state, protect, type;
 };
 __declspec(dllimport) size_t VirtualQuery(const void*, ProbeMemInfo*, size_t);
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 }
 
 namespace {
@@ -242,6 +244,58 @@ void trace_inputs(const void* pso, uint64_t table, uint64_t cb, uint64_t cb_byte
         if (t.pso == pso && t.table == table && t.cb == cb)
             return;
     g_traced[g_traced_next++ % 4] = {pso, table, cb, cb_bytes};
+}
+
+// Render targets the recorded draws wrote since the last frame dump (diagnostic): each is read
+// back at the dump, next to the presented resource, to tell draws that produce nothing from
+// output that never reaches the presented image.
+struct TracedTarget {
+    const void* owner;
+    uint32_t width, height, draws, indexed;
+};
+// Each traced target holds a reference (taken here, dropped at the dump) so the dump never reads
+// a released resource; title threads record draws while the present thread dumps, so the table
+// is locked. Only active with D3D12XS_FRAME_DUMP_EVERY (without it a dangling, unlocked table made
+// the title's hang watchdog fire, 6 of 6 boots).
+constinit TracedTarget g_targets[16] = {};
+constinit uint32_t g_target_overflow = 0;
+constinit void* g_targets_lock = nullptr;
+int frame_dump_enabled() {
+    static constinit int on = 0; // 0 unknown, 1 off, 2 on
+    if (on == 0) {
+        char v[12] = {};
+        on = GetEnvironmentVariableA("D3D12XS_FRAME_DUMP_EVERY", v, sizeof v) != 0 && v[0] != '0' ? 2 : 1;
+    }
+    return on == 2;
+}
+int target_dump_enabled() {
+    static constinit int on = 0; // 0 unknown, 1 off, 2 on
+    if (on == 0) {
+        char v[4] = {};
+        on = GetEnvironmentVariableA("D3D12XS_TARGET_DUMP", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+    }
+    return on == 2;
+}
+void trace_target(const void* owner, uint32_t width, uint32_t height, bool indexed) {
+    if (!frame_dump_enabled() || owner == nullptr)
+        return;
+    AcquireSRWLockExclusive(&g_targets_lock);
+    bool found = false;
+    for (TracedTarget& t : g_targets) {
+        if (t.owner == owner || t.owner == nullptr) {
+            if (t.owner == nullptr) {
+                auto* o = static_cast<Object*>(const_cast<void*>(owner));
+                using AddRef = uint32_t (*)(Object*);
+                reinterpret_cast<AddRef>(o->vtable[1])(o);
+            }
+            t = {owner, width, height, t.draws + 1, t.indexed + (indexed ? 1u : 0u)};
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+        ++g_target_overflow;
+    ReleaseSRWLockExclusive(&g_targets_lock);
 }
 
 void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
@@ -675,6 +729,7 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         l->ownership->late = late;
     }
     stats::add(stats::kRdnaDrawsRecorded);
+    trace_target(d.owner, d.width, d.height, index != nullptr);
     if (index != nullptr)
         stats::add(stats::kRdnaIndexedRecorded);
     {
@@ -725,7 +780,39 @@ void rdna_pipeline_bound(CommandList* l, const void* final_pipeline) {
         s->pso = final_pipeline;
 }
 
-void rdna_trace_dump() {
+void rdna_trace_dump(const void* presented) {
+    TracedTarget taken[16];
+    AcquireSRWLockExclusive(&g_targets_lock);
+    for (uint32_t i = 0; i < 16; ++i) {
+        taken[i] = g_targets[i];
+        g_targets[i] = {};
+    }
+    const uint32_t overflow = g_target_overflow;
+    g_target_overflow = 0;
+    ReleaseSRWLockExclusive(&g_targets_lock);
+    for (TracedTarget& t : taken) {
+        if (t.owner == nullptr)
+            continue;
+        Line()
+            .str("d3d12_xs.dll: draw target since the last dump")
+            .kv("resource", reinterpret_cast<uint64_t>(t.owner))
+            .kv("width", t.width)
+            .kv("height", t.height)
+            .kv("draws", t.draws)
+            .kv("indexed", t.indexed)
+            .str(t.owner == presented ? " (the presented resource)" : "")
+            .emit();
+        // Reading targets back (D3D12XS_TARGET_DUMP=1) stalls the present thread for seconds per
+        // 4K target: in the first frames that trips the title's frame watchdog (boot s15: 8 of 8
+        // boots; a 3 s Sleep in its place did the same), so it is opt-in.
+        if (t.owner != presented && target_dump_enabled())
+            resource_dump_ppm(t.owner, "target");
+        auto* o = static_cast<Object*>(const_cast<void*>(t.owner));
+        using Release = uint32_t (*)(Object*);
+        reinterpret_cast<Release>(o->vtable[2])(o);
+    }
+    if (overflow != 0)
+        Line().str("d3d12_xs.dll: draw targets not traced (more than 16)").kv("draws", overflow).emit();
     for (const TracedDraw& t : g_traced) {
         if (t.pso == nullptr)
             continue;

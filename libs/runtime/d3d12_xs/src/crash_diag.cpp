@@ -30,7 +30,15 @@ __declspec(dllimport) rt::DWORD SuspendThread(void*);
 __declspec(dllimport) rt::DWORD ResumeThread(void*);
 __declspec(dllimport) rt::BOOL GetThreadContext(void*, void*);
 __declspec(dllimport) rt::BOOL CloseHandle(void*);
+__declspec(dllimport) void Sleep(rt::DWORD);
+__declspec(dllimport) rt::BOOL GetModuleHandleExA(rt::DWORD, const void*, void**);
+__declspec(dllimport) rt::DWORD GetModuleFileNameA(void*, char*, rt::DWORD);
+__declspec(dllimport) int QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) int QueryPerformanceFrequency(int64_t*);
+__declspec(dllimport) void* CreateThread(void*, size_t, rt::DWORD (*)(void*), void*, rt::DWORD, rt::DWORD*);
 }
+
+extern "C" char __ImageBase; // this module's load address (lld-link)
 
 namespace d3d {
 namespace {
@@ -160,7 +168,16 @@ long handler(void* pointers) {
     auto reg = [&](unsigned off) { return *reinterpret_cast<const uint64_t*>(ctx + off); };
     if (reg(0xf8) == 0x142215c35ull && info[1] == 0) {
         Line().str("d3d12_xs.dll: the title's hang watchdog fired (exe+0x142215c35): threads now")
-            .kv("import_lock_owner", import_lock_owner()).kv("queue_lock_owner", vkb::queue_lock_owner()).emit();
+            .kv("import_lock_owner", import_lock_owner()).kv("queue_lock_owner", vkb::queue_lock_owner())
+            .kv("d3d12_xs_base", reinterpret_cast<uint64_t>(&__ImageBase)) // symbolize: PDB at 0x180000000
+            .str(" present stage: ").str(present_stage() ? present_stage() : "(not presenting)")
+            .emit();
+        {
+            uint32_t tid = 0;
+            const char* stage = create_stage(&tid);
+            Line().str("d3d12_xs.dll: placed-resource creation stage: ").str(stage ? stage : "(none)")
+                .kv("thread", tid).emit();
+        }
         dump_threads();
     }
     Line().str("d3d12_xs.dll: crash-diag access violation")
@@ -196,12 +213,93 @@ long handler(void* pointers) {
     return 0;
 }
 
+// Frame-stall sampler (diagnostic, D3D12XS_STALL_SAMPLER=1): when no present happened for 5 s,
+// samples every thread's rip once a second and logs the threads that are not in a wait (rip
+// outside the system-call stubs), so the code a long frame spends its time in can be found. The
+// title has a frame watchdog (exe+0x142215c35 after about 30 s); boot s15 measured a 29 s frame.
+constinit volatile int64_t g_last_present = 0;
+constinit int64_t g_qpc_freq = 0;
+rt::DWORD __stdcall stall_sampler(void*) {
+    for (;;) {
+        Sleep(1000);
+        int64_t now = 0;
+        QueryPerformanceCounter(&now);
+        const int64_t last = g_last_present;
+        if (last == 0)
+            continue;
+        const int64_t ms = (now - last) * 1000 / g_qpc_freq;
+        if (ms < 5000)
+            continue;
+        static constinit int64_t dumped_for = 0;
+        if (ms >= 10000 && dumped_for != last) { // one full dump per stall
+            dumped_for = last;
+            Line().str("d3d12_xs.dll: stall dump").kv("ms_since_present", static_cast<uint64_t>(ms)).emit();
+            dump_threads();
+            continue;
+        }
+        if (ms % 5000 >= 1000) // a busy-thread sample every 5 s
+            continue;
+        void* snap = CreateToolhelp32Snapshot(0x4 /* TH32CS_SNAPTHREAD */, 0);
+        if (snap == reinterpret_cast<void*>(-1))
+            continue;
+        const rt::DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+        ThreadEntry e{};
+        e.size = sizeof e;
+        alignas(16) static uint8_t ctx[1232];
+        Line l;
+        l.str("d3d12_xs.dll: stall sample").kv("ms_since_present", static_cast<uint64_t>(ms)).str(" busy:");
+        for (bool ok = Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e)) {
+            if (e.process != pid || e.thread == self)
+                continue;
+            void* t = OpenThread(0x1fffff, 0, e.thread);
+            if (t == nullptr)
+                continue;
+            if (SuspendThread(t) != 0xffffffffu) {
+                __builtin_memset(ctx, 0, sizeof ctx);
+                *reinterpret_cast<uint32_t*>(ctx + 0x30) = 0x100003;
+                if (GetThreadContext(t, ctx)) {
+                    const uint64_t rip = *reinterpret_cast<uint64_t*>(ctx + 0xf8);
+                    if (rip < 0x6ffffff40000ull || rip >= 0x6ffffff60000ull) { // not a syscall stub
+                        l.str(" ").hex(e.thread).str(":").hex(rip);
+                        void* module = nullptr;
+                        char name[260] = {};
+                        if (GetModuleHandleExA(6 /* FROM_ADDRESS | UNCHANGED_REFCOUNT */,
+                                               reinterpret_cast<const void*>(rip), &module) &&
+                            GetModuleFileNameA(module, name, sizeof name) != 0) {
+                            const char* base = name;
+                            for (const char* q = name; *q != 0; ++q)
+                                if (*q == '\\' || *q == '/')
+                                    base = q + 1;
+                            l.str("(").str(base).str("+").hex(rip - reinterpret_cast<uint64_t>(module)).str(")");
+                        }
+                    }
+                }
+                ResumeThread(t);
+            }
+            CloseHandle(t);
+        }
+        CloseHandle(snap);
+        l.emit();
+    }
+}
+
 } // namespace
+
+void note_present() {
+    int64_t now = 0;
+    QueryPerformanceCounter(&now);
+    g_last_present = now;
+}
 
 void crash_diag_setup() {
     char v[4] = {};
     g_watch = GetEnvironmentVariableA("D3D12XS_RESOURCE_WATCH", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
     AddVectoredExceptionHandler(1, &handler);
+    char w[4] = {};
+    if (GetEnvironmentVariableA("D3D12XS_STALL_SAMPLER", w, sizeof w) == 1 && w[0] == '1') {
+        QueryPerformanceFrequency(&g_qpc_freq);
+        CreateThread(nullptr, 0, &stall_sampler, nullptr, 0, nullptr);
+    }
 }
 
 void resource_watch_protect(void* page) {
