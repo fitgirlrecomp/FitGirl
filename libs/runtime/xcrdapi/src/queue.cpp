@@ -23,6 +23,17 @@ __declspec(dllimport) void* CreateThread(void*, size_t, rt::DWORD (*)(void*), vo
 __declspec(dllimport) rt::DWORD WaitForSingleObject(void*, rt::DWORD);
 __declspec(dllimport) rt::BOOL CloseHandle(void*);
 __declspec(dllimport) rt::DWORD GetLastError();
+__declspec(dllimport) int QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) int QueryPerformanceFrequency(int64_t*);
+struct XcrdMemInfo {
+    void* base;
+    void* allocation_base;
+    rt::DWORD allocation_protect;
+    uint16_t partition;
+    size_t region_size;
+    rt::DWORD state, protect, type;
+};
+__declspec(dllimport) size_t VirtualQuery(const void*, XcrdMemInfo*, size_t);
 }
 
 namespace ds {
@@ -110,7 +121,27 @@ struct Command {
     bool canceled;
     bool file_io;
     HRESULT validation;
+    int64_t enqueued; // QPC ticks
 };
+
+// True when [p, p + bytes) is committed and writable now. A request whose destination is not
+// (the title evicted or never mapped those pages) fails with ERROR_INVALID_ADDRESS instead of
+// faulting the worker: the console's DMA would fault the request, not the process (ASSUMED).
+bool writable(const void* p, uint64_t bytes) {
+    const auto* cur = static_cast<const uint8_t*>(p);
+    const auto* end = cur + bytes;
+    while (cur < end) {
+        XcrdMemInfo m{};
+        if (VirtualQuery(cur, &m, sizeof m) == 0 || m.state != 0x1000 /* MEM_COMMIT */)
+            return false;
+        const rt::DWORD prot = m.protect & 0xff;
+        if ((m.protect & 0x100) != 0 || !(prot == 0x04 || prot == 0x08 || prot == 0x40 || prot == 0x80))
+            return false;
+        cur = static_cast<const uint8_t*>(m.base) + m.region_size;
+    }
+    return true;
+}
+constexpr HRESULT kInvalidAddress = static_cast<HRESULT>(0x800701E7); // ERROR_INVALID_ADDRESS
 
 struct Queue {
     Object header;
@@ -153,7 +184,27 @@ rt::DWORD worker(void* arg) {
             first_error = kOk;
             release_status(c.status);
         } else if (!c.canceled && !discard) {
-            HRESULT hr = c.validation == kOk ? execute(c.read, q->memory_source) : c.validation;
+            HRESULT hr = c.validation;
+            if (hr == kOk && c.read.destination != nullptr &&
+                !writable(c.read.destination, c.read.destination_size)) {
+                hr = kInvalidAddress;
+                static constinit int64_t freq = 0;
+                if (freq == 0)
+                    QueryPerformanceFrequency(&freq);
+                int64_t now = 0;
+                QueryPerformanceCounter(&now);
+                rt::Line()
+                    .str("XCRDAPI.dll: request destination not mapped: request failed (not executed)")
+                    .kv("destination", reinterpret_cast<uint64_t>(c.read.destination))
+                    .kv("bytes", c.read.destination_size)
+                    .kv("page_offset", c.read.destination_page_offset)
+                    .kv("tag", c.read.tag)
+                    .kv("options", c.read.options)
+                    .kv("age_ms", static_cast<uint64_t>((now - c.enqueued) * 1000 / freq))
+                    .emit();
+            } else if (hr == kOk) {
+                hr = execute(c.read, q->memory_source);
+            }
             if (hr != kOk && first_error == kOk) {
                 first_error = hr;
                 rt::Line()
@@ -221,6 +272,7 @@ void enqueue(Queue* q, Command c) {
 
 void enqueue_read(Queue* q, const Request* r) {
     Command c{};
+    QueryPerformanceCounter(&c.enqueued);
     if (!r) {
         c.validation = kInvalidArg;
     } else {
@@ -259,12 +311,20 @@ void submit(Queue* q) {
 
 void cancel(Queue* q, uint64_t mask, uint64_t value) {
     AcquireSRWLockExclusive(&q->lock);
+    unsigned marked = 0;
     for (unsigned n = 0; n < q->count; ++n) {
         auto& c = q->ring[(q->head + n) % q->capacity];
-        if (!c.status && (c.read.tag & mask) == value)
+        if (!c.status && (c.read.tag & mask) == value && !c.canceled) {
             c.canceled = true;
+            ++marked;
+        }
     }
+    const bool running = q->active;
     ReleaseSRWLockExclusive(&q->lock);
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 16))
+        rt::Line().str("XCRDAPI.dll: CancelRequestsWithTag").kv("mask", mask).kv("value", value)
+            .kv("marked", marked).kv("one_running", running ? 1 : 0).emit();
 }
 
 void close_queue(Queue* q) {
