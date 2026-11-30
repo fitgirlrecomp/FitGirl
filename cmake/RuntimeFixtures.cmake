@@ -380,10 +380,12 @@ add_custom_command(
     COMMENT "Import library GameInput (ordinal 1) for the GameInput test"
     VERBATIM)
 set(_gi_outputs)
-foreach(variant test slot)
+foreach(variant test slot nopad)
     set(flags)
     if(variant STREQUAL "slot")
         set(flags -DGI_CALL_SLOT)
+    elseif(variant STREQUAL "nopad")
+        set(flags -DGI_NO_PAD)
     endif()
     add_custom_command(
         OUTPUT "${_gi_out}/gi_${variant}.exe"
@@ -405,13 +407,22 @@ add_test(NAME wine_gameinput_dll
 add_test(NAME wine_gameinput_slot_stub
          COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
                  "${_gi_src}/expected-gi-slot.txt" "${_gi_out}/gi_slot.exe"
-                 "harness-stub: GameInput.dll!IGameInput[slot 3 offset 0x0000000000000018] called (unimplemented)")
-set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
+                 "harness-stub: GameInput.dll!IGameInput[slot 7 offset 0x0000000000000038] called (unimplemented)")
+# Negative control: GAMEINPUT_PAD=0 leaves no device (the layer before the virtual pad).
+add_test(NAME wine_gameinput_nopad
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_gi_src}/expected-gi-nopad.txt"
+                 "${_gi_out}/gi_nopad.exe")
+set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub wine_gameinput_nopad PROPERTIES
                      SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+set(_gi_env)
 if(HARNESS_PE_WINE)
-    set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
-                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    list(APPEND _gi_env "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+if(_gi_env)
+    set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
+                         ENVIRONMENT "${_gi_env}")
+endif()
+set_tests_properties(wine_gameinput_nopad PROPERTIES ENVIRONMENT "${_gi_env};GAMEINPUT_PAD=0")
 
 # --- Our XCRDAPI.dll (libs/runtime/xcrdapi) -------------------------------------------------
 set(_ds_src "${_rt_src}/xcrdapi")

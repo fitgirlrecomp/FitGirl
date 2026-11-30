@@ -35,7 +35,8 @@ add_executable(harness_tests
     test_rdna_decode.cpp
     test_rdna_interp.cpp
     test_rdna_resource.cpp
-    test_rdna_descriptors.cpp)
+    test_rdna_descriptors.cpp
+    test_gameinput_pad.cpp)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PeFixtures.cmake)
 set(HARNESS_PE_WINE "" CACHE FILEPATH "Wine x64 runner for the PE reference runtime tests")
