@@ -150,10 +150,21 @@ static int prefix(ctx* c, int control) {
     ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&u1[200], 0x5eed1234u, 0, 0);
     ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&stray[3], 0x5eed4321u, 0, 0);
     if (reserved) ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&reserved[3], 0x5eed9999u, 0, 0);
+    /* p6: slot 74 (address, mode 7, 64-bit value, flag) writes the value on the GPU (the title's
+       frame marker, boot s15); a misaligned address and another mode write nothing. */
+    typedef void (*write64_fn)(object*, unsigned long long, unsigned, unsigned long long, unsigned);
+    unsigned long long* m64 = (unsigned long long*)(stray + 16);
+    m64[0] = m64[1] = m64[2] = 0x1111111111111111ull;
+    ((write64_fn)c->l->vtable[74])(c->l, (unsigned long long)&m64[0], 7, 0x0123456789abcdefull, 1);
+    ((write64_fn)c->l->vtable[74])(c->l, (unsigned long long)&m64[1] + 4, 7, 0x2222222222222222ull, 1);
+    ((write64_fn)c->l->vtable[74])(c->l, (unsigned long long)&m64[2], 3, 0x3333333333333333ull, 1);
     pass &= submit(c);
     pass &= ok("p5 slot 71 wrote the value into an imported buffer", u1[200] == 0x5eed1234u);
     pass &= ok("p5 slot 71 wrote the value into title memory that is no resource", stray[3] == 0x5eed4321u);
     pass &= ok("p5 an uncommitted page was not written (and nothing broke)", reserved != 0);
+    pass &= ok("p6 slot 74 wrote the 64-bit value", m64[0] == 0x0123456789abcdefull);
+    pass &= ok("p6 a misaligned address and an unexamined mode wrote nothing",
+               m64[1] == 0x1111111111111111ull && m64[2] == 0x1111111111111111ull);
     int scan_ok = 1, totals_ok = 1, changed = 0;
     for (unsigned g = 0; g < GROUPS; ++g) {
         unsigned acc = 0;

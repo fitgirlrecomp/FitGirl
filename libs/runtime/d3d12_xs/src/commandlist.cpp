@@ -381,30 +381,38 @@ void list_clear_dsv(CommandList* l, uint64_t handle, uint32_t flags, float depth
     full_barrier(l);
 }
 
-// Console list slot 74 (address, 7, 1, flag 0/1), return ignored (exe+0x142484b0c and
-// exe+0x14248ff7c; two title wrappers that differ only in the stack flag). `address` is a GPU
-// address in the title's per-frame block that slot 71 writes 32-bit values into (0x125d00008 and
-// 0x125d0000c in the boot that reached it), and the call has no result. HYPOTHESIS: a GPU-side
-// event/label write at the block start (the shape of an end-of-pipe release), with 7 selecting
-// the event and the flag a variant. The method contract is NOT established, so this is not
-// implemented: the call is counted (stats `unresolved_list_ops`), logged with every argument,
-// and the list is NOT marked as complete. It exists so the boot can continue and show what the
-// title does next, not as a claim of compatibility. Resolve it by observing whether the title
-// reads `address` after the list runs.
-void list_unresolved_74(CommandList* l, uint64_t address, uint64_t a, uint64_t b, uint64_t flag) {
-    static constinit uint64_t calls = 0;
-    stats::add(stats::kUnresolvedListOps);
-    if (rt::should_log(rt::bump(&calls), 16))
-        Line()
-            .str("d3d12_xs.dll: list slot 74 NOT IMPLEMENTED (GPU label write?): recorded as an "
-                 "unresolved op")
-            .kv("list", reinterpret_cast<uint64_t>(l))
-            .kv("address", address)
-            .kv("a", a)
-            .kv("b", b)
-            .kv("flag", flag)
-            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
-            .emit();
+// Console list slot 74 (address, mode, value, flag), return ignored (exe+0x142484b0c and
+// exe+0x14248ff7c, two title wrappers that differ only in the stack flag). The title's wrapper at
+// exe+0x14031a6f0 passes the address held in 0x1475e75d0 (an 8-byte, 8-aligned allocation) and the
+// 64-bit value in 0x146891a00; the title's CPU path for the same thing (exe+0x14044b6b0) stores
+// that 64-bit value to that address. So: a GPU write of a 64-bit value when the list reaches it
+// (mode 7 the only one seen; the flag 0/1 is logged, its meaning unknown). Recorded as an 8-byte
+// write (two 4-byte vkCmdFillBuffer, low then high) between full barriers on the title memory, its page imported on demand (held
+// by the recording), as slot 71. Other modes stay unresolved (counted and logged).
+void list_write_value64(CommandList* l, uint64_t address, uint32_t mode, uint64_t value, uint32_t flag) {
+    static constinit uint64_t calls = 0, missed = 0;
+    log_call(&l->meta, 74, "write 64-bit value (address, mode 7, value)", &calls,
+             __builtin_return_address(0), address, mode, value);
+    if (mode != 7) {
+        stats::add(stats::kUnresolvedListOps);
+        Line().str("d3d12_xs.dll: list slot 74 mode not examined: nothing written").kv("mode", mode)
+            .kv("address", address).kv("value", value).kv("flag", flag).emit();
+        return;
+    }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    uint64_t offset = 0;
+    if (l->recording && (address & 7) == 0 && !va_to_buffer(address, 8, &buffer, &offset, l->ownership))
+        va_import_guest(address, 8, l->ownership);
+    if (!l->recording || (address & 7) != 0 || !va_to_buffer(address, 8, &buffer, &offset, l->ownership)) {
+        if (rt::should_log(rt::bump(&missed), 16))
+            Line().str("d3d12_xs.dll: list slot 74: value NOT written (closed list, unaligned, or not importable)")
+                .kv("address", address).kv("value", value).emit();
+        return;
+    }
+    full_barrier(l);
+    vkb::get().cmd_fill_buffer(l->cb, buffer, offset, 4, static_cast<uint32_t>(value));
+    vkb::get().cmd_fill_buffer(l->cb, buffer, offset + 4, 4, static_cast<uint32_t>(value >> 32));
+    full_barrier(l);
 }
 
 // Console list slot 146 Barrier(groupCount, groups) = ID3D12GraphicsCommandList7::Barrier
@@ -736,7 +744,7 @@ void list_setup() {
     g_vt_list[146] = reinterpret_cast<void*>(&list_barrier);
     g_vt_list[51] = reinterpret_cast<void*>(&list_clear_dsv);
     g_vt_list[52] = reinterpret_cast<void*>(&list_clear_rtv);
-    g_vt_list[74] = reinterpret_cast<void*>(&list_unresolved_74);
+    g_vt_list[74] = reinterpret_cast<void*>(&list_write_value64);
 }
 
 HRESULT create_command_list(const void* desc, CommandAllocator* allocator, void* pso,
