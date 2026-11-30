@@ -191,12 +191,15 @@ def parse_run(path):
     # Stop: the first fatal title event (an int3, the watchdog or a stub that exits); a title access
     # violation can be handled and the title go on (an xmem remap-window retry: Atlas, boot
     # 20261130T161442Z-v1, a write fault at 9.1 s, the int3 at 31.9 s), so access violations count
-    # only when nothing fatal follows, and then the last one; else what the end of the run looked like.
+    # only when nothing fatal follows and the process did not outlive them (a run that ends by the
+    # timeout survived its access violations: boot t4-s62, alive on a setup screen at 200 s), and
+    # then the last one; else what the end of the run looked like.
     fatal = [e for e in stop_events if e[2] != 'access_violation']
-    if stop_events:
+    survived = exit_code in TIMEOUT_EXITS or exit_code is None
+    if fatal or (stop_events and not survived):
         n, ms, kind, sig, detail = fatal[0] if fatal else stop_events[-1]
         stop = {'kind': kind, 'signature': sig, 'line': n, 'ms': ms, 'detail': detail[:200]}
-    elif exit_code in TIMEOUT_EXITS or exit_code is None:
+    elif survived:
         tail = frames[-5:]
         if last_ms is not None and (last_frame_ms is None or last_ms - last_frame_ms > HANG_QUIET_MS):
             kind = 'hang'
