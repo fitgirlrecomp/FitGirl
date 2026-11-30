@@ -8,8 +8,8 @@
 //   20 IASetPrimitiveTopology   21 RSSetViewports   22 RSSetScissorRects   23 OMSetBlendFactor
 //   24 OMSetStencilRef   34 SetGraphicsRootSignature   36 SetGraphicsRootDescriptorTable
 //   42 SetGraphicsRootCBV   44 SetGraphicsRootSRV   46 SetGraphicsRootUAV   47 IASetIndexBuffer
-//   48 IASetVertexBuffers   50 OMSetRenderTargets   12 DrawInstanced (all four forwarded to the
-//   bridge when its pipeline is bound).
+//   48 IASetVertexBuffers   50 OMSetRenderTargets   12 DrawInstanced   13 DrawIndexedInstanced
+//   (forwarded to the bridge when its pipeline is bound).
 // Slots 70, 75, 126 and 142 are called between those with arguments whose meaning is not
 // established: they are counted as unresolved operations (stats) and logged, never treated as
 // implemented.
@@ -426,11 +426,39 @@ namespace {
 // descriptor table the title built in its own memory, whose first dwords are the V# of a constant
 // buffer. HYPOTHESES (not established for other pipelines): root parameter 0 is the PS table, and
 // the VS needs only vertex buffer 0.
+// DrawIndexedInstanced takes the same path with an index buffer (`index` non-null: first is the
+// first index, base the base vertex). The IA index view is D3D12_INDEX_BUFFER_VIEW {address,
+// bytes, format}: R16_UINT (57) or R32_UINT (42).
+struct Indexed {
+    int32_t base;
+};
+void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
+              const Indexed* index);
 void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance) {
     if (bridge_active(l)) {
         graphics_draw(l, count, instances, first, first_instance);
         return;
     }
+    draw_any(l, count, instances, first, first_instance, nullptr);
+}
+void draw_indexed(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, int32_t base,
+                  uint32_t first_instance) {
+    if (bridge_active(l)) {
+        graphics_draw_indexed(l, count, instances, first, base, first_instance);
+        return;
+    }
+    static constinit uint64_t calls = 0;
+    stats::add(stats::kRdnaIndexedRequested);
+    if (rt::should_log(rt::bump(&calls), 16))
+        Line().str("d3d12_xs.dll: DrawIndexedInstanced (RDNA path)").kv("count", count).kv("instances", instances)
+            .kv("first", first).kv("base", static_cast<uint32_t>(base)).emit();
+    const Indexed ix{base};
+    draw_any(l, count, instances, first, first_instance, &ix);
+}
+void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
+              const Indexed* index) {
+    if (count == 0 || instances == 0)
+        return;
     static constinit uint64_t calls = 0;
     stats::add(stats::kRdnaDrawsRequested);
     auto* s = rdna(l);
@@ -462,6 +490,8 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         return refuse("topology not supported", s->topology);
     if (rect && count != 3)
         return refuse("rect list with a vertex count other than 3", count);
+    if (rect && index != nullptr)
+        return refuse("indexed rect list");
     if (s->rtv_count != 1)
         return refuse("render target configuration", s->rtv_count, s->dsv);
     // A bound depth-stencil view without a depth state on the pipeline is IGNORED (no depth test or
@@ -614,6 +644,26 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     d.instances = instances;
     d.first_vertex = first;
     d.first_instance = first_instance;
+    if (index != nullptr) {
+        const uint64_t ia = s->index_view[0];
+        const uint32_t ib_bytes = static_cast<uint32_t>(s->index_view[1]);
+        const uint32_t format = static_cast<uint32_t>(s->index_view[1] >> 32);
+        const uint32_t size = format == 57 ? 2 : format == 42 ? 4 : 0;
+        if (size == 0)
+            return refuse("index format not R16_UINT / R32_UINT", format);
+        if ((uint64_t{first} + count) * size > ib_bytes)
+            return refuse("index range outside the index buffer view", first, count);
+        VkBuffer ib = VK_NULL_HANDLE;
+        uint64_t ib_offset = 0;
+        if (ia == 0 || (ia % size) != 0 || !va_import_guest(ia, ib_bytes, l->ownership) ||
+            !va_to_buffer(ia, ib_bytes, &ib, &ib_offset, l->ownership))
+            return refuse("index buffer memory is not importable", ia, ib_bytes);
+        d.indexed = true;
+        d.vertex_offset = index->base;
+        d.index_buffer = reinterpret_cast<uint64_t>(ib);
+        d.index_offset = ib_offset;
+        d.index_type = size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    }
     d.cache = st.cache;
     if (!graphics_rdna_draw(l, d)) {
         late_bindings_free(late);
@@ -625,6 +675,8 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         l->ownership->late = late;
     }
     stats::add(stats::kRdnaDrawsRecorded);
+    if (index != nullptr)
+        stats::add(stats::kRdnaIndexedRecorded);
     {
         static constinit int mode = 0; // 0 unknown, 1 off, 2 on
         if (mode == 0) {
@@ -717,6 +769,7 @@ void rdna_trace_dump() {
 
 void rdna_setup(void** vt) {
     vt[12] = reinterpret_cast<void*>(&draw);
+    vt[13] = reinterpret_cast<void*>(&draw_indexed);
     vt[20] = reinterpret_cast<void*>(&set_topology);
     vt[21] = reinterpret_cast<void*>(&set_viewports);
     vt[22] = reinterpret_cast<void*>(&set_scissors);

@@ -1376,7 +1376,14 @@ static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const
     b.cmd_set_blend_constants(cb, d.blend_constants);
     b.cmd_push_constants(cb, cached->layout,
                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128, d.push);
-    b.cmd_draw(cb, d.vertex_count, d.instances, d.first_vertex, d.first_instance);
+    if (d.indexed) {
+        b.cmd_bind_index_buffer(cb, reinterpret_cast<VkBuffer>(d.index_buffer), d.index_offset,
+                                static_cast<VkIndexType>(d.index_type));
+        b.cmd_draw_indexed(cb, d.vertex_count, d.instances, d.first_vertex, d.vertex_offset,
+                           d.first_instance);
+    } else {
+        b.cmd_draw(cb, d.vertex_count, d.instances, d.first_vertex, d.first_instance);
+    }
     b.cmd_end_rendering(cb);
     b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                            0, 1, &mb, 0, nullptr, 0, nullptr);

@@ -46,7 +46,9 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "presents",
                                         "frame_event_waits",
                                         "null_textures",
-                                        "graphics_draws_skipped"};
+                                        "graphics_draws_skipped",
+                                        "rdna_indexed_requested",
+                                        "rdna_indexed_recorded"};
 static_assert(sizeof(kNames) / sizeof(kNames[0]) == kCount, "one name per counter, in enum order");
 } // namespace
 
