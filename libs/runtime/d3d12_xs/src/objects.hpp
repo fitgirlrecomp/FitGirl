@@ -457,6 +457,8 @@ HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void
 // Writes `bytes` at `data` to D3D12XS_SHADER_DUMP as <kind>-<fnv1a64>.bin when that variable is
 // set (derived from the title: outside the repository); returns the hash (pipeline.cpp).
 uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes);
+// Copies guest memory when [va, va + bytes) is committed and readable (rdna_draw.cpp).
+bool read_guest_memory(uint64_t va, void* out, uint64_t bytes);
 
 // Root signatures (rootsig.cpp).
 HRESULT serialize_versioned_root_signature(const void* desc, void** blob, void** error,

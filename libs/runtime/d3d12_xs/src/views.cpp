@@ -51,6 +51,10 @@
 extern "C" {
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+__declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+__declspec(dllimport) void* GetProcessHeap();
+__declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+__declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 }
 
 namespace d3d {
@@ -206,8 +210,109 @@ void srv_census_note(const char* why, uint32_t format, uint32_t dim, uint32_t la
 
 } // namespace
 
+// Texture-memory samples (diagnostic, D3D12XS_SRV_SAMPLE_DUMP=1): the first texture SRV of each
+// (format, Layout, slot 70 or resource view) is remembered, and at the next census dump its memory (the size of
+// this layer's linear layout of the whole resource, at most 16 MiB) is written to
+// D3D12XS_IMAGE_DUMP as txv-f<format> (slot 70) / txr-f<format> (resource view)-l<layout>-<width>x<height>x<depth>-m<mips>-d<dim>-<hash>.bin,
+// so whether the title's streamed texels are linear or AMD-tiled can be checked offline. Derived
+// from the title: outside the repository.
+struct TextureSample {
+    uint64_t address;
+    ResourceDesc rd;
+    bool dumped;
+    bool resource; // a CreateShaderResourceView of a resource (else slot 70)
+};
+constexpr unsigned kTextureSamples = 48;
+constinit TextureSample g_samples[kTextureSamples] = {};
+constinit unsigned g_sample_count = 0;
+
+bool sample_dump_enabled() {
+    static constinit int on = -1;
+    if (on < 0) {
+        char v[4] = {};
+        on = GetEnvironmentVariableA("D3D12XS_SRV_SAMPLE_DUMP", v, sizeof v) == 1 && v[0] == '1';
+    }
+    return on == 1;
+}
+
+void note_texture_sample(uint64_t address, const ResourceDesc& rd, bool resource) {
+    if (!sample_dump_enabled() || rd.dimension < 2 || rd.dimension > 4)
+        return;
+    AcquireSRWLockExclusive(&g_census_lock);
+    bool seen = false;
+    for (unsigned i = 0; i < g_sample_count; ++i)
+        seen |= g_samples[i].rd.format == rd.format && g_samples[i].rd.layout == rd.layout &&
+                g_samples[i].resource == resource;
+    if (!seen && g_sample_count < kTextureSamples)
+        g_samples[g_sample_count++] = TextureSample{address, rd, false, resource};
+    ReleaseSRWLockExclusive(&g_census_lock);
+}
+
+void put_dec(char*& o, uint64_t v) {
+    char t[24];
+    int n = 0;
+    do {
+        t[n++] = static_cast<char>('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    while (n > 0)
+        *o++ = t[--n];
+}
+
+void dump_texture_samples() { // called with g_census_lock held
+    bool pending = false;
+    for (unsigned i = 0; i < g_sample_count; ++i)
+        pending |= !g_samples[i].dumped;
+    if (!pending)
+        return;
+    constexpr uint64_t kMax = 16ull << 20;
+    void* buffer = HeapAlloc(GetProcessHeap(), 0, kMax);
+    if (buffer == nullptr)
+        return;
+    for (unsigned i = 0; i < g_sample_count; ++i) {
+        TextureSample& t = g_samples[i];
+        if (t.dumped)
+            continue;
+        t.dumped = true;
+        const rt::TextureShape shape{t.rd.dimension, t.rd.width, t.rd.height,
+                                     t.rd.depth_or_array_size, t.rd.mip_levels, t.rd.format};
+        uint64_t bytes = rt::layout_bytes(shape);
+        if (bytes == 0)
+            continue;
+        if (bytes > kMax)
+            bytes = kMax;
+        // Shrink to what is readable (a resource near the end of a mapping).
+        while (bytes >= 4096 && !read_guest_memory(t.address, buffer, bytes))
+            bytes /= 2;
+        if (bytes < 4096)
+            continue;
+        char kind[96];
+        char* o = kind;
+        for (const char* k = t.resource ? "txr-f" : "txv-f"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.format);
+        for (const char* k = "-l"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.layout);
+        *o++ = '-';
+        put_dec(o, t.rd.width);
+        *o++ = 'x';
+        put_dec(o, t.rd.height);
+        *o++ = 'x';
+        put_dec(o, t.rd.depth_or_array_size);
+        for (const char* k = "-m"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.mip_levels);
+        for (const char* k = "-d"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.dimension);
+        *o = 0;
+        const uint64_t hash = dump_blob(kind, buffer, bytes);
+        Line().str("d3d12_xs.dll: texture sample dumped ").str(kind).kv("address", t.address)
+            .kv("bytes", bytes).kv("hash", hash).emit();
+    }
+    HeapFree(GetProcessHeap(), 0, buffer);
+}
+
 void srv_census_dump() {
     AcquireSRWLockExclusive(&g_census_lock);
+    dump_texture_samples();
     for (const CensusEntry& e : g_census) {
         if (e.why == nullptr)
             break;
@@ -331,6 +436,8 @@ void write_resource_view(const ViewCall& v, const void* resource, const void* de
     }
     for (uint32_t i = 0; i < slot.increment; ++i)
         slot.guest[i] = 0;
+    if (v.type == ViewType::srv && wants >= 2 && wants <= 4)
+        note_texture_sample(address, rd, true);
     if (v.type == ViewType::srv && wants == 3)
         encode_srv_bytes(static_cast<const uint8_t*>(desc), address, rd, slot);
     else if (v.type == ViewType::srv && wants != 1)
@@ -523,6 +630,8 @@ void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t de
         note_unencoded_texture(v, *rd);
     CanonicalDescriptor* c = slot.canonical;
     *c = CanonicalDescriptor{};
+    if (rd->dimension >= 2 && rd->dimension <= 4)
+        note_texture_sample(address, *rd, false);
     c->kind = DescriptorKind::srv_at_address;
     c->extra = extra;
     c->address = address;
