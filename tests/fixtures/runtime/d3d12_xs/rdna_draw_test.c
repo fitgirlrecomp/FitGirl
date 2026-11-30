@@ -106,6 +106,10 @@ typedef struct {
     object *copy_dst, *copy_src;   /* CopyBufferRegion recorded before the draw, same list */
     unsigned long long copy_bytes;
     unsigned topology;             /* 0: rect list (0x11), else the D3D topology */
+    unsigned long long index_va;   /* DrawIndexedInstanced with this index buffer (0: DrawInstanced) */
+    unsigned index_format, index_bytes, index_count;
+    int base_vertex;
+    unsigned vb_vertices;          /* vertices in the IA view (0: 3) */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -126,7 +130,7 @@ static int run(const job* j, object* pso) {
     ((void (*)(object*, unsigned, const void*))SLOT(l, 21))(l, 1, &vp);
     ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &sc);
     ((void (*)(object*, unsigned))SLOT(l, 20))(l, j->topology ? j->topology : 0x11); /* rect list by default */
-    vb_view v = {j->vb, 3 * sizeof(vertex), sizeof(vertex)};
+    vb_view v = {j->vb, (j->vb_vertices ? j->vb_vertices : 3) * sizeof(vertex), sizeof(vertex)};
     ((void (*)(object*, unsigned, unsigned, const void*))SLOT(l, 48))(l, 0, 1, &v);
     if (j->set_table) ((void (*)(object*, unsigned, unsigned long long))SLOT(l, 36))(l, 0, j->table);
     ((void (*)(object*, object*))SLOT(l, 25))(l, pso);
@@ -138,7 +142,13 @@ static int run(const job* j, object* pso) {
             ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
         ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &sc);
     }
-    ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
+    if (j->index_va) {
+        const unsigned long long iv[2] = {j->index_va, j->index_bytes | ((unsigned long long)j->index_format << 32)};
+        ((void (*)(object*, const unsigned long long*))SLOT(l, 47))(l, iv);
+        ((void (*)(object*, unsigned, unsigned, unsigned, int, unsigned))SLOT(l, 13))(l, j->index_count, 1, 0, j->base_vertex, 0);
+    } else {
+        ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
+    }
     if (((close_fn)SLOT(l, 9))(l)) return 0;
     if (j->abandon) {
         ((refcount_fn)SLOT(l, 2))(l);
@@ -752,6 +762,45 @@ void start(void) {
             const unsigned out_want = rc[i].drawn && rc[i].topology == 0 ? drawn : blue;
             if (!(ran && near_(px[4], in_want) && near_(px[3], out_want))) { put("raster got "); put_int((long)px[4]); put(" "); put_int((long)px[3]); put("\n"); }
             pass &= check(rc[i].name, ran && near_(px[4], in_want) && near_(px[3], out_want), 1);
+        }
+        /* DrawIndexedInstanced (console slot 13) on the RDNA path, triangle list, cull none: six
+         * vertices at +0x200 whose last three are the fixture triangle and whose first three lie
+         * off screen; indices {0, 1, 2} with base vertex 3 draw the triangle. Negative controls:
+         * base vertex 0 draws nothing; an unknown index format and an index range past the view
+         * are refused (nothing drawn). R16 and R32 indices. */
+        {
+            vertex* six = (vertex*)(mem + 0x200);
+            for (unsigned k = 0; k < 3; ++k) {
+                six[k] = vtx[k];
+                six[k].x = six[k].x * 0.1f + 3.0f; /* off screen */
+                six[3 + k] = vtx[k];
+            }
+            unsigned short* i16 = (unsigned short*)(mem + 0x6000);
+            unsigned* i32 = (unsigned*)(mem + 0x6100);
+            i16[0] = 0; i16[1] = 1; i16[2] = 2;
+            i32[0] = 0; i32[1] = 1; i32[2] = 2;
+            job ix = z;
+            ix.vb = (unsigned long long)six;
+            ix.vb_vertices = 6;
+            ix.topology = 4;
+            ix.index_count = 3;
+            struct { const char* name; unsigned long long va; unsigned format, bytes; int base, drawn; } ic[5] = {
+                {"indexed R16, base vertex 3: drawn", (unsigned long long)i16, 57, 6, 3, 1},
+                {"indexed R32, base vertex 3: drawn", (unsigned long long)i32, 42, 12, 3, 1},
+                {"indexed R16, base vertex 0 (off screen): nothing drawn", (unsigned long long)i16, 57, 6, 0, 0},
+                {"indexed with an unknown index format: refused", (unsigned long long)i16, 28, 6, 3, 0},
+                {"indexed range past the index view: refused", (unsigned long long)i16, 57, 4, 3, 0},
+            };
+            for (unsigned i = 0; i < 5; ++i) {
+                ix.index_va = ic[i].va;
+                ix.index_format = ic[i].format;
+                ix.index_bytes = ic[i].bytes;
+                ix.base_vertex = ic[i].base;
+                const int ran = run(&ix, rs[0]) && probe(rt, xy, 8, px) == 0;
+                const unsigned want = ic[i].drawn ? drawn : blue;
+                if (!(ran && near_(px[4], want))) { put("indexed got "); put_int((long)px[4]); put("\n"); }
+                pass &= check(ic[i].name, ran && near_(px[4], want) && near_(px[3], blue), 1);
+            }
         }
         z.topology = 0;
         blk[1] = 2; /* wireframe */

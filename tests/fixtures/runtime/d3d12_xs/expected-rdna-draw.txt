@@ -118,6 +118,11 @@ tag 1 pipeline observed=1 expected=1 ok
 cull front, front counter-clockwise: culled observed=1 expected=1 ok
 tag 1 pipeline observed=1 expected=1 ok
 rect list with cull back, front clockwise: not culled observed=1 expected=1 ok
+indexed R16, base vertex 3: drawn observed=1 expected=1 ok
+indexed R32, base vertex 3: drawn observed=1 expected=1 ok
+indexed R16, base vertex 0 (off screen): nothing drawn observed=1 expected=1 ok
+indexed with an unknown index format: refused observed=1 expected=1 ok
+indexed range past the index view: refused observed=1 expected=1 ok
 tag 1 wireframe pipeline observed=1 expected=1 ok
 tag 1 wireframe: draw refused observed=1 expected=1 ok
 placed buffers over the texels and their new contents observed=1 expected=1 ok

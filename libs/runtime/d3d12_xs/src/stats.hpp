@@ -47,6 +47,8 @@ enum Counter : unsigned {
     kFrameEventWaits,      // device slot 80 calls (frame event wait, ASSUMED)
     kNullTextures,         // all-zero T#s bound as a texture that samples 0 (hypothesis)
     kGraphicsDrawsSkipped, // bridge draws refused before recording (the list stays valid)
+    kRdnaIndexedRequested, // DrawIndexedInstanced on the RDNA path
+    kRdnaIndexedRecorded,  // of those, recorded (also counted in rdna_draws_recorded)
     kCount
 };
 
