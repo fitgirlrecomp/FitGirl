@@ -164,6 +164,7 @@ bool create() {
         b.storage_buffer_alignment = p.limits.minStorageBufferOffsetAlignment;
         b.max_storage_buffer_range = p.limits.maxStorageBufferRange;
         b.timestamp_period = p.limits.timestampPeriod;
+        b.max_sampler_anisotropy = p.limits.maxSamplerAnisotropy;
     }
 
     VkQueueFamilyProperties families[32];
@@ -245,6 +246,8 @@ bool create() {
     b.pipeline_statistics = f2.features.pipelineStatisticsQuery == VK_TRUE;
     enable2.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
     enable2.features.shaderInt64 = f2.features.shaderInt64;
+    enable2.features.samplerAnisotropy = f2.features.samplerAnisotropy;
+    b.sampler_anisotropy = f2.features.samplerAnisotropy == VK_TRUE;
     enable2.features.geometryShader = f2.features.geometryShader;
     b.geometry_shader = f2.features.geometryShader == VK_TRUE;
     enable2.features.shaderInt16 = f2.features.shaderInt16;

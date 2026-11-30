@@ -1067,7 +1067,7 @@ __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 
 // Word comparison (no CRT); SamplerState is ten 4-byte fields without padding.
 static bool same_state(const SamplerState& a, const SamplerState& b) {
-    static_assert(sizeof(SamplerState) == 40);
+    static_assert(sizeof(SamplerState) == 44);
     const auto* x = reinterpret_cast<const uint32_t*>(&a);
     const auto* y = reinterpret_cast<const uint32_t*>(&b);
     for (unsigned i = 0; i < sizeof(SamplerState) / 4; ++i)
@@ -1081,6 +1081,8 @@ static VkSampler sampler_for(const SamplerState& s) {
     for (uint32_t a : s.address)
         if (a > VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
             return VK_NULL_HANDLE;
+    if (s.max_anisotropy > 1.0f && !b.sampler_anisotropy)
+        return VK_NULL_HANDLE; // the device has no samplerAnisotropy: the draw is refused
     VkSampler found = VK_NULL_HANDLE;
     AcquireSRWLockExclusive(&g_sampler_lock);
     for (uint32_t i = 0; i < g_sampler_count && !found; ++i)
@@ -1099,6 +1101,13 @@ static VkSampler sampler_for(const SamplerState& s) {
         ci.minLod = s.min_lod;
         // One level per view: "base level only" and the LOD range agree on level 0.
         ci.maxLod = s.base_level_only ? (s.min_lod > 0.25f ? s.min_lod : 0.25f) : s.max_lod;
+        // Anisotropic filtering (S# MAX_ANISO_RATIO with anisotropic xy filters), clamped to the
+        // device limit; without samplerAnisotropy the sampler is refused instead (below).
+        if (s.max_anisotropy > 1.0f) {
+            ci.anisotropyEnable = VK_TRUE;
+            ci.maxAnisotropy = s.max_anisotropy < b.max_sampler_anisotropy ? s.max_anisotropy
+                                                                           : b.max_sampler_anisotropy;
+        }
         if (b.create_sampler(b.device, &ci, nullptr, &found) == VK_SUCCESS)
             g_samplers[g_sampler_count++] = {s, found};
         else

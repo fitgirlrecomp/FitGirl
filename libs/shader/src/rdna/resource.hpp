@@ -60,10 +60,14 @@ struct SamplerState {
     // S# mip filter "none": sample the T#'s base level only (the view gets one level); the LOD
     // is still computed, clamped and selects the mag or min filter.
     bool base_level_only = false;
+    // Anisotropic filtering: 1 = off, else 2^MAX_ANISO_RATIO (2..16), when the xy filters are
+    // anisotropic. ANISO_THRESHOLD and ANISO_BIAS only tune how many samples the hardware takes;
+    // Vulkan has no equivalent, so they are not honoured (approximation).
+    float max_anisotropy = 1.0f;
 };
-// Point / bilinear mag and min filters, mip filter none / point / linear, clamp modes Wrap,
-// Mirror, ClampLastTexel, MirrorOnceLastTexel, normalized coordinates, no anisotropy, no
-// reduction (filter_mode blend), no degamma, no coordinate truncation, no secondary LOD bias.
+// Point / bilinear / anisotropic (point or linear) mag and min filters, mip filter none / point /
+// linear, clamp modes Wrap, Mirror, ClampLastTexel, MirrorOnceLastTexel, normalized coordinates,
+// no reduction (filter_mode blend), no degamma, no coordinate truncation, no secondary LOD bias.
 std::expected<SamplerState, std::string> describe_sampler(std::span<const uint32_t, 4> s);
 
 // A scalar value the program computes from its user SGPRs, constants and memory, as a node of an

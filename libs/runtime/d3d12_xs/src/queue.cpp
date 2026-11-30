@@ -14,6 +14,8 @@
 #include "stats.hpp"
 #include "vk_backend.hpp"
 
+extern "C" __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+
 namespace d3d {
 namespace {
 
@@ -184,10 +186,22 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
     }
     // Frame output: the first presents are read back and written as PPM files (the GPU work
     // submitted so far is waited for), so a frame is observable without a window.
-    if (n <= 3 && entries != nullptr && count != 0) {
+    // D3D12XS_FRAME_DUMP_EVERY=N (diagnostic): every Nth present is read back too.
+    static constinit uint32_t every = 0xffffffffu;
+    if (every == 0xffffffffu) {
+        char v[12] = {};
+        const rt::DWORD len = GetEnvironmentVariableA("D3D12XS_FRAME_DUMP_EVERY", v, sizeof v);
+        uint32_t e = 0;
+        for (rt::DWORD i = 0; i < len && v[i] >= '0' && v[i] <= '9'; ++i)
+            e = e * 10 + static_cast<uint32_t>(v[i] - '0');
+        every = e;
+    }
+    if ((n <= 3 || (every != 0 && n % every == 0)) && entries != nullptr && count != 0) {
         const auto* plane = reinterpret_cast<const uint64_t*>(entries[2]);
         if (plane != nullptr)
             resource_dump_ppm(reinterpret_cast<const void*>(plane[0]), "frame");
+        if (every != 0)
+            stats::print_summary(); // runs ended by a timeout never reach the detach summary
     }
     // Show the first plane's render target (the plane description starts with the resource).
     if (entries != nullptr && count != 0 && entries[2] != 0)
