@@ -46,4 +46,7 @@ add_subdirectory(bench/memread)
 if(HARNESS_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+    # cpu/gpu/contract labels for every test, after all directories are processed.
+    include(cmake/TestLabels.cmake)
+    cmake_language(DEFER CALL fitgirl_label_tests "${CMAKE_SOURCE_DIR}")
 endif()

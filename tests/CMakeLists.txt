@@ -145,6 +145,18 @@ if(HARNESS_TTDB_DIR)
     set_tests_properties(ttdb_resource_sizes PROPERTIES TIMEOUT 300)
 endif()
 
+# Every test carries exactly one of the labels cpu/gpu (cmake/TestLabels.cmake), with a control:
+# a listing with an unlabeled test must fail the check.
+add_test(NAME test_labels
+         COMMAND "${CMAKE_COMMAND}" -DCTEST=${CMAKE_CTEST_COMMAND} -DBUILD_DIR=${CMAKE_BINARY_DIR}
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_test_labels.cmake")
+add_test(NAME test_labels_control_unlabeled
+         COMMAND "${CMAKE_COMMAND}" -DJSON=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/test-labels/unlabeled.json
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_test_labels.cmake")
+set_tests_properties(test_labels test_labels_control_unlabeled PROPERTIES TIMEOUT 60)
+set_tests_properties(test_labels_control_unlabeled PROPERTIES
+    PASS_REGULAR_EXPRESSION "test_labels: FAIL 3 of 5: unlabeled_probe=none both_probe=both locked_probe=gpu-resource-not-gpu\n")
+
 # RDNA2 decoder against llvm-mc on the title's code blobs (isa-code-*.bin dumped by a boot
 # through D3D12XS_SHADER_DUMP; outside the repository). Needs llvm-mc-19.
 set(HARNESS_RDNA_CORPUS_DIR "" CACHE PATH "Directory of dumped RDNA2 code blobs (isa-code-*.bin) for rdna_corpus")
