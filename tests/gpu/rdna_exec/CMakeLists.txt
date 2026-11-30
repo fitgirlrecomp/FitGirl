@@ -58,3 +58,64 @@ add_test(NAME gpu_rdna_trig COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SO
 add_test(NAME gpu_rdna_trig_control_fails COMMAND $<TARGET_FILE:rdna-exec> "${CMAKE_CURRENT_SOURCE_DIR}/trig.s" --float-inputs --nan-any --tolerance-abs 4.9e-4 --fault)
 set_tests_properties(gpu_rdna_alu_exact_control_fails gpu_rdna_transcendental_control_fails gpu_rdna_trig_control_fails PROPERTIES WILL_FAIL TRUE)
 set_tests_properties(gpu_rdna_alu_exact gpu_rdna_alu_exact_control_fails gpu_rdna_transcendental gpu_rdna_transcendental_control_fails gpu_rdna_trig gpu_rdna_trig_control_fails PROPERTIES ${_rx_props})
+# Compute workgroups (wave32 and wave64): LDS (ds_*), s_barrier between waves, a partial last wave
+# (80 threads), 3D local ids, two workgroups, the thread-group word. GPU == interpreter
+# (run_workgroup) == closed form. Controls: a perturbed reference; the GPU translation with too
+# little LDS; the GPU translation rounded up to whole waves (the missing lanes run).
+foreach(w IN ITEMS 32 64)
+    set(_wave "")
+    if(w EQUAL 64)
+        set(_wave "--wave64")
+    endif()
+    set(_args "${CMAKE_CURRENT_SOURCE_DIR}/lds_w${w}.s" ${_wave} --groups 2,1,1 --lds 1024 --tg-size)
+    add_test(NAME gpu_rdna_lds_w${w} COMMAND $<TARGET_FILE:rdna-exec> ${_args} --compute 8,5,2 --closed-form-lds)
+    add_test(NAME gpu_rdna_lds_w${w}_control_fails
+             COMMAND $<TARGET_FILE:rdna-exec> ${_args} --compute 8,5,2 --closed-form-lds --fault)
+    add_test(NAME gpu_rdna_lds_w${w}_control_lds_small_fails
+             COMMAND $<TARGET_FILE:rdna-exec> ${_args} --compute 8,5,2 --mutate lds-small)
+    add_test(NAME gpu_rdna_lds_w${w}_control_whole_waves_fails
+             COMMAND $<TARGET_FILE:rdna-exec> ${_args} --compute 80,1,1 --mutate whole-waves)
+    set_tests_properties(gpu_rdna_lds_w${w}_control_fails gpu_rdna_lds_w${w}_control_lds_small_fails
+                         gpu_rdna_lds_w${w}_control_whole_waves_fails PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(gpu_rdna_lds_w${w} gpu_rdna_lds_w${w}_control_fails
+                         gpu_rdna_lds_w${w}_control_lds_small_fails gpu_rdna_lds_w${w}_control_whole_waves_fails
+                         PROPERTIES ${_rx_props})
+endforeach()
+# 3D and 2D array image_load / image_store on linear images (image3d.s, wave32 and wave64 with a
+# partial wave of 48 threads): slice addressing, a load past the depth (zeros), a store past the
+# layers (dropped), dmask. GPU == interpreter == closed form; control: a perturbed reference.
+foreach(w IN ITEMS 32 64)
+    set(_wave "")
+    if(w EQUAL 64)
+        set(_wave "--wave64")
+    endif()
+    set(_args "${CMAKE_CURRENT_SOURCE_DIR}/image3d.s" ${_wave} --compute 8,6,1 --groups 1,1,5 --images3d)
+    add_test(NAME gpu_rdna_image3d_w${w} COMMAND $<TARGET_FILE:rdna-exec> ${_args})
+    add_test(NAME gpu_rdna_image3d_w${w}_control_fails COMMAND $<TARGET_FILE:rdna-exec> ${_args} --fault)
+    set_tests_properties(gpu_rdna_image3d_w${w}_control_fails PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(gpu_rdna_image3d_w${w} gpu_rdna_image3d_w${w}_control_fails PROPERTIES ${_rx_props})
+endforeach()
+# image_sample_l / image_sample_lz on a 3D texture in compute (sample3d.s): the harness binds the
+# pair as the runtime would (evaluate -> describe_texture / describe_sampler -> a 3D image view
+# and sampler at set 0 bindings 0 / 1). Point at texel centres: GPU == interpreter == closed form
+# (exact); trilinear between texels: GPU == interpreter within 0.01 (GPU filter weights are fixed
+# point). Controls: a perturbed reference.
+foreach(w IN ITEMS 32 64)
+    set(_wave "")
+    if(w EQUAL 64)
+        set(_wave "--wave64")
+    endif()
+    set(_args "${CMAKE_CURRENT_SOURCE_DIR}/sample3d.s" ${_wave} --compute 8,6,1 --groups 1,1,5)
+    add_test(NAME gpu_rdna_sample3d_point_w${w} COMMAND $<TARGET_FILE:rdna-exec> ${_args} --texture3d point)
+    add_test(NAME gpu_rdna_sample3d_point_w${w}_control_fails
+             COMMAND $<TARGET_FILE:rdna-exec> ${_args} --texture3d point --fault)
+    add_test(NAME gpu_rdna_sample3d_linear_w${w}
+             COMMAND $<TARGET_FILE:rdna-exec> ${_args} --texture3d linear --tolerance-abs 0.01)
+    add_test(NAME gpu_rdna_sample3d_linear_w${w}_control_fails
+             COMMAND $<TARGET_FILE:rdna-exec> ${_args} --texture3d linear --tolerance-abs 0.01 --fault)
+    set_tests_properties(gpu_rdna_sample3d_point_w${w}_control_fails gpu_rdna_sample3d_linear_w${w}_control_fails
+                         PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(gpu_rdna_sample3d_point_w${w} gpu_rdna_sample3d_point_w${w}_control_fails
+                         gpu_rdna_sample3d_linear_w${w} gpu_rdna_sample3d_linear_w${w}_control_fails
+                         PROPERTIES ${_rx_props})
+endforeach()

@@ -30,8 +30,8 @@ std::unexpected<std::string> refuse(std::string_view what, uint32_t value) {
 std::expected<TextureView, std::string> describe_texture(std::span<const uint32_t, 8> t) {
     TextureView v;
     const uint32_t type = field(t, 124, 4), sw = field(t, 116, 5), format = field(t, 52, 9);
-    if (type != 9 && type != 13)
-        return refuse("T# type (only 9 = 2D, 13 = 2D array)", type);
+    if (type != 9 && type != 10 && type != 13)
+        return refuse("T# type (only 9 = 2D, 10 = 3D, 13 = 2D array)", type);
     if (sw != 0)
         return refuse("T# SW mode (tiled layouts need detiling; only 0 = linear)", sw);
     const uint32_t base_level = field(t, 108, 4), last_level = field(t, 112, 4);
@@ -72,6 +72,17 @@ std::expected<TextureView, std::string> describe_texture(std::span<const uint32_
             return refuse("T# base array (only 0)", base_array);
         v.layers = depth + 1;
         v.arrayed = true;
+        v.view_type = 5;
+    } else if (type == 10) {
+        // 3D: DEPTH is the depth - 1 (Mesa ac_build_gfx10_texture_descriptor: "depth - 1" for 3D;
+        // hypothesis as for the other word-4 fields). Mipmapped 3D: where the levels' slices lie
+        // is the layout's business, not handled.
+        if (pitch_msb != 0 || base_array != 0)
+            return refuse("T# 3D with PITCH_MSB / BASE_ARRAY set", pitch_msb | base_array);
+        if (v.levels != 1)
+            return refuse("T# 3D mip levels (only 1)", v.levels);
+        v.depth = depth + 1;
+        v.view_type = 2;
     } else if (depth != 0 || pitch_msb != 0) {
         // GFX10.3 2D: DEPTH and PITCH_MSB hold a custom pitch - 1 (in texels). Rows `width` texels
         // apart is all the layout path supports.
@@ -411,6 +422,7 @@ std::expected<BindingSet, std::string> find_texture_bindings(std::span<const Ins
                                   : std::string()) +
                         "not traceable");
                 b.arrayed = in.dim == 5;
+                b.dim = in.dim;
                 uint32_t index = 0;
                 while (index < out.bindings.size() && !(out.bindings[index] == b))
                     ++index;

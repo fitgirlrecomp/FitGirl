@@ -37,7 +37,8 @@ constexpr uint32_t kAddressRepeat = 0, kAddressMirroredRepeat = 1, kAddressClamp
 } // namespace vkenum
 
 struct TextureView {
-    uint64_t address = 0; // texel data of mip 0 (linear rows of width texels)
+    uint64_t address = 0; // texel data of mip 0 (linear rows of width texels; 3D: slices of
+                          // width * height texels)
     uint32_t format = 0;  // VkFormat
     uint32_t texel_bytes = 0;
     uint32_t width = 0, height = 0;
@@ -45,8 +46,11 @@ struct TextureView {
     uint32_t levels = 1;      // mip levels 0 .. levels - 1
     uint32_t layers = 1;      // array layers 0 .. layers - 1 (2D array T#s)
     bool arrayed = false;     // T# type 2D array (sampled by dim 2D_ARRAY instructions only)
+    uint32_t depth = 1;       // T# type 3D: slices (DEPTH + 1)
+    uint32_t view_type = 1;   // VkImageViewType: 1 2D, 2 3D, 5 2D array
 };
-// 2D or 2D array (type 13: layers = DEPTH + 1, base array 0 only), linear (SW mode 0), base level 0 (where levels beyond 0 lie is the memory layout's business,
+// 2D, 3D (type 10: depth = DEPTH + 1, one level only) or 2D array (type 13: layers = DEPTH + 1,
+// base array 0 only), linear (SW mode 0), base level 0 (where levels beyond 0 lie is the memory layout's business,
 // not the descriptor's), data formats 8_UNORM, 32_FLOAT, 8_8_8_8_UNORM,
 // 32_32_32_32_FLOAT. Linear rows are assumed to be `width` texels apart (the assumption the
 // image_load path shares; the T# has no full pitch field for this case in table 45).
@@ -94,6 +98,10 @@ struct TextureBinding {
     int32_t image[8] = {};
     int32_t sampler[4] = {};
     bool arrayed = false; // sampled by dim 2D_ARRAY instructions (a 2D array view is bound)
+    // MIMG dim of the instructions that sample the pair: 0 1D, 1 2D, 2 3D, 5 2D array. The SPIR-V
+    // image type follows it, so the runtime binds a view of that type (VK_IMAGE_VIEW_TYPE_3D for
+    // 2).
+    uint8_t dim = 1;
     bool operator==(const TextureBinding&) const = default;
 };
 constexpr uint32_t kMaxTextureBindings = 8;
