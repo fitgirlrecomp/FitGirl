@@ -1,0 +1,5 @@
+h1 page 1 faults while unmapped observed=1 expected=1 ok
+h2 page 1 shows its bytes again when mapped again observed=1 expected=1 ok
+h3 readers of page 0 never faulted observed=1 expected=1 ok
+h4 readers of page 0 always saw its bytes observed=1 expected=1 ok
+result PASS
