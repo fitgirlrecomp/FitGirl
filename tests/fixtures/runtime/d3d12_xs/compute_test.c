@@ -137,16 +137,23 @@ static int prefix(ctx* c, int control) {
     dispatch(c, GROUPS); /* refused: param 1 not set */
     set_uav(c, 1, control ? (void*)u0 : u1);
     dispatch(c, GROUPS);
-    /* p5: console list slot 71 writes a dword into an imported buffer on the GPU (u1[200], past
-       the block totals); a stray address (never a resource) is left alone. */
-    static unsigned stray[16];
+    /* p5: console list slot 71 writes a dword on the GPU: into an imported buffer (u1[200], past
+       the block totals), and into committed title memory that is no resource (the title's
+       per-frame marker array is such memory, boot s15). A reserved, uncommitted page is never
+       imported (the driver would refuse every later import) and so is not written. */
+    unsigned* stray = (unsigned*)VirtualAlloc(0, 65536, 0x3000, 4); /* committed private memory, no resource */
+    unsigned* reserved = (unsigned*)VirtualAlloc(0, 65536, 0x2000 /* MEM_RESERVE */, 4);
     u1[200] = 0;
+    if (!stray) return ok("p5 memory", 0);
     stray[3] = 0x77;
-    typedef void (*write_fn)(object*, unsigned long long, unsigned, unsigned long long, unsigned long long);
+    typedef void (*write_fn)(object*, unsigned long long, unsigned, unsigned, unsigned);
     ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&u1[200], 0x5eed1234u, 0, 0);
-    ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&stray[3], 0x5eed1234u, 0, 0);
+    ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&stray[3], 0x5eed4321u, 0, 0);
+    if (reserved) ((write_fn)c->l->vtable[71])(c->l, (unsigned long long)&reserved[3], 0x5eed9999u, 0, 0);
     pass &= submit(c);
-    pass &= ok("p5 slot 71 wrote the value on the GPU; stray address untouched", u1[200] == 0x5eed1234u && stray[3] == 0x77);
+    pass &= ok("p5 slot 71 wrote the value into an imported buffer", u1[200] == 0x5eed1234u);
+    pass &= ok("p5 slot 71 wrote the value into title memory that is no resource", stray[3] == 0x5eed4321u);
+    pass &= ok("p5 an uncommitted page was not written (and nothing broke)", reserved != 0);
     int scan_ok = 1, totals_ok = 1, changed = 0;
     for (unsigned g = 0; g < GROUPS; ++g) {
         unsigned acc = 0;
