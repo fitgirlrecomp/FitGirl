@@ -267,7 +267,11 @@ void list_set_descriptor_heaps(CommandList* l, uint32_t count, void* const* heap
 // ASSUMED from that shape; a and b were 0 (logged when not). Recorded as a 4-byte
 // vkCmdFillBuffer on the import that holds the address, between full barriers; when no import
 // holds it, nothing is written (logged: the title would read a stale value).
-void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint64_t a, uint64_t b) {
+// a and b are 32-bit: their low halves were always 0 and only the upper halves of the registers
+// varied (0x22, 0x26, 0x0d, 0x0e << 32: leftovers, boot s15). The address is title memory that no
+// resource import may hold yet: its page is imported on demand (held by the recording), so the
+// marker is written; before, every such write was dropped.
+void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint32_t a, uint32_t b) {
     if (graphics_active(l)) { l->ownership->valid = false; return; }
     static constinit uint64_t calls = 0, missed = 0;
     log_call(&l->meta, 71, "write 32-bit value (address, value) -> vkCmdFillBuffer", &calls,
@@ -280,6 +284,8 @@ void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint64_t
             .emit();
     VkBuffer buffer = VK_NULL_HANDLE;
     uint64_t offset = 0;
+    if (l->recording && (address & 3) == 0 && !va_to_buffer(address, 4, &buffer, &offset, l->ownership))
+        va_import_guest(address, 4, l->ownership); // then the lookup below can find it
     if (!l->recording || (address & 3) != 0 || !va_to_buffer(address, 4, &buffer, &offset, l->ownership)) {
         if (rt::should_log(rt::bump(&missed), 16))
             Line()
