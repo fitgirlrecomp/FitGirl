@@ -924,6 +924,10 @@ void rdna_setup(void** vt) {
     vt[142] = reinterpret_cast<void*>(&unresolved<142>);
 }
 
+bool read_guest_memory(uint64_t va, void* out, uint64_t bytes) {
+    return read_guest(va, out, bytes);
+}
+
 } // namespace d3d
 
 // Test hook (exported): reads `count` (x, y) RGBA8 pixels of a title render-target resource into
