@@ -629,17 +629,17 @@ struct MapShape {
     uint64_t last_index;
 };
 constinit MapShape g_shape{};
-void note_shape(char* at, size_t n, const uint64_t* pages) {
+bool note_shape(char* at, size_t n, const uint64_t* pages) {
     if (n != 1)
-        return;
+        return false;
     if (pages == nullptr || pages[0] == 0) {
         ++g_shape.unmap;
-        return;
+        return false;
     }
     uintptr_t section = 0;
     uint64_t index = 0;
     if (!g_pages.lookup(pages[0], section, index))
-        return;
+        return false;
     const uint64_t e = owner_get(at);
     xmem::View v{};
     if ((e & 1) != 0 && g_views.find(e & ~uint64_t{1}, v)) {
@@ -651,11 +651,76 @@ void note_shape(char* at, size_t n, const uint64_t* pages) {
     } else {
         ++g_shape.fresh;
     }
-    if (at == g_shape.last_at + kPage && section == g_shape.last_section && index == g_shape.last_index + 1)
+    const bool adjacent =
+        at == g_shape.last_at + kPage && section == g_shape.last_section && index == g_shape.last_index + 1;
+    if (adjacent)
         ++g_shape.adjacent;
     g_shape.last_at = at;
     g_shape.last_section = section;
     g_shape.last_index = index;
+    return adjacent;
+}
+
+// ---- Single-page fast paths --------------------------------------------------------------
+//
+// (a) Exact repeat: mapping the page a slot already shows is a no-op (no host call).
+// (b) Read-ahead (XMEM_PREFETCH=0 turns it off): the title's tile heap maps consecutive pages
+//     of one allocation at consecutive addresses, one page per call (~99.6 % of ~55000 boot
+//     calls, s16-advance), and each call is a host view whose cost grows with the number of
+//     views. When a single-page map continues such a run, the following pages of the same
+//     allocation (live, up to kReadAhead) are mapped in the same view wherever the owner hints
+//     say placeholder; the title's next calls then hit (a). DEVIATION from the console: those
+//     pages are visible before the title maps them (an access there would fault on hardware).
+//     A different page or an unmap at such a slot goes through the normal path, which splits
+//     the view. Tested against a model (scratch xmem_model.c: random scatter / single maps).
+constexpr uint64_t kReadAhead = 64;
+struct FastCounters {
+    uint64_t repeats, prefetched, prefetch_views;
+};
+constinit FastCounters g_fast{};
+bool prefetch_enabled() {
+    static constinit int state = 0;
+    if (state == 0) {
+        char v[4] = {};
+        state = GetEnvironmentVariableA("XMEM_PREFETCH", v, sizeof v) == 1 && v[0] == '0' ? 1 : 2;
+        Line().str("xmem: single-page read-ahead ").str(state == 2 ? "on" : "OFF").emit();
+    }
+    return state == 2;
+}
+
+// True when the slot at `at` already shows page `number` through a view of ours.
+bool shows_page(const char* at, uint64_t number) {
+    const uint64_t e = owner_get(at);
+    if ((e & 1) == 0)
+        return false;
+    xmem::View v{};
+    uintptr_t section = 0;
+    uint64_t index = 0;
+    if (!g_views.find(e & ~uint64_t{1}, v) || !g_pages.lookup(number, section, index))
+        return false;
+    const uint64_t off = (reinterpret_cast<uint64_t>(at) - v.base) / kPage;
+    return off < v.pages && v.section == section && v.index + off == index;
+}
+
+// Pages to map at `at` for a single-page request continuing a run: the request plus the live
+// pages that follow it in its allocation, while the slots are hinted placeholders.
+size_t read_ahead(const char* at, uint64_t number, uint64_t* out) {
+    uintptr_t section = 0;
+    uint64_t index = 0;
+    if (!g_pages.lookup(number, section, index))
+        return 0;
+    size_t k = 1;
+    out[0] = number;
+    while (k < kReadAhead) {
+        const uint64_t next = number + k * xmem::kFramesPerPage;
+        uintptr_t s2 = 0;
+        uint64_t i2 = 0;
+        if (owner_get(at + k * kPage) != kOwnerPlaceholder || !g_pages.lookup(next, s2, i2) ||
+            s2 != section || i2 != index + k || !g_pages.is_live(next))
+            break;
+        out[k++] = next;
+    }
+    return k;
 }
 
 // Cost of the map calls (diagnostic, always on): the boot's long frame (~30 s, near the title's
@@ -696,7 +761,8 @@ void note_map_cost(const char* what, int64_t t0, uint64_t pages) {
         c.next_report_ms = total_ms + 1000;
         Line().str("xmem: map cost so far").kv("calls", c.calls).kv("pages", c.pages)
             .kv("ms", total_ms).kv("fresh", g_shape.fresh).kv("remap", g_shape.remap)
-            .kv("same", g_shape.same).kv("unmap", g_shape.unmap).kv("adjacent", g_shape.adjacent).emit();
+            .kv("same", g_shape.same).kv("unmap", g_shape.unmap).kv("adjacent", g_shape.adjacent)
+            .kv("repeats", g_fast.repeats).kv("prefetched", g_fast.prefetched).emit();
     }
 }
 
@@ -705,7 +771,7 @@ void note_map_cost(const char* what, int64_t t0, uint64_t pages) {
 // headers are not available.)
 void* XMemMapPhysicalPages(void* address, size_t n, const uint64_t* pages) {
     static constinit uint64_t calls = 0;
-    if (should_log(bump(&calls), 32))
+    if (should_log(bump(&calls), 32) || n >= 8)
         Line()
             .str("xmem: XMemMapPhysicalPages")
             .kv("address", reinterpret_cast<uint64_t>(address))
@@ -714,9 +780,26 @@ void* XMemMapPhysicalPages(void* address, size_t n, const uint64_t* pages) {
             .kv("page0", pages != nullptr && n != 0 ? pages[0] : 0)
             .emit();
     Guard g;
-    note_shape(static_cast<char*>(address), n, pages);
+    char* at = static_cast<char*>(address);
+    const bool adjacent = note_shape(at, n, pages);
     const int64_t t0 = qpc();
-    const bool ok = place(static_cast<char*>(address), n, pages);
+    bool ok;
+    if (n == 1 && pages != nullptr && pages[0] != 0 && shows_page(at, pages[0])) {
+        ++g_fast.repeats; // (a)
+        ok = true;
+    } else if (n == 1 && adjacent && pages[0] != 0 && prefetch_enabled() && owner_get(at) == kOwnerPlaceholder) {
+        uint64_t run[kReadAhead];
+        const size_t k = read_ahead(at, pages[0], run); // (b)
+        ok = k != 0 && place(at, k, run);
+        if (ok && k > 1) {
+            g_fast.prefetched += k - 1;
+            ++g_fast.prefetch_views;
+        } else if (!ok) {
+            ok = place(at, 1, pages); // as without read-ahead
+        }
+    } else {
+        ok = place(at, n, pages);
+    }
     note_map_cost("XMemMapPhysicalPages", t0, n);
     return ok ? address : nullptr;
 }
@@ -735,6 +818,17 @@ BOOL XMemMapPhysicalPagesScatter(void* const* addresses, size_t n, const uint64_
     if (addresses == nullptr) {
         SetLastError(kErrorInvalidParameter);
         return 0;
+    }
+    if (n >= 8) { // the tile streamer's batches (few per second): every one, with its span
+        uint64_t lo = ~uint64_t{0}, hi = 0, zeros = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t a = reinterpret_cast<uint64_t>(addresses[i]);
+            lo = a < lo ? a : lo;
+            hi = a > hi ? a : hi;
+            zeros += (pages == nullptr || pages[i] == 0) ? 1 : 0;
+        }
+        Line().str("xmem: scatter batch").kv("n", n).kv("lo", lo).kv("hi_end", hi + kPage)
+            .kv("unmaps", zeros).kv("page0", pages != nullptr ? pages[0] : 0).emit();
     }
     Guard g;
     const int64_t t0 = qpc();
