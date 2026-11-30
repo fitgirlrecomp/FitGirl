@@ -934,6 +934,7 @@ private:
     bool half_absent_ = false;
     uint32_t vertex_index_ = 0, helper_ = 0, kill_ = 0, position_ = 0, depth_ = 0;
     std::map<uint32_t, uint32_t> outputs_, inputs_; // location -> variable
+    uint32_t mixed_ = 0; // fragment: attributes read both flat and interpolated
     std::set<size_t> interp_p1_; // p1 instructions of accepted interpolation pairs
 public:
     StageInterface io_;
@@ -1798,6 +1799,14 @@ std::expected<void, std::string> Translator::check_interpolation() {
                                    std::to_string(p1.offset) + ")");
         interp_p1_.insert(i);
     }
+    // Attributes read both flat (v_interp_mov P0) and interpolated (p2): flat reads go to a copy.
+    uint32_t smooth = 0, flat = 0;
+    for (const Inst& in : prog_)
+        if (in.format == Format::vintrp && in.opcode != 0)
+            (in.opcode == 2 ? flat : smooth) |= 1u << ((static_cast<uint32_t>(in.simm16) >> 2) & 31);
+    mixed_ = smooth & flat;
+    if ((mixed_ & ~0xffffu) != 0)
+        return std::unexpected("attribute 16 or above read both flat and interpolated");
     return {};
 }
 
@@ -1815,18 +1824,19 @@ std::expected<void, std::string> Translator::emit_interp(const Inst& in, size_t 
     }
     if (mov && ((in.src[0] - 256) & 3) != 2)
         return std::unexpected("v_interp_mov_f32 of P10 / P20 not supported (only P0: flat)");
-    uint32_t& bit = mov ? io_.flat : io_.smooth;
-    if (((mov ? io_.smooth : io_.flat) >> attr) & 1)
-        return std::unexpected("attribute " + std::to_string(attr) +
-                               " read both flat and interpolated");
-    bit |= 1u << attr;
+    // A flat read of an attribute also read interpolated uses its copy at location 16 + attr.
+    const bool copy = mov && ((mixed_ >> attr) & 1);
+    const uint32_t loc = copy ? 16 + attr : attr;
+    (mov ? io_.flat : io_.smooth) |= 1u << loc;
+    if (copy)
+        io_.flat_copies |= 1u << attr;
     if (m_.t_vec4f == 0) {
         m_.t_vec4f = m_.id();
         m_.put_global(OpTypeVector, m_.t_vec4f, {F, 4});
     }
-    auto& v = inputs_[attr];
+    auto& v = inputs_[loc];
     if (v == 0)
-        v = stage_var(1 /* Input */, m_.t_vec4f, attr, mov);
+        v = stage_var(1 /* Input */, m_.t_vec4f, loc, mov);
     const uint32_t p = m_.id();
     put(cur(), OpAccessChain, {m_.ptr(1, F), p, v, m_.u32(chan)});
     vwrite(static_cast<uint16_t>(in.dst - 256), as_u(load(F, p)), exec_bit());
@@ -1899,6 +1909,13 @@ std::expected<void, std::string> Translator::emit_export(const Inst& in) {
                 v = stage_var(3, m_.t_vec4f, loc, false);
             io_.params |= 1u << loc;
             write_vec4(v);
+            if (loc < 16 && ((opt_.param_copies >> loc) & 1)) {
+                auto& c = outputs_[16 + loc];
+                if (c == 0)
+                    c = stage_var(3, m_.t_vec4f, 16 + loc, false);
+                io_.params |= 1u << (16 + loc);
+                write_vec4(c);
+            }
             return {};
         }
         return std::unexpected("vertex export target " + std::to_string(target) + " not supported");
