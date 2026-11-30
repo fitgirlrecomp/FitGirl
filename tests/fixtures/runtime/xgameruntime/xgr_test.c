@@ -366,6 +366,9 @@ void start(void) {
         pass &= ok("a2 null out pointer is E_POINTER", ((synth_fn)acc->vtable[9])(acc, 0) == (int)0x80004003);
         pass &= ok("a3 no installed voice: callback not called", ((voices_fn)acc->vtable[8])(acc, (void*)0x1234, voice_seen) == 0 && voices_seen == 0);
         pass &= ok("a3 null callback is E_INVALIDARG", ((voices_fn)acc->vtable[8])(acc, 0, 0) == (int)0x80070057);
+        typedef int (*default_voice_fn)(object*, void*);
+        pass &= ok("a4 SetDefaultVoice on our synthesizer", ((default_voice_fn)acc->vtable[11])(acc, synth) == 0);
+        pass &= ok("a4 SetDefaultVoice on a foreign handle is E_INVALIDARG", ((default_voice_fn)acc->vtable[11])(acc, &pass) == (int)0x80070057);
     }
 #ifdef XGR_CALL_SLOT
     put("calling an unimplemented slot\n");

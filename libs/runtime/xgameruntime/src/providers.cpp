@@ -973,6 +973,15 @@ HRESULT speech_enumerate_voices(const Object* self, void* context, const void* c
     return callback == nullptr ? kInvalidArg : kOk;
 }
 
+// [11] XSpeechSynthesizerSetDefaultVoice(synthesizer): one argument at the call site (boot s14).
+// No voice is installed: the default stays "none" (speech from it would be silent).
+HRESULT speech_set_default_voice(const Object* self, Synthesizer* s) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 11, "XSpeechSynthesizerSetDefaultVoice (no voice installed)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(s));
+    return s != nullptr && s->magic == kSynthesizerMagic ? kOk : kInvalidArg;
+}
+
 } // namespace
 
 bool is_local_user(const void* user) {
@@ -1016,6 +1025,7 @@ void setup_providers() {
     g_vt_hdr[4] = reinterpret_cast<void*>(&try_enable_hdr);
     g_vt_accessibility[8] = reinterpret_cast<void*>(&speech_enumerate_voices);
     g_vt_accessibility[9] = reinterpret_cast<void*>(&speech_create);
+    g_vt_accessibility[11] = reinterpret_cast<void*>(&speech_set_default_voice);
 }
 
 // A provider may serve several interfaces (user: the main one and the gamertag one).
