@@ -51,6 +51,9 @@ s2 a config id with a path separator is refused observed=1 expected=1 ok
 s2 a foreign user is refused observed=1 expected=1 ok
 s3 initialize: pending until the work port is dispatched observed=1 expected=1 ok
 s3 folder created by DoWork, provider handed out observed=1 expected=1 ok
+s4 missing container: S_OK, callback not called observed=1 expected=1 ok
+s4 existing container: one callback with its blob count and size observed=1 expected=1 ok
+s4 null callback: E_INVALIDARG observed=1 expected=1 ok
 u2 XUserAddResult on a block never begun: E_INVALIDARG observed=1 expected=1 ok
 p1 title id read from MicrosoftGame.Config observed=1 expected=1 ok
 p2 package identifier is the title id in hex observed=1 expected=1 ok

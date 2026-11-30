@@ -10,6 +10,12 @@ __declspec(dllimport) void* LoadLibraryW(const unsigned short*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
 __declspec(dllimport) unsigned GetCurrentThreadId(void);
 __declspec(dllimport) void Sleep(unsigned);
+__declspec(dllimport) int CreateDirectoryW(const unsigned short*, void*);
+__declspec(dllimport) void* CreateFileW(const unsigned short*, unsigned, unsigned, void*, unsigned, unsigned, void*);
+typedef struct { const char* name; const char* display; unsigned blobs; unsigned long long size; long long modified; unsigned char needs_sync; } container_info;
+static int g_containers;
+static container_info g_container;
+static unsigned char on_container(const container_info* info, void* ctx) { (void)ctx; ++g_containers; g_container = *info; return 1; }
 
 typedef unsigned long long u64;
 typedef int (*init2_fn)(u64, u64, u64, const void*);
@@ -282,7 +288,27 @@ void start(void) {
                 pass &= ok("s3 folder created by DoWork, provider handed out",
                            ((dispatch_fn)tq->vtable[16])(tq, uq, 0, 0) && ((get_status_fn)tq->vtable[3])(tq, &sb, 0) == 0 &&
                            ((gs_result_fn)gs->vtable[5])(gs, &sb, &save) == 0 && save != 0);
-                if (save) ((gs_close_fn)gs->vtable[6])(gs, save);
+                typedef int (*gs_info_fn)(object*, void*, const char*, void*, unsigned char (*)(const container_info*, void*));
+                if (save) {
+                    gs_info_fn info = (gs_info_fn)gs->vtable[13];
+                    pass &= ok("s4 missing container: S_OK, callback not called", info(gs, save, "Player", 0, on_container) == 0 && g_containers == 0);
+                    /* A container is a folder with one file per blob: make one by hand. */
+                    static const unsigned short dir[] = {'C',':','\\','w','i','n','d','o','w','s','\\','t','e','m','p','\\',
+                        '0','0','0','9','0','0','0','0','0','0','0','0','0','0','0','1','\\',
+                        'f','i','x','t','u','r','e','-','c','o','n','f','i','g','\\','S','l','o','t','1',0};
+                    static const unsigned short blob[] = {'C',':','\\','w','i','n','d','o','w','s','\\','t','e','m','p','\\',
+                        '0','0','0','9','0','0','0','0','0','0','0','0','0','0','0','1','\\',
+                        'f','i','x','t','u','r','e','-','c','o','n','f','i','g','\\','S','l','o','t','1','\\','d','a','t','a',0};
+                    CreateDirectoryW(dir, 0);
+                    void* fh = CreateFileW(blob, 0x40000000, 0, 0, 2 /* CREATE_ALWAYS */, 0x80, 0);
+                    DWORD wrote = 0;
+                    if (fh != (void*)-1) { WriteFile(fh, "0123456789", 10, &wrote, 0); CloseHandle(fh); }
+                    pass &= ok("s4 existing container: one callback with its blob count and size",
+                               wrote == 10 && info(gs, save, "Slot1", (void*)7, on_container) == 0 && g_containers == 1 &&
+                               g_container.blobs == 1 && g_container.size == 10 && streq(g_container.name, "Slot1") && !g_container.needs_sync);
+                    pass &= ok("s4 null callback: E_INVALIDARG", info(gs, save, "Slot1", 0, 0) == (int)0x80070057);
+                    ((gs_close_fn)gs->vtable[6])(gs, save);
+                }
             }
             async_block nb = {0};
             pass &= ok("u2 XUserAddResult on a block never begun: E_INVALIDARG", ((user_result_fn)user->vtable[8])(user, &nb, &handle) == (int)0x80070057 && handle == 0);

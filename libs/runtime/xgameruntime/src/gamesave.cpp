@@ -15,6 +15,12 @@
 // Following the public signature until the title calls them:
 //   [5] XGameSaveInitializeProviderResult(XAsyncBlock*, XGameSaveProviderHandle*)
 //   [6] XGameSaveCloseProvider(provider)
+//   [13] XGameSaveGetContainerInfo(provider, containerName, context, callback): (our provider, a
+//       name, a context, a callback) at the call site (boot s13). A container is a folder under
+//       the provider folder (its blobs will be files in it); the callback runs only for one that
+//       exists, with XGameSaveContainerInfo (public header) counted from its files; none needs a
+//       sync. A name outside letters, digits and . _ - (up to 255 characters) stops with a
+//       diagnostic rather than guess how the console maps it to storage.
 // Every other slot is a diagnostic stop.
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
@@ -30,6 +36,9 @@ __declspec(dllimport) rt::DWORD GetLastError();
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+__declspec(dllimport) void* FindFirstFileW(const wchar_t*, void*);
+__declspec(dllimport) rt::BOOL FindNextFileW(void*, void*);
+__declspec(dllimport) rt::BOOL FindClose(void*);
 }
 
 namespace xgr {
@@ -184,9 +193,85 @@ void close_provider(const Object* self, SaveProvider* p) {
     HeapFree(GetProcessHeap(), 0, p);
 }
 
+struct FindData { // WIN32_FIND_DATAW (FILETIMEs are pairs of DWORDs: 4-byte aligned)
+    rt::DWORD attributes;
+    rt::DWORD created[2], accessed[2], written[2];
+    rt::DWORD size_high, size_low, reserved0, reserved1;
+    wchar_t name[260];
+    wchar_t alt[14];
+};
+static_assert(sizeof(FindData) == 592);
+
+struct ContainerInfo { // XGameSaveContainerInfo
+    const char* name;
+    const char* display_name;
+    uint32_t blob_count;
+    uint64_t total_size;
+    int64_t last_modified; // time_t
+    bool needs_sync;
+};
+using ContainerCallback = bool (*)(const ContainerInfo*, void*);
+
+bool valid_container_name(const char* n) {
+    uint32_t len = 0;
+    for (; n[len] != 0; ++len) {
+        const char c = n[len];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok || len >= 255)
+            return false;
+    }
+    return len != 0 && !(len <= 2 && n[0] == '.'); // not "." or ".."
+}
+
+// FILETIME (100 ns since 1601) to time_t.
+int64_t to_time_t(uint32_t low, uint32_t high) {
+    const uint64_t ft = (uint64_t{high} << 32) | low;
+    return ft < 116444736000000000ull ? 0 : static_cast<int64_t>((ft - 116444736000000000ull) / 10000000ull);
+}
+
+HRESULT get_container_info(const Object* self, const SaveProvider* p, const char* name,
+                           void* context, ContainerCallback callback) {
+    void* caller = __builtin_return_address(0);
+    static constinit uint64_t calls = 0;
+    log_call(self, 13, "XGameSaveGetContainerInfo", &calls, caller, reinterpret_cast<uint64_t>(p),
+             reinterpret_cast<uint64_t>(name), reinterpret_cast<uint64_t>(callback));
+    if (p == nullptr || p->magic != kProviderMagic || name == nullptr || callback == nullptr)
+        return kInvalidArg;
+    if (!valid_container_name(name))
+        rt::stub("xgameruntime.dll", "XGameSaveGetContainerInfo (container name outside the safe set)",
+                 caller, reinterpret_cast<uint64_t>(name), 0, 0, 0);
+    wchar_t pattern[kPath] = {};
+    uint32_t at = 0;
+    for (; p->path[at] != 0; ++at)
+        pattern[at] = p->path[at];
+    if (!append(pattern, &at, name, true) || !append(pattern, &at, "\\*", false))
+        return kInvalidArg;
+    FindData fd{};
+    void* find = FindFirstFileW(pattern, &fd);
+    Line().str("xgameruntime: XGameSaveGetContainerInfo name=\"").str(name).str("\" ")
+        .str(find == reinterpret_cast<void*>(-1) ? "(no such container: callback not called)" : "(exists)").emit();
+    if (find == reinterpret_cast<void*>(-1))
+        return kOk;
+    ContainerInfo info{name, name, 0, 0, 0, false};
+    do {
+        if ((fd.attributes & 0x10) != 0) // folders ("." and "..")
+            continue;
+        ++info.blob_count;
+        info.total_size += (uint64_t{fd.size_high} << 32) | fd.size_low;
+        const int64_t t = to_time_t(fd.written[0], fd.written[1]);
+        if (t > info.last_modified)
+            info.last_modified = t;
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    callback(&info, context);
+    return kOk;
+}
+
 } // namespace
 
 void setup_gamesave(void** vt) {
+    vt[13] = reinterpret_cast<void*>(&get_container_info);
     vt[4] = reinterpret_cast<void*>(&initialize_async);
     vt[5] = reinterpret_cast<void*>(&initialize_result);
     vt[6] = reinterpret_cast<void*>(&close_provider);
