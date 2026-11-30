@@ -106,11 +106,23 @@ bool load(const char* path, Pack* p) {
     return ok;
 }
 
-// The size this layer answers for the title's request (small-resource request first).
+// D3D12_RESOURCE_DESC.Layout, where this layer's ResourceShape has it (vulkan b78d32c on).
+template <class Shape>
+void set_layout(Shape& s, uint32_t layout) {
+    if constexpr (requires { s.layout; })
+        s.layout = layout;
+}
+
+// The size this layer answers for the title's request. 2D: the small-resource request first
+// (the title asks with Alignment 4096 when its own estimate is at most 512 KiB, exe+0x14034410a;
+// approximated here by this layer's answer). 3D (type 1): the title writes layout 0x105 and asks
+// with Alignment 0 (boot t1-tiling GetResourceAllocationInfo #315; Vulkan, RAI-12).
 uint64_t layer_size(uint32_t dimension, uint32_t w, uint32_t h, uint32_t depth, uint32_t mips,
                     uint32_t format) {
     bool unknown = false;
-    rt::ResourceShape s{dimension, w, h, static_cast<uint16_t>(depth), static_cast<uint16_t>(mips), format, 1, true};
+    const bool lut = dimension == 4;
+    rt::ResourceShape s{dimension, w, h, static_cast<uint16_t>(depth), static_cast<uint16_t>(mips), format, 1, !lut};
+    set_layout(s, lut ? 0x105u : 0u);
     uint64_t b = rt::resource_bound_bytes(s, &unknown);
     if (b > 0x80000) { // the title asks with Alignment 0 for these
         s.small = false;
