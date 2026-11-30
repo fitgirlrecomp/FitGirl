@@ -678,11 +678,51 @@ private:
         const uint32_t p = op1(m_.ptr(kSCPsb, t_u8()), OpConvertUToPtr, address);
         put(cur(), OpStore, {p, op1(t_u8(), OpUConvert, value), kAligned, 1});
     }
+    std::expected<void, std::string> emit_ds(const Inst& in, std::string_view n);
+    uint32_t lds_ = 0, lds_dwords_ = 0;
+    // Pointer to LDS dword `index` (a u32 value).
+    uint32_t lds_ptr(uint32_t index) {
+        const uint32_t p = m_.id();
+        put(cur(), OpAccessChain, {m_.ptr(4 /* Workgroup */, m_.t_u32), p, lds_, index});
+        return p;
+    }
+    void barrier(uint32_t execution_scope) { // with acquire-release of every memory kind used
+        put(cur(), 224 /* OpControlBarrier */,
+            {m_.u32(execution_scope), m_.u32(execution_scope),
+             m_.u32(0x8 /* AcquireRelease */ | 0x40 /* Uniform */ | 0x100 /* Workgroup */ |
+                    0x800 /* Image */)});
+    }
+    // UNORM8 -> f32 exactly (the correctly rounded byte / 255, as the hardware's conversion): a
+    // constant table of the 256 values; a division on the GPU may be off by an ulp.
+    uint32_t unorm8_table_ = 0;
+    uint32_t unorm8(uint32_t byte) {
+        const uint32_t F = m_.t_f32;
+        if (unorm8_table_ == 0) {
+            const uint32_t arr = m_.id();
+            m_.put_global(OpTypeArray, arr, {F, m_.u32(256)});
+            std::vector<uint32_t> ops{arr, 0};
+            for (uint32_t i = 0; i < 256; ++i)
+                ops.push_back(m_.f32(std::bit_cast<uint32_t>(static_cast<float>(i) / 255.0f)));
+            const uint32_t init = m_.id();
+            ops[1] = init;
+            m_.globals.push_back((static_cast<uint32_t>(ops.size() + 1) << 16) | 44 /* OpConstantComposite */);
+            m_.globals.insert(m_.globals.end(), ops.begin(), ops.end());
+            const uint32_t pt = m_.ptr(6 /* Private */, arr); // before the variable's words
+            unorm8_table_ = m_.id();
+            m_.globals.push_back((5u << 16) | OpVariable);
+            m_.globals.insert(m_.globals.end(), {pt, unorm8_table_, 6u, init});
+            interface_.push_back(unorm8_table_);
+        }
+        const uint32_t p = m_.id();
+        put(cur(), OpAccessChain, {m_.ptr(6, F), p, unorm8_table_, byte});
+        return as_u(load(F, p));
+    }
     std::expected<void, std::string> emit_image(const Inst& in, std::string_view n);
     std::expected<void, std::string> emit_sample(const Inst& in, std::string_view n);
-    uint32_t t_image_ = 0, t_sampled_ = 0, t_sampler_ = 0, t_image_array_ = 0, t_sampled_array_ = 0;
+    uint32_t t_sampler_ = 0;
+    std::map<uint8_t, std::pair<uint32_t, uint32_t>> image_types_; // MIMG dim -> image, sampled image
     uint32_t image_var_[kMaxTextureBindings] = {}, sampler_var_[kMaxTextureBindings] = {};
-    bool image_arrayed_[kMaxTextureBindings] = {};
+    uint8_t image_dim_[kMaxTextureBindings] = {};
     uint32_t m31_(uint32_t v) { return op2(m_.t_u32, OpBitwiseAnd, v, m_.u32(31)); }
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
         if (in.format != Format::vop3 && !in.sdwa)
@@ -821,14 +861,7 @@ private:
             const uint32_t index = load(m_.t_u32, local_index_);
             const uint32_t X = opt_.local_size[0], Y = opt_.local_size[1];
             for (half_ = 0; half_ < (w64_ ? 2u : 1u); ++half_) {
-                uint32_t t = index;
-                if (w64_)
-                    t = op2(m_.t_u32, OpIAdd,
-                            op2(m_.t_u32, OpIAdd,
-                                op2(m_.t_u32, OpIMul,
-                                    op2(m_.t_u32, 134 /* OpUDiv */, index, m_.u32(32)), m_.u32(64)),
-                                m_.u32(32 * half_)),
-                            op2(m_.t_u32, OpBitwiseAnd, index, m_.u32(31)));
+                const uint32_t t = thread_of(index, half_);
                 const uint32_t ids[3] = {
                     op2(m_.t_u32, 137 /* OpUMod */, t, m_.u32(X)),
                     op2(m_.t_u32, 137, op2(m_.t_u32, 134, t, m_.u32(X)), m_.u32(Y)),
@@ -838,14 +871,28 @@ private:
             }
             half_ = 0;
         }
-        if (stage_ == Stage::compute)
-            store(sgpr(op::kExecLo), m_.u32(0xffffffffu));
-        else if (stage_ == Stage::vertex) // the invocations present
+        if (stage_ == Stage::compute) {
+            // Lanes of threads that exist: the last wave of a workgroup whose size is not a
+            // multiple of the wave size is partial (the Vulkan workgroup is rounded up to whole
+            // waves; the extra invocations run with their EXEC bits clear).
+            const uint32_t index = load(m_.t_u32, local_index_);
+            const uint32_t threads = opt_.local_size[0] * opt_.local_size[1] * opt_.local_size[2];
+            for (unsigned h = 0; h < (w64_ ? 2u : 1u); ++h)
+                store(sgpr(static_cast<uint16_t>(op::kExecLo + h)),
+                      ballot(op2(m_.t_bool, OpULessThan, thread_of(index, h), m_.u32(threads))));
+            if (opt_.tg_size_sgpr >= 0) { // bits 11:6 wave index, 5:0 waves in the workgroup
+                const uint32_t waves = (threads + opt_.wave_size - 1) / opt_.wave_size;
+                const uint32_t wave = op2(m_.t_u32, 134 /* OpUDiv */, index, m_.u32(32));
+                store(sgpr(static_cast<uint16_t>(opt_.tg_size_sgpr)),
+                      op2(m_.t_u32, OpBitwiseOr, op2(m_.t_u32, OpShiftLeftLogical, wave, m_.u32(6)),
+                          m_.u32(waves)));
+            }
+        } else if (stage_ == Stage::vertex) // the invocations present
             store(sgpr(op::kExecLo), ballot(m_.boolean(true)));
         else // covered pixels; helper invocations join when the program sets WQM
             store(sgpr(op::kExecLo),
                   ballot(op1(m_.t_bool, OpLogicalNot, load(m_.t_bool, helper_))));
-        if (w64_)
+        if (w64_ && stage_ != Stage::compute)
             store(sgpr(op::kExecHi), m_.u32(half_absent_ ? 0 : 0xffffffffu));
         if (stage_ == Stage::fragment)
             store(kill_, m_.boolean(false));
@@ -896,8 +943,9 @@ private:
         }
         // Flattened: thread ids are computed from LocalInvocationIndex (wave64: half the threads).
         const uint32_t threads = opt_.local_size[0] * opt_.local_size[1] * opt_.local_size[2];
-        if (stage_ == Stage::compute)
-            put(w, OpExecutionMode, {fn, 17, w64_ ? threads / 2 : threads, 1, 1});
+        const uint32_t waves = (threads + opt_.wave_size - 1) / opt_.wave_size;
+        if (stage_ == Stage::compute) // one 32-wide subgroup per wave
+            put(w, OpExecutionMode, {fn, 17, waves * 32, 1, 1});
         if (stage_ == Stage::fragment) {
             put(w, OpExecutionMode, {fn, 7}); // OriginUpperLeft
             if (io_.depth)
@@ -915,7 +963,21 @@ private:
         w[3] = m_.id(); // bound
         return w;
     }
+    // Logical thread index of half `h` of an invocation: wave32, its LocalInvocationIndex;
+    // wave64, (index / 32) * 64 + h * 32 + index % 32.
+    uint32_t thread_of(uint32_t index, unsigned h) {
+        if (!w64_)
+            return index;
+        return op2(m_.t_u32, OpIAdd,
+                   op2(m_.t_u32, OpIAdd,
+                       op2(m_.t_u32, OpIMul, op2(m_.t_u32, 134 /* OpUDiv */, index, m_.u32(32)),
+                           m_.u32(64)),
+                       m_.u32(32 * h)),
+                   op2(m_.t_u32, OpBitwiseAnd, index, m_.u32(31)));
+    }
     bool is_tgid(uint16_t code) const {
+        if (opt_.tg_size_sgpr >= 0 && code == opt_.tg_size_sgpr)
+            return true;
         for (int k = 0; k < 3; ++k)
             if (opt_.tgid_sgpr[k] == code)
                 return true;
@@ -1313,6 +1375,24 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
         }
         return {};
     }
+    if (n == "s_barrier") {
+        if (stage_ != Stage::compute)
+            return std::unexpected("s_barrier outside a compute program");
+        barrier(2 /* Workgroup */);
+        return {};
+    }
+    if (in.format == Format::ds) {
+        for (half_ = 0; half_ < (w64_ ? 2u : 1u); ++half_) {
+            auto r = emit_ds(in, n);
+            if (!r) {
+                half_ = 0;
+                return r;
+            }
+        }
+        half_ = 0;
+        barrier(3 /* Subgroup */); // the wave's later LDS accesses see this one's
+        return {};
+    }
     if (w64_ &&
         (in.format == Format::global || in.format == Format::mimg || in.format == Format::mubuf ||
          in.format == Format::vop1 || in.format == Format::vop2 || in.format == Format::vopc ||
@@ -1372,7 +1452,8 @@ std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::str
         return emit_buffer(in, n);
     if (in.format == Format::mimg && (n == "image_load" || n == "image_store"))
         return emit_image(in, n);
-    if (in.format == Format::mimg && (n == "image_sample" || n == "image_sample_lz"))
+    if (in.format == Format::mimg &&
+        (n == "image_sample" || n == "image_sample_lz" || n == "image_sample_l"))
         return emit_sample(in, n);
     if (in.format == Format::vop1 || in.format == Format::vop2 || in.format == Format::vopc ||
         in.format == Format::vop3 || in.format == Format::vop3p)
@@ -1380,17 +1461,183 @@ std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::str
     return std::unexpected(std::string("unsupported instruction ") + in.name);
 }
 
-// image_load / image_store on linear (SW mode 0) 1D/2D images described by a T# in 8 SGPRs
-// (AMD RDNA2 ISA guide, table 45; formats of table 47: 1 8_UNORM, 20 32_UINT, 22 32_FLOAT,
-// 56 8_8_8_8_UNORM, 77 32_32_32_32_FLOAT). Texel address = base + (y * width + x) * bytes
-// (linear layout without a separate pitch: ASSUMED; the title's tiled layouts are not handled).
+// LDS (AMD RDNA2 ISA guide, chapter 11): address = VGPR addr + offset (offset1:offset0, 16 bits);
+// read2 / write2: offset0 / offset1 count elements (x 64 for st64). Dwords at or past lds_bytes
+// read 0 and drop writes (as the interpreter: hypothesis). Addresses are taken as aligned (dword
+// index = address >> 2; the interpreter refuses misaligned ones). Sub-dword writes are atomic
+// and / or on their dword, so lanes writing different bytes of one dword do not race; 32-bit
+// atomics are SPIR-V atomics (Workgroup scope, relaxed: the subgroup barrier after the
+// instruction orders them).
+std::expected<void, std::string> Translator::emit_ds(const Inst& in, std::string_view n) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool;
+    if (in.gds)
+        return std::unexpected("GDS not supported");
+    if (stage_ != Stage::compute)
+        return std::unexpected("LDS outside a compute program");
+    if (opt_.lds_bytes < 4)
+        return std::unexpected("LDS instruction with no LDS allocated (lds_bytes)");
+    if (lds_ == 0) {
+        lds_dwords_ = opt_.lds_bytes / 4;
+        const uint32_t arr = m_.id();
+        m_.put_global(OpTypeArray, arr, {T, m_.u32(lds_dwords_)});
+        lds_ = m_.global_var(4 /* Workgroup */, arr);
+        interface_.push_back(lds_);
+    }
+    const uint32_t offset = static_cast<uint32_t>(in.mem_offset) & 0xffff;
+    const uint16_t vdst = static_cast<uint16_t>(in.dst - op::kVgpr), d0 = in.vdata, d1 = in.src[1];
+    const uint32_t scope = m_.u32(2 /* Workgroup */), relaxed = m_.u32(0);
+    auto inside = [&](uint32_t index) { return op2(B, OpULessThan, index, m_.u32(lds_dwords_)); };
+    auto read_dword = [&](uint32_t index) { // 0 out of range
+        store(tmp_, m_.u32(0));
+        if_then(inside(index), [&] { store(tmp_, load(T, lds_ptr(index))); });
+        return load(T, tmp_);
+    };
+    auto write_dword = [&](uint32_t index, uint32_t value) {
+        if_then(inside(index), [&] { store(lds_ptr(index), value); });
+    };
+    auto atomic = [&](uint16_t opcode, uint32_t index, uint32_t value) {
+        const uint32_t r = m_.id();
+        put(cur(), opcode, {T, r, lds_ptr(index), scope, relaxed, value});
+        return r;
+    };
+    const uint32_t base = load(T, vgpr(in.vaddr));
+    const uint32_t active = exec_bit();
+    if (n.starts_with("ds_read2") || n.starts_with("ds_write2")) {
+        const bool rd = n.starts_with("ds_read2"), b64 = n.ends_with("b64");
+        if (!b64 && !n.ends_with("b32"))
+            return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+        const uint32_t size = b64 ? 8 : 4, scale = size * (n.find("st64") != n.npos ? 64 : 1);
+        const uint32_t offs[2] = {(offset & 0xff) * scale, (offset >> 8) * scale};
+        std::vector<std::pair<uint16_t, uint32_t>> results; // (VGPR, value) after the reads
+        if_then(active, [&] {
+            for (unsigned k = 0; k < 2; ++k) {
+                const uint32_t index = op2(T, OpShiftRightLogical,
+                                           op2(T, OpIAdd, base, m_.u32(offs[k])), m_.u32(2));
+                for (unsigned i = 0; i < size / 4; ++i) {
+                    const uint32_t at = op2(T, OpIAdd, index, m_.u32(i));
+                    if (rd)
+                        store(vgpr(static_cast<uint16_t>(vdst + k * (size / 4) + i)), read_dword(at));
+                    else
+                        write_dword(at, load(T, vgpr(static_cast<uint16_t>((k ? d1 : d0) + i))));
+                }
+            }
+        });
+        return {};
+    }
+    const uint32_t a = op2(T, OpIAdd, base, m_.u32(offset));
+    const uint32_t index = op2(T, OpShiftRightLogical, a, m_.u32(2));
+    if (n.starts_with("ds_read_")) {
+        const std::string_view t = n.substr(8);
+        if (t == "b32" || t == "b64" || t == "b96" || t == "b128") {
+            const unsigned count = t == "b32" ? 1 : t == "b64" ? 2 : t == "b96" ? 3 : 4;
+            if_then(active, [&] {
+                for (unsigned i = 0; i < count; ++i)
+                    store(vgpr(static_cast<uint16_t>(vdst + i)),
+                          read_dword(op2(T, OpIAdd, index, m_.u32(i))));
+            });
+            return {};
+        }
+        static const std::set<std::string_view> kSub = {
+            "u8", "i8", "u16", "i16", "u8_d16", "u8_d16_hi", "i8_d16", "i8_d16_hi", "u16_d16", "u16_d16_hi"};
+        if (!kSub.contains(t))
+            return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+        const bool byte = t.starts_with("u8") || t.starts_with("i8"), sign = t.starts_with("i");
+        const unsigned bits = byte ? 8 : 16;
+        if_then(active, [&] {
+            const uint32_t shift = op2(T, OpShiftLeftLogical,
+                                       op2(T, OpBitwiseAnd, a, m_.u32(byte ? 3 : 2)), m_.u32(3));
+            const uint32_t word = read_dword(index);
+            // field at `shift`: shift it to the top, then down with or without the sign
+            const uint32_t up = op2(T, OpShiftLeftLogical, word,
+                                    op2(T, OpISub, m_.u32(32 - bits), shift));
+            uint32_t v = op2(T, sign ? OpShiftRightArithmetic : OpShiftRightLogical, up,
+                             m_.u32(32 - bits));
+            const uint32_t old = load(T, vgpr(vdst));
+            if (t.ends_with("_d16_hi"))
+                v = op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, old, m_.u32(0xffff)),
+                        op2(T, OpShiftLeftLogical, v, m_.u32(16)));
+            else if (t.ends_with("_d16"))
+                v = op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, old, m_.u32(0xffff0000u)),
+                        op2(T, OpBitwiseAnd, v, m_.u32(0xffff)));
+            store(vgpr(vdst), v);
+        });
+        return {};
+    }
+    if (n.starts_with("ds_write_")) {
+        const std::string_view t = n.substr(9);
+        if (t == "b32" || t == "b64" || t == "b96" || t == "b128") {
+            const unsigned count = t == "b32" ? 1 : t == "b64" ? 2 : t == "b96" ? 3 : 4;
+            if_then(active, [&] {
+                for (unsigned i = 0; i < count; ++i)
+                    write_dword(op2(T, OpIAdd, index, m_.u32(i)),
+                                load(T, vgpr(static_cast<uint16_t>(d0 + i))));
+            });
+            return {};
+        }
+        if (t != "b8" && t != "b16" && t != "b8_d16_hi" && t != "b16_d16_hi")
+            return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+        const bool byte = t.starts_with("b8");
+        const uint32_t field = byte ? 0xffu : 0xffffu;
+        if_then(active, [&] {
+            uint32_t data = load(T, vgpr(d0));
+            if (t.ends_with("_d16_hi"))
+                data = op2(T, OpShiftRightLogical, data, m_.u32(16));
+            data = op2(T, OpBitwiseAnd, data, m_.u32(field));
+            const uint32_t shift = op2(T, OpShiftLeftLogical,
+                                       op2(T, OpBitwiseAnd, a, m_.u32(byte ? 3 : 2)), m_.u32(3));
+            const uint32_t mask = op2(T, OpShiftLeftLogical, m_.u32(field), shift);
+            if_then(inside(index), [&] {
+                atomic(240 /* OpAtomicAnd */, index, op1(T, OpNot, mask));
+                atomic(241 /* OpAtomicOr */, index, op2(T, OpShiftLeftLogical, data, shift));
+            });
+        });
+        return {};
+    }
+    // 32-bit atomics
+    static const std::map<std::string_view, uint16_t> kAtomic = {
+        {"add", 234}, {"sub", 235}, {"min_i32", 236}, {"min_u32", 237}, {"max_i32", 238},
+        {"max_u32", 239}, {"and", 240}, {"or", 241}, {"xor", 242}, {"wrxchg", 229}, {"cmpst", 230}};
+    std::string_view op = n.substr(3);
+    const bool rtn = op.find("_rtn_") != op.npos;
+    std::string key(op.substr(0, op.find('_')));
+    if (key == "min" || key == "max")
+        key += n.ends_with("i32") ? "_i32" : "_u32";
+    const auto it = kAtomic.find(key);
+    if (it == kAtomic.end() || !(n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32")))
+        return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+    if_then(active, [&] {
+        store(tmp_, m_.u32(0));
+        if_then(inside(index), [&] {
+            const uint32_t x = load(T, vgpr(d0));
+            uint32_t r;
+            if (it->second == 230) { // cmpst: DATA0 compare value, DATA1 new value
+                r = m_.id();
+                put(cur(), 230, {T, r, lds_ptr(index), scope, relaxed, relaxed, load(T, vgpr(d1)), x});
+            } else {
+                r = atomic(it->second, index, x);
+            }
+            store(tmp_, r);
+        });
+        if (rtn)
+            store(vgpr(vdst), load(T, tmp_));
+    });
+    return {};
+}
+
+// image_load / image_store on linear (SW mode 0) 1D/2D/3D/2D array images described by a T# in 8
+// SGPRs (AMD RDNA2 ISA guide, table 45; formats of table 47: 1 8_UNORM, 20 32_UINT, 22 32_FLOAT,
+// 56 8_8_8_8_UNORM, 77 32_32_32_32_FLOAT). Texel address = base + ((z * height + y) * width + x)
+// * bytes, z the 3D slice / array layer (third address VGPR, below T# DEPTH + 1); linear layout
+// without separate row / slice pitches: ASSUMED; the title's tiled layouts are not handled.
+// Level 0 only (image_load_mip is not supported).
 // Loads: 4 channels (missing ones 0, 0, 0, 1), dst_sel, one VGPR per dmask bit; out of bounds,
 // a tiled layout or another format read 0. Stores: one VGPR per dmask bit; dropped out of bounds
 // or for an unsupported layout / format.
 std::expected<void, std::string> Translator::emit_image(const Inst& in, std::string_view n) {
     const uint32_t T = m_.t_u32, B = m_.t_bool, F = m_.t_f32;
-    if (in.dim > 1)
+    if (in.dim > 2 && in.dim != 5)
         return std::unexpected("image dimension not supported: " + std::to_string(in.dim));
+    const bool layered = in.dim == 2 || in.dim == 5; // z: 3D slice or 2D array layer
     for (auto& c : ch_)
         if (c == 0)
             c = var(T);
@@ -1412,10 +1659,17 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     const uint32_t height = op2(T, OpIAdd, bitsf(d[2], 14, 16), m_.u32(1));
     const uint32_t linear = op2(B, OpIEqual, bitsf(d[3], 20, 5), m_.u32(0));
     const uint32_t x = load(T, vgpr(in.vaddr));
-    const uint32_t y = in.dim == 1 ? load(T, vgpr(mimg_address(in, 1))) : m_.u32(0);
-    const uint32_t inside =
+    const uint32_t y = in.dim != 0 ? load(T, vgpr(mimg_address(in, 1))) : m_.u32(0);
+    const uint32_t z = layered ? load(T, vgpr(mimg_address(in, 2))) : m_.u32(0);
+    uint32_t inside =
         op2(B, OpLogicalAnd, op2(B, OpULessThan, x, width), op2(B, OpULessThan, y, height));
-    const uint32_t texel = op2(T, OpIAdd, op2(T, OpIMul, y, width), x);
+    if (layered) { // T# DEPTH (word 4 bits 12:0) + 1 slices / layers
+        const uint32_t depth = op2(T, OpIAdd,
+                                   bitsf(load(T, sgpr(static_cast<uint16_t>(r + 4))), 0, 13), m_.u32(1));
+        inside = op2(B, OpLogicalAnd, inside, op2(B, OpULessThan, z, depth));
+    }
+    const uint32_t texel =
+        op2(T, OpIAdd, op2(T, OpIMul, op2(T, OpIAdd, op2(T, OpIMul, z, height), y), width), x);
     auto is = [&](uint32_t f) {
         return op2(B, OpIEqual, format, m_.u32(f));
     };
@@ -1432,10 +1686,7 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     if (n == "image_load") {
         for (unsigned k = 0; k < 4; ++k)
             store(ch_[k], m_.u32(0));
-        auto unorm = [&](uint32_t byte) {
-            return as_u(op2(F, OpFDiv, op1(F, OpConvertUToF, byte),
-                            m_.f32(0x437f0000 /* 255 */)));
-        };
+        auto unorm = [&](uint32_t byte) { return unorm8(byte); };
         if_then(op2(B, OpLogicalAnd, ok, is(1)), [&] {
             store(ch_[0], unorm(mem_load8(at)));
             store(ch_[3], m_.u32(0x3f800000));
@@ -1501,7 +1752,8 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     return {};
 }
 
-// image_sample / image_sample_lz, 2D, through the texture binding pair (set 0 binding 0 sampled
+// image_sample / image_sample_lz / image_sample_l (explicit LOD after the coordinates), 2D, 3D and
+// 2D array (TextureBinding::dim), through the texture binding pair (set 0 binding 0 sampled
 // image, binding 1 sampler; StageInterface::textures says which T# / S# the runtime binds,
 // translate_stage checks that there is one pair). The sample is taken in every invocation,
 // helpers included and regardless of EXEC: implicit derivatives come from the quad's coordinate
@@ -1510,12 +1762,27 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
 // Only the result is written by EXEC. Implicit LOD in pixel shaders only.
 std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::string_view n) {
     const uint32_t F = m_.t_f32;
-    const bool lz = n == "image_sample_lz";
-    const bool arrayed = in.dim == 5;
-    if (in.dim != 1 && !arrayed)
-        return std::unexpected(std::string(n) + ": only 2D and 2D array (dim " +
+    const bool lz = n == "image_sample_lz", explicit_lod = n == "image_sample_l";
+    // MIMG dim -> SPIR-V Dim, arrayed, coordinate count
+    struct DimInfo {
+        uint32_t dim, arrayed, coords;
+    };
+    DimInfo d{};
+    switch (in.dim) {
+    case 1:
+        d = {1 /* 2D */, 0, 2};
+        break;
+    case 2:
+        d = {2 /* 3D */, 0, 3};
+        break;
+    case 5:
+        d = {1 /* 2D */, 1, 3};
+        break;
+    default:
+        return std::unexpected(std::string(n) + ": only 2D, 3D and 2D array (dim " +
                                std::to_string(in.dim) + ")");
-    if (!lz && stage_ != Stage::fragment)
+    }
+    if (!lz && !explicit_lod && stage_ != Stage::fragment)
         return std::unexpected("image_sample (implicit LOD) outside a pixel shader");
     if (in.dmask == 0)
         return std::unexpected(std::string(n) + " with dmask 0");
@@ -1523,39 +1790,31 @@ std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::st
     if (site == sample_sites_.end() || site->second >= kMaxTextureBindings)
         return std::unexpected(std::string(n) + " without a texture binding");
     const uint32_t pair = site->second;
-    if (t_image_ == 0) {
+    if (t_sampler_ == 0) {
         if (m_.t_vec4f == 0) {
             m_.t_vec4f = m_.id();
             m_.put_global(OpTypeVector, m_.t_vec4f, {F, 4});
         }
-        if (m_.t_vec2f == 0) {
-            m_.t_vec2f = m_.id();
-            m_.put_global(OpTypeVector, m_.t_vec2f, {F, 2});
-        }
-        t_image_ = m_.id();
-        m_.put_global(25 /* OpTypeImage */, t_image_, {F, 1 /* 2D */, 0, 0, 0, 1 /* sampled */, 0});
         t_sampler_ = m_.id();
         m_.put_global(26 /* OpTypeSampler */, t_sampler_, {});
-        t_sampled_ = m_.id();
-        m_.put_global(27 /* OpTypeSampledImage */, t_sampled_, {t_image_});
     }
-    if (arrayed && t_image_array_ == 0) {
-        if (m_.t_vec3f == 0) {
-            m_.t_vec3f = m_.id();
-            m_.put_global(OpTypeVector, m_.t_vec3f, {F, 3});
-        }
-        t_image_array_ = m_.id();
-        m_.put_global(25 /* OpTypeImage */, t_image_array_,
-                      {F, 1 /* 2D */, 0, 1 /* arrayed */, 0, 1 /* sampled */, 0});
-        t_sampled_array_ = m_.id();
-        m_.put_global(27 /* OpTypeSampledImage */, t_sampled_array_, {t_image_array_});
+    uint32_t& vec = d.coords == 2 ? m_.t_vec2f : m_.t_vec3f;
+    if (vec == 0) {
+        vec = m_.id();
+        m_.put_global(OpTypeVector, vec, {F, d.coords});
     }
-    const uint32_t image_type = arrayed ? t_image_array_ : t_image_;
-    if (image_var_[pair] != 0 && image_arrayed_[pair] != arrayed)
-        return std::unexpected(std::string(n) + ": one texture pair sampled as 2D and 2D array");
+    auto& types = image_types_[in.dim]; // {image, sampled image}
+    if (types.first == 0) {
+        types.first = m_.id();
+        m_.put_global(25 /* OpTypeImage */, types.first, {F, d.dim, 0, d.arrayed, 0, 1 /* sampled */, 0});
+        types.second = m_.id();
+        m_.put_global(27 /* OpTypeSampledImage */, types.second, {types.first});
+    }
+    if (image_var_[pair] != 0 && image_dim_[pair] != in.dim)
+        return std::unexpected(std::string(n) + ": one texture pair sampled with two dims");
     if (image_var_[pair] == 0) {
-        image_var_[pair] = m_.global_var(0 /* UniformConstant */, image_type);
-        image_arrayed_[pair] = arrayed;
+        image_var_[pair] = m_.global_var(0 /* UniformConstant */, types.first);
+        image_dim_[pair] = in.dim;
         sampler_var_[pair] = m_.global_var(0, t_sampler_);
         put(m_.decorations, OpDecorate, {image_var_[pair], 34 /* DescriptorSet */, 0});
         put(m_.decorations, OpDecorate, {image_var_[pair], 33 /* Binding */, 2 * pair});
@@ -1564,24 +1823,25 @@ std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::st
         interface_.push_back(image_var_[pair]);
         interface_.push_back(sampler_var_[pair]);
     }
-    const uint32_t img = load(image_type, image_var_[pair]), smp = load(t_sampler_, sampler_var_[pair]);
+    const uint32_t img = load(types.first, image_var_[pair]), smp = load(t_sampler_, sampler_var_[pair]);
     const uint32_t si = m_.id();
-    put(cur(), 86 /* OpSampledImage */, {arrayed ? t_sampled_array_ : t_sampled_, si, img, smp});
+    put(cur(), 86 /* OpSampledImage */, {types.second, si, img, smp});
     // 2D array: the slice is the third address VGPR, a float; Vulkan and D3D both take the layer
-    // as clamp(round to nearest even(slice), 0, layers - 1).
+    // as clamp(round to nearest even(slice), 0, layers - 1). 3D: s, t, r normalized.
+    // image_sample_l: the LOD follows the coordinates.
     const uint32_t coord = m_.id();
     auto address = [&](unsigned k) {
         return as_f(load(m_.t_u32, vgpr(mimg_address(in, k))));
     };
-    const uint32_t u = address(0), v = address(1);
-    if (arrayed)
-        put(cur(), 80 /* OpCompositeConstruct */, {m_.t_vec3f, coord, u, v, address(2)});
-    else
-        put(cur(), 80 /* OpCompositeConstruct */, {m_.t_vec2f, coord, u, v});
+    std::vector<uint32_t> cc{vec, coord};
+    for (unsigned k = 0; k < d.coords; ++k)
+        cc.push_back(address(k));
+    cur().push_back((static_cast<uint32_t>(cc.size() + 1) << 16) | 80 /* OpCompositeConstruct */);
+    cur().insert(cur().end(), cc.begin(), cc.end());
     const uint32_t texel = m_.id();
-    if (lz)
+    if (lz || explicit_lod)
         put(cur(), 88 /* OpImageSampleExplicitLod */,
-            {m_.t_vec4f, texel, si, coord, 2 /* Lod */, m_.f32(0)});
+            {m_.t_vec4f, texel, si, coord, 2 /* Lod */, lz ? m_.f32(0) : address(d.coords)});
     else
         put(cur(), 87 /* OpImageSampleImplicitLod */, {m_.t_vec4f, texel, si, coord});
     const uint32_t active = exec_bit();
@@ -2444,6 +2704,20 @@ std::expected<void, std::string> check_partial_wave64(std::span<const Inst> prog
     return {};
 }
 
+namespace {
+std::expected<void, std::string> check_compute(const ComputeOptions& o) {
+    const uint64_t threads = uint64_t{o.local_size[0]} * o.local_size[1] * o.local_size[2];
+    if (threads == 0 || threads > 1024)
+        return std::unexpected("workgroup size must be 1 .. 1024 threads");
+    if (o.tg_size_sgpr > 103 || o.tg_size_sgpr < -1)
+        return std::unexpected("thread-group information SGPR out of range");
+    if (o.lds_bytes > kMaxLdsBytes)
+        return std::unexpected("LDS size " + std::to_string(o.lds_bytes) + " bytes: at most " +
+                               std::to_string(kMaxLdsBytes));
+    return {};
+}
+} // namespace
+
 std::expected<StageResult, std::string> translate_stage(std::span<const Inst> program,
                                                         const ComputeOptions& options) {
     for (size_t i = 0; i < program.size(); ++i)
@@ -2454,11 +2728,9 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
     if (options.wave_size != 32 && options.wave_size != 64)
         return std::unexpected("wave size must be 32 or 64");
     if (options.stage == Stage::compute) {
-        const uint32_t threads =
-            options.local_size[0] * options.local_size[1] * options.local_size[2];
-        if (threads == 0 || threads % options.wave_size != 0)
-            return std::unexpected(
-                "workgroup size must be a multiple of the wave size (whole waves)");
+        auto c = check_compute(options);
+        if (!c)
+            return std::unexpected(c.error());
     } else if (options.wave_size == 64) {
         auto c = check_partial_wave64(program);
         if (!c)
@@ -2483,7 +2755,6 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
 
 std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
                                                                     const ComputeOptions& options) {
-    const uint32_t threads = options.local_size[0] * options.local_size[1] * options.local_size[2];
     // The program ends at its first s_code_end: the title's programs are followed by s_code_end
     // padding and then data that is not code (observed on its compute and graphics programs).
     for (size_t i = 0; i < program.size(); ++i)
@@ -2493,8 +2764,8 @@ std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<co
         }
     if (options.wave_size != 32 && options.wave_size != 64)
         return std::unexpected("wave size must be 32 or 64");
-    if (threads == 0 || threads % options.wave_size != 0)
-        return std::unexpected("workgroup size must be a multiple of the wave size (whole waves)");
+    if (auto c = check_compute(options); !c)
+        return std::unexpected(c.error());
     if (options.user_sgprs > 104)
         return std::unexpected("too many user SGPRs");
     return Translator(program, options).run();

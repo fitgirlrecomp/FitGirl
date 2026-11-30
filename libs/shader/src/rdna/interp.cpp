@@ -248,6 +248,8 @@ enum class K {
     v_cmp,
     global_load,
     global_store,
+    ds,
+    s_barrier,
 };
 
 struct Entry {
@@ -331,6 +333,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_bfrev_b32);
         m["image_sample"] = {K::image_sample, 0};
         m["image_sample_lz"] = {K::image_sample, 1};
+        m["image_sample_l"] = {K::image_sample, 2};
         S(s_bfe_u32);
         m["s_setprio"] = {K::nop};
         S(exp);
@@ -410,7 +413,24 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_lshl_or_b32);
         S(v_add_co_u32);
         S(v_add_co_ci_u32);
+        S(s_barrier);
 #undef S
+        // LDS (ds_exec decides by name; GDS, permutes and append / consume are not modelled)
+        for (const char* n :
+             {"ds_read_b32", "ds_read_b64", "ds_read_b96", "ds_read_b128", "ds_read_u8",
+              "ds_read_i8", "ds_read_u16", "ds_read_i16", "ds_read_u8_d16", "ds_read_u8_d16_hi",
+              "ds_read_i8_d16", "ds_read_i8_d16_hi", "ds_read_u16_d16", "ds_read_u16_d16_hi",
+              "ds_read2_b32", "ds_read2_b64", "ds_read2st64_b32", "ds_read2st64_b64",
+              "ds_write_b8", "ds_write_b16", "ds_write_b32", "ds_write_b64", "ds_write_b96",
+              "ds_write_b128", "ds_write_b8_d16_hi", "ds_write_b16_d16_hi", "ds_write2_b32",
+              "ds_write2_b64", "ds_write2st64_b32", "ds_write2st64_b64", "ds_add_u32",
+              "ds_sub_u32", "ds_rsub_u32", "ds_inc_u32", "ds_dec_u32", "ds_min_i32",
+              "ds_max_i32", "ds_min_u32", "ds_max_u32", "ds_and_b32", "ds_or_b32", "ds_xor_b32",
+              "ds_add_rtn_u32", "ds_sub_rtn_u32", "ds_rsub_rtn_u32", "ds_inc_rtn_u32",
+              "ds_dec_rtn_u32", "ds_min_rtn_i32", "ds_max_rtn_i32", "ds_min_rtn_u32",
+              "ds_max_rtn_u32", "ds_and_rtn_b32", "ds_or_rtn_b32", "ds_xor_rtn_b32",
+              "ds_wrxchg_rtn_b32", "ds_cmpst_b32", "ds_cmpst_rtn_b32"})
+            m[n] = {K::ds};
         for (const char* n : {"s_nop", "s_waitcnt", "s_inst_prefetch", "s_clause", "v_nop",
                               "s_waitcnt_vscnt", "s_waitcnt_vmcnt", "s_waitcnt_lgkmcnt",
                               "s_waitcnt_expcnt", "s_dcache_inv", "s_code_end"})
@@ -655,15 +675,191 @@ uint32_t fmod_dst(const Inst& in, uint32_t x) {
     return u(r);
 }
 
+// LDS instructions (AMD RDNA2 ISA guide, chapter 11 "Data Share Operations"): address =
+// VGPR addr + offset (16 bits, offset1:offset0); read2 / write2: offset0 and offset1 count
+// elements (x 64 for st64). Lanes in ascending order (the hardware's order of conflicting writes
+// or returning atomics to one address is not modelled).
+bool ds_exec(Ctx& c, const Inst& in, std::string_view n, const Memory& memory) {
+    Wave& w = c.w;
+    if (in.gds)
+        return c.fail("GDS not modelled");
+    if (memory.lds == nullptr)
+        return c.fail("ds_* without LDS");
+    auto in_range = [&](uint32_t a, uint32_t bytes) {
+        return uint64_t{a} + bytes <= memory.lds_bytes;
+    };
+    auto load = [&](uint32_t a, uint32_t bytes, uint32_t* out) { // little endian, 1/2/4 bytes
+        if (a % bytes != 0)
+            return c.fail("misaligned LDS access");
+        *out = 0;
+        if (in_range(a, bytes))
+            std::memcpy(out, memory.lds + a, bytes);
+        return true;
+    };
+    auto put = [&](uint32_t a, uint32_t bytes, uint32_t v) {
+        if (a % bytes != 0)
+            return c.fail("misaligned LDS access");
+        if (in_range(a, bytes))
+            std::memcpy(memory.lds + a, &v, bytes);
+        return true;
+    };
+    const uint32_t offset = static_cast<uint32_t>(in.mem_offset) & 0xffff;
+    const uint32_t off0 = offset & 0xff, off1 = offset >> 8;
+    const uint16_t vdst = static_cast<uint16_t>(in.dst - op::kVgpr), d0 = in.vdata, d1 = in.src[1];
+    const bool two = n.starts_with("ds_read2") || n.starts_with("ds_write2");
+    for (unsigned lane = 0; lane < w.lanes; ++lane) {
+        if (!c.active(lane))
+            continue;
+        const uint32_t base = w.v[in.vaddr][lane];
+        if (two) {
+            const bool b64 = n.ends_with("b64");
+            const uint32_t size = b64 ? 8 : 4, scale = size * (n.find("st64") != n.npos ? 64 : 1);
+            const uint32_t a[2] = {base + off0 * scale, base + off1 * scale};
+            for (unsigned k = 0; k < 2; ++k)
+                for (unsigned i = 0; i < size / 4; ++i) {
+                    if (n.starts_with("ds_read2")) {
+                        uint32_t v = 0;
+                        if (!load(a[k] + 4 * i, 4, &v))
+                            return false;
+                        w.v[vdst + k * (size / 4) + i][lane] = v;
+                    } else if (!put(a[k] + 4 * i, 4, w.v[(k ? d1 : d0) + i][lane])) {
+                        return false;
+                    }
+                }
+            continue;
+        }
+        const uint32_t a = base + offset;
+        if (n.starts_with("ds_read_")) {
+            const std::string_view t = n.substr(8);
+            if (t == "b32" || t == "b64" || t == "b96" || t == "b128") {
+                const unsigned count = t == "b32" ? 1 : t == "b64" ? 2 : t == "b96" ? 3 : 4;
+                for (unsigned i = 0; i < count; ++i) {
+                    uint32_t v = 0;
+                    if (!load(a + 4 * i, 4, &v))
+                        return false;
+                    w.v[vdst + i][lane] = v;
+                }
+                continue;
+            }
+            const bool byte = t.starts_with("u8") || t.starts_with("i8");
+            const bool sign = t.starts_with("i");
+            uint32_t v = 0;
+            if (!load(a, byte ? 1 : 2, &v))
+                return false;
+            if (sign)
+                v = byte ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v)))
+                         : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v)));
+            uint32_t& r = w.v[vdst][lane];
+            if (t.ends_with("_d16_hi"))
+                r = (r & 0xffffu) | (v << 16);
+            else if (t.ends_with("_d16"))
+                r = (r & 0xffff0000u) | (v & 0xffffu);
+            else
+                r = v;
+            continue;
+        }
+        if (n.starts_with("ds_write_")) {
+            const std::string_view t = n.substr(9);
+            const uint32_t data = w.v[d0][lane];
+            if (t == "b8" || t == "b8_d16_hi") {
+                if (!put(a, 1, t == "b8" ? data & 0xff : (data >> 16) & 0xff))
+                    return false;
+            } else if (t == "b16" || t == "b16_d16_hi") {
+                if (!put(a, 2, t == "b16" ? data & 0xffff : data >> 16))
+                    return false;
+            } else {
+                const unsigned count = t == "b32" ? 1 : t == "b64" ? 2 : t == "b96" ? 3 : 4;
+                for (unsigned i = 0; i < count; ++i)
+                    if (!put(a + 4 * i, 4, w.v[d0 + i][lane]))
+                        return false;
+            }
+            continue;
+        }
+        // 32-bit atomics: tmp = LDS[a]; LDS[a] = f(tmp, data0[, data1]); _rtn: vdst = tmp.
+        uint32_t tmp = 0;
+        if (!load(a, 4, &tmp))
+            return false;
+        const uint32_t x = w.v[d0][lane], y = w.v[d1][lane];
+        std::string_view op = n.substr(3);
+        const bool rtn = op.find("_rtn_") != op.npos;
+        op = op.substr(0, op.find('_'));
+        const bool sgn = n.ends_with("i32");
+        uint32_t r = 0;
+        if (op == "add")
+            r = tmp + x;
+        else if (op == "sub")
+            r = tmp - x;
+        else if (op == "rsub")
+            r = x - tmp;
+        else if (op == "inc")
+            r = tmp >= x ? 0 : tmp + 1;
+        else if (op == "dec")
+            r = (tmp == 0 || tmp > x) ? x : tmp - 1;
+        else if (op == "min")
+            r = sgn ? static_cast<uint32_t>(std::min(static_cast<int32_t>(tmp), static_cast<int32_t>(x)))
+                    : std::min(tmp, x);
+        else if (op == "max")
+            r = sgn ? static_cast<uint32_t>(std::max(static_cast<int32_t>(tmp), static_cast<int32_t>(x)))
+                    : std::max(tmp, x);
+        else if (op == "and")
+            r = tmp & x;
+        else if (op == "or")
+            r = tmp | x;
+        else if (op == "xor")
+            r = tmp ^ x;
+        else if (op == "wrxchg")
+            r = x;
+        else if (op == "cmpst") // DATA0 is the compare value, DATA1 the new value
+            r = tmp == x ? y : tmp;
+        else
+            return c.fail("LDS atomic not modelled");
+        if (!put(a, 4, r))
+            return false;
+        if (rtn)
+            w.v[vdst][lane] = tmp;
+    }
+    return true;
+}
+
+std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& wave,
+                                           const Memory& memory, uint64_t limit, bool workgroup);
+
 } // namespace
 
 std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                                       const Memory& memory, uint64_t limit) {
+    wave.pc = 0;
+    wave.done = false;
+    return run_impl(program, wave, memory, limit, false);
+}
+
+std::expected<RunStats, RunError> run_workgroup(std::span<const Inst> program, std::span<Wave> waves,
+                                                const Memory& memory, uint64_t limit) {
+    RunStats total;
+    while (true) {
+        bool any = false;
+        for (Wave& w : waves) {
+            if (w.done)
+                continue;
+            any = true;
+            auto r = run_impl(program, w, memory, limit - std::min(limit, total.executed), true);
+            if (!r)
+                return r;
+            total.executed += r->executed;
+        }
+        if (!any)
+            return total;
+    }
+}
+
+namespace {
+std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& wave,
+                                           const Memory& memory, uint64_t limit, bool workgroup) {
     std::unordered_map<uint32_t, size_t> at_offset;
     for (size_t i = 0; i < program.size(); ++i)
         at_offset[program[i].offset] = i;
     RunStats stats;
-    size_t pc = 0;
+    size_t pc = wave.pc;
     const auto& tab = table();
     while (true) {
         if (pc >= program.size())
@@ -708,7 +904,18 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
         case K::nop:
             break;
         case K::s_endpgm:
+            wave.done = true;
             return stats;
+        case K::s_barrier:
+            if (workgroup) {
+                wave.pc = next;
+                stats.barrier = true;
+                return stats;
+            }
+            break;
+        case K::ds:
+            ds_exec(c, in, in.name, memory);
+            break;
         case K::s_mov_b32:
             c.swrite(d, a);
             break;
@@ -985,29 +1192,35 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
             break;
         }
         case K::image_sample: {
-            // 2D sampling of a linear one-level T# (image_load's formats) with the S# in 4 SGPRs,
-            // decoded here from the raw fields (AMD RDNA2 ISA guide, tables 45 and 46) and
+            // 2D / 3D sampling of a linear one-level T# (image_load's formats) with the S# in 4
+            // SGPRs, decoded here from the raw fields (AMD RDNA2 ISA guide, tables 45 and 46) and
             // filtered with Vulkan's formulas (texel coordinates, wrapping, linear weights):
-            // point or bilinear mag / min filters, clamp modes Wrap, Mirror, ClampLastTexel,
-            // MirrorOnceLastTexel. Any other field value is refused, by name.
+            // point or (tri)linear mag / min filters (S# Z_FILTER 0: the z axis follows them),
+            // clamp modes Wrap, Mirror, ClampLastTexel, MirrorOnceLastTexel. Any other field
+            // value is refused, by name.
             // LOD (Vulkan's scale factor; it only selects mag (lambda <= 0) or min, one level):
             // image_sample: from coarse derivatives of the quad's coordinate VGPRs (lanes 4q + 1
             // and 4q + 2 minus 4q, whatever their EXEC bits: see the translator's emit_sample),
-            // plus the S# LOD bias, clamped to the S# min / max LOD; image_sample_lz: 0.
+            // plus the S# LOD bias; image_sample_l: the LOD VGPR after the coordinates plus the
+            // S# LOD bias (Vulkan's rule for an explicit LOD; whether AMD adds LOD_BIAS to a user
+            // LOD is not verified); image_sample_lz: 0. Then clamped to the S# min / max LOD.
             const ImageDesc t = image_desc(wave, static_cast<uint16_t>(in.srsrc * 4));
             const uint32_t* smp = &wave.s[in.ssamp * 4];
             const uint32_t* tw = &wave.s[in.srsrc * 4];
-            const uint32_t clamp[2] = {smp[0] & 7, (smp[0] >> 3) & 7};
+            const bool three = in.dim == 2;
+            const uint32_t clamp[3] = {smp[0] & 7, (smp[0] >> 3) & 7, (smp[0] >> 6) & 7};
             const uint32_t mag = (smp[2] >> 20) & 3, min = (smp[2] >> 22) & 3;
             const unsigned bpp = texel_bytes(t.format);
-            if (in.dim != 1)
-                return err("image_sample: only 2D");
-            if (t.type != 9 || t.sw_mode != 0 || bpp == 0 || t.format == 20)
+            if (in.dim != 1 && !three)
+                return err("image_sample: only 2D and 3D");
+            if (t.type != (three ? 10u : 9u) || t.sw_mode != 0 || bpp == 0 || t.format == 20)
                 return err("image_sample: T# type / tiled layout / format not supported");
             if (((tw[3] >> 12) & 0xff) != 0)
                 return err("image_sample: T# with more than one mip level");
-            if (mag > 1 || min > 1 || clamp[0] > 3 || clamp[1] > 3)
+            if (mag > 1 || min > 1 || clamp[0] > 3 || clamp[1] > 3 || (three && clamp[2] > 3))
                 return err("image_sample: S# anisotropic filters or border clamp");
+            const uint32_t depth = three ? (tw[4] & 0x1fff) + 1 : 1;
+            const unsigned coords = three ? 3 : 2;
             const float min_lod = static_cast<float>(smp[1] & 0xfff) / 256.0f;
             const float max_lod = static_cast<float>((smp[1] >> 12) & 0xfff) / 256.0f;
             int32_t bias_raw = static_cast<int32_t>(smp[2] & 0x3fff); // s6.8, bits 77:64
@@ -1041,14 +1254,16 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                     return std::clamp<int64_t>(mirror(i), 0, size - 1); // mirror once
                 }
             };
-            auto fetch = [&](int64_t x, int64_t y, float out[4]) -> bool {
+            auto fetch = [&](int64_t x, int64_t y, int64_t z, float out[4]) -> bool {
                 x = wrap(x, t.width, clamp[0]);
                 y = wrap(y, t.height, clamp[1]);
+                z = three ? wrap(z, depth, clamp[2]) : 0;
                 uint8_t raw[16] = {};
-                if (!memory.read(
-                        t.base +
-                            (static_cast<uint64_t>(y) * t.width + static_cast<uint64_t>(x)) * bpp,
-                        raw, bpp))
+                if (!memory.read(t.base + ((static_cast<uint64_t>(z) * t.height + static_cast<uint64_t>(y)) *
+                                               t.width +
+                                           static_cast<uint64_t>(x)) *
+                                              bpp,
+                                 raw, bpp))
                     return false;
                 float wv[4];
                 std::memcpy(wv, raw, 16);
@@ -1071,46 +1286,61 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                 }
                 return true;
             };
+            const float size[3] = {static_cast<float>(t.width), static_cast<float>(t.height),
+                                   static_cast<float>(depth)};
             // All lanes sample before any result is written: the destination may overlap the
             // coordinate VGPRs that other lanes of the quad still need for derivatives.
             std::vector<std::array<uint32_t, 4>> result(wave.lanes);
             for (unsigned lane = 0; lane < wave.lanes; ++lane) {
                 if (!c.active(lane))
                     continue;
-                const float uu = f(wave.v[in.vaddr][lane]) * static_cast<float>(t.width);
-                const float vv = f(wave.v[mimg_address(in, 1)][lane]) * static_cast<float>(t.height);
+                float uvw[3] = {0, 0, 0};
+                for (unsigned k = 0; k < coords; ++k)
+                    uvw[k] = f(wave.v[mimg_address(in, k)][lane]) * size[k];
                 float lambda = 0;
                 if (implicit) {
                     const unsigned q = lane & ~3u;
                     auto coord = [&](unsigned l, unsigned k) {
-                        return f(wave.v[mimg_address(in, k)][l]) *
-                               static_cast<float>(k == 0 ? t.width : t.height);
+                        return f(wave.v[mimg_address(in, k)][l]) * size[k];
                     };
-                    const float dudx = coord(q + 1, 0) - coord(q, 0), dvdx = coord(q + 1, 1) - coord(q, 1);
-                    const float dudy = coord(q + 2, 0) - coord(q, 0), dvdy = coord(q + 2, 1) - coord(q, 1);
-                    const float rho = std::fmax(std::sqrt(dudx * dudx + dvdx * dvdx),
-                                                std::sqrt(dudy * dudy + dvdy * dvdy));
-                    lambda = std::log2(rho) + bias;
+                    float dx = 0, dy = 0;
+                    for (unsigned k = 0; k < coords; ++k) {
+                        const float ga = coord(q + 1, k) - coord(q, k), gb = coord(q + 2, k) - coord(q, k);
+                        dx += ga * ga;
+                        dy += gb * gb;
+                    }
+                    lambda = std::log2(std::fmax(std::sqrt(dx), std::sqrt(dy))) + bias;
+                } else if (e.n == 2) {
+                    lambda = f(wave.v[mimg_address(in, coords)][lane]) + bias;
                 }
                 lambda = std::clamp(lambda, min_lod, max_lod);
                 const uint32_t filter = lambda <= 0 ? mag : min;
                 float ch[4];
                 if (filter == 0) {
-                    if (!fetch(static_cast<int64_t>(std::floor(uu)),
-                               static_cast<int64_t>(std::floor(vv)), ch))
+                    if (!fetch(static_cast<int64_t>(std::floor(uvw[0])), static_cast<int64_t>(std::floor(uvw[1])),
+                               static_cast<int64_t>(std::floor(uvw[2])), ch))
                         return err("image sample out of memory");
                 } else {
-                    const float x = uu - 0.5f, y = vv - 0.5f;
-                    const int64_t i0 = static_cast<int64_t>(std::floor(x)),
-                                  j0 = static_cast<int64_t>(std::floor(y));
-                    const float wa = x - std::floor(x), wb = y - std::floor(y);
-                    float q[4][4];
+                    int64_t i0[3];
+                    float wgt[3];
+                    for (unsigned k = 0; k < 3; ++k) {
+                        const float x = uvw[k] - 0.5f;
+                        i0[k] = static_cast<int64_t>(std::floor(x));
+                        wgt[k] = k < coords ? x - std::floor(x) : 0.0f;
+                    }
                     for (unsigned k = 0; k < 4; ++k)
-                        if (!fetch(i0 + (k & 1), j0 + (k >> 1), q[k]))
+                        ch[k] = 0;
+                    for (unsigned corner = 0; corner < (three ? 8u : 4u); ++corner) {
+                        float q[4];
+                        if (!fetch(i0[0] + (corner & 1), i0[1] + ((corner >> 1) & 1),
+                                   i0[2] + ((corner >> 2) & 1), q))
                             return err("image sample out of memory");
-                    for (unsigned k = 0; k < 4; ++k)
-                        ch[k] = (1 - wa) * (1 - wb) * q[0][k] + wa * (1 - wb) * q[1][k] +
-                                (1 - wa) * wb * q[2][k] + wa * wb * q[3][k];
+                        float wq = 1;
+                        for (unsigned k = 0; k < coords; ++k)
+                            wq *= ((corner >> k) & 1) ? wgt[k] : 1 - wgt[k];
+                        for (unsigned k = 0; k < 4; ++k)
+                            ch[k] += wq * q[k];
+                    }
                 }
                 for (unsigned k = 0; k < 4; ++k) {
                     const uint32_t sel = t.sel[k];
@@ -1312,24 +1542,31 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
         }
         case K::image_load:
         case K::image_store: {
-            // Linear (SW mode 0) 1D / 2D images. Loads: texel -> 4 channels (missing: 0, 0, 0, 1),
-            // dst_sel, then one VGPR per dmask bit; out of bounds reads 0. Stores: one VGPR per
-            // dmask bit, written to those channels; out of bounds is dropped.
+            // Linear (SW mode 0) 1D / 2D / 3D / 2D array images: texel (x, y, z) at
+            // base + ((z * height + y) * width + x) * bytes, z the slice (3D) or layer (2D
+            // array) from the third address VGPR, bounded by T# DEPTH + 1. Loads: texel -> 4
+            // channels (missing: 0, 0, 0, 1), dst_sel, then one VGPR per dmask bit; out of bounds
+            // reads 0. Stores: one VGPR per dmask bit, written to those channels; out of bounds
+            // is dropped.
             const ImageDesc t = image_desc(wave, static_cast<uint16_t>(in.srsrc * 4));
             const unsigned bpp = texel_bytes(t.format);
             if (t.sw_mode != 0)
                 return err("image with a tiled layout (SW mode " + std::to_string(t.sw_mode) + ")");
             if (bpp == 0)
                 return err("image data format not supported: " + std::to_string(t.format));
-            if (in.dim > 1)
+            if (in.dim > 2 && in.dim != 5)
                 return err("image dimension not supported: " + std::to_string(in.dim));
+            const bool layered = in.dim == 2 || in.dim == 5;
+            const uint32_t depth = (wave.s[in.srsrc * 4 + 4] & 0x1fff) + 1;
             for (unsigned lane = 0; lane < wave.lanes; ++lane) {
                 if (!c.active(lane))
                     continue;
                 const uint32_t x = wave.v[in.vaddr][lane];
-                const uint32_t y = in.dim == 1 ? wave.v[mimg_address(in, 1)][lane] : 0;
-                const bool inside = x < t.width && y < t.height;
-                const uint64_t at = t.base + (uint64_t{y} * t.width + x) * bpp;
+                const uint32_t y = in.dim != 0 ? wave.v[mimg_address(in, 1)][lane] : 0;
+                const uint32_t z = layered ? wave.v[mimg_address(in, 2)][lane] : 0;
+                const bool inside = x < t.width && y < t.height && (!layered || z < depth);
+                const uint64_t at =
+                    t.base + ((uint64_t{z} * t.height + y) * t.width + x) * bpp;
                 uint32_t ch[4] = {0, 0, 0, 0x3f800000};
                 if (e.k == K::image_load) {
                     if (inside) {
@@ -1793,5 +2030,6 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
         pc = next;
     }
 }
+} // namespace
 
 } // namespace shader::rdna

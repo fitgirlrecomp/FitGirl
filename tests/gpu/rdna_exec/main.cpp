@@ -4,6 +4,8 @@
 // produces from the same program and initial state.
 //
 //   rdna-exec PROGRAM [--wave64] [--image-kernel] [--fault]
+//   rdna-exec PROGRAM [--wave64] --compute X,Y,Z [--groups GX,GY,GZ] [--lds BYTES] [--tg-size]
+//             [--mutate lds-small|whole-waves] [--fault]
 //
 // PROGRAM: RDNA2 text (.s, assembled by llvm-mc-19 into an object, .text extracted by
 // llvm-objcopy-19; wave64 with -mattr=+wavefrontsize64), or raw code words (.bin: a program
@@ -16,6 +18,12 @@
 //   s4 = 32-bit address of a table of two T# (input, output image), s5/s6/s7 = workgroup id,
 //   v0/v1 = local x/y; two linear 32x16 8_8_8_8_UNORM images; 4 x 2 workgroups. Besides the
 //   interpreter comparison, out(x, y) must be (R, R, R, R) of in(x, y) (the kernels' shape).
+// --compute: workgroups of X*Y*Z threads (any count: the last wave may be partial), GX*GY*GZ of
+//   them; s[0:1] = buffer address, s2/s3/s4 = workgroup id, s5 = thread-group word (--tg-size),
+//   v0/v1/v2 = local x/y/z, LDS of BYTES. The reference runs every workgroup's waves together
+//   (interp run_workgroup: shared LDS, s_barrier). --mutate changes only the GPU translation, as
+//   a negative control that must be detected: lds-small (LDS of 256 bytes) or whole-waves (the
+//   workgroup rounded up to whole waves, so the missing lanes of the last wave run).
 // Requirements: subgroup size 32, buffer device addresses, 8-bit storage, subgroup ballot and
 // shuffle in compute. --fault perturbs one byte of the reference: the comparison must fail.
 // Exit: 0 equal, 1 different or failure, 77 skip (no tools, no GPU, unsuitable device).
@@ -25,6 +33,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +46,7 @@
 
 #include "../../../libs/runtime/common/include/rt/va_table.hpp"
 #include "../../../libs/shader/src/rdna/interp.hpp"
+#include "../../../libs/shader/src/rdna/resource.hpp"
 #include "../../../libs/shader/src/rdna/translate.hpp"
 
 namespace {
@@ -109,6 +119,8 @@ constexpr uint32_t kVaSpecId = 100;
 // Image kernel layout (bytes from the buffer start).
 constexpr uint32_t kTable = 512, kIn = 1024, kOut = 4096, kW = 32, kH = 16;
 constexpr uint32_t kGroupsX = kW / 8, kGroupsY = kH / 8;
+// --images3d layout: three 8x6x5 RGBA8 images (960 bytes each)
+constexpr uint32_t kImgA = 0x400, kImgB = 0x800, kImgC = 0xc00, kImgBytes = 8 * 6 * 5 * 4;
 
 // T# of a linear 2D 8_8_8_8_UNORM image (AMD RDNA2 ISA guide, table 45), dst_sel RGBA.
 void image_descriptor(uint32_t* d, uint64_t base, uint32_t width, uint32_t height) {
@@ -118,6 +130,15 @@ void image_descriptor(uint32_t* d, uint64_t base, uint32_t width, uint32_t heigh
     d[1] = static_cast<uint32_t>((b >> 32) & 0xff) | (56u << 20) | (((width - 1) & 3) << 30);
     d[2] = ((width - 1) >> 2) | ((height - 1) << 14);
     d[3] = 4u | (5u << 3) | (6u << 6) | (7u << 9) | (9u << 28); // dst_sel R G B A, linear, type 2D
+}
+
+// T# of a linear 3D (type 10) or 2D array (type 13) 8_8_8_8_UNORM image: word 4 DEPTH = depth or
+// layers - 1.
+void image_descriptor_layered(uint32_t* d, uint64_t base, uint32_t width, uint32_t height,
+                              uint32_t depth, uint32_t type) {
+    image_descriptor(d, base, width, height);
+    d[3] = (d[3] & 0x0fffffffu) | (type << 28);
+    d[4] = depth - 1;
 }
 
 // Two results that are not bit-equal but accepted: both NaN (payloads are unspecified) with
@@ -147,6 +168,13 @@ int main(int argc, char** argv) {
          nan_any = false;
     uint32_t tolerance_ulp = 0;
     double tolerance_abs = 0;
+    bool compute = false, tg_size = false, closed_lds = false, images3d = false;
+    uint32_t local[3] = {32, 1, 1}, groups[3] = {1, 1, 1}, lds_bytes = 0;
+    std::string mutate, dump_spirv, texture3d;
+    auto triple = [](const char* t, uint32_t* out) {
+        if (std::sscanf(t, "%u,%u,%u", &out[0], &out[1], &out[2]) != 3)
+            die(2, std::string("expected X,Y,Z: ") + t);
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--fault")
@@ -165,6 +193,24 @@ int main(int argc, char** argv) {
             tolerance_abs = std::atof(argv[++i]);
         else if (a == "--image-kernel")
             image_kernel = wave64 = true;
+        else if (a == "--compute" && i + 1 < argc)
+            compute = true, triple(argv[++i], local);
+        else if (a == "--groups" && i + 1 < argc)
+            triple(argv[++i], groups);
+        else if (a == "--lds" && i + 1 < argc)
+            lds_bytes = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--tg-size")
+            tg_size = true;
+        else if (a == "--closed-form-lds")
+            closed_lds = true;
+        else if (a == "--images3d")
+            images3d = true;
+        else if (a == "--texture3d" && i + 1 < argc)
+            texture3d = argv[++i];
+        else if (a == "--dump-spirv" && i + 1 < argc)
+            dump_spirv = argv[++i];
+        else if (a == "--mutate" && i + 1 < argc)
+            mutate = argv[++i];
         else
             path = a;
     }
@@ -183,6 +229,15 @@ int main(int argc, char** argv) {
         options.local_size[0] = 8;
         options.local_size[1] = 8;
         options.local_id_vgprs = 2;
+    } else if (compute) {
+        options.user_sgprs = 2;
+        for (int k = 0; k < 3; ++k) {
+            options.tgid_sgpr[k] = 2 + k;
+            options.local_size[k] = local[k];
+        }
+        options.tg_size_sgpr = tg_size ? 5 : -1;
+        options.local_id_vgprs = 3;
+        options.lds_bytes = lds_bytes;
     } else if (va_mode) {
         options.user_sgprs = 6;
         options.local_size[0] = lanes;
@@ -192,11 +247,58 @@ int main(int argc, char** argv) {
         options.user_sgprs = 2;
         options.local_size[0] = lanes;
     }
-    auto spirv = shader::rdna::translate_compute(*program, options);
+    if (!texture3d.empty()) {
+        if (!compute || (texture3d != "point" && texture3d != "linear"))
+            die(2, "--texture3d point|linear needs --compute");
+        kBytes = 16384;
+    }
+    shader::rdna::ComputeOptions gpu_options = options; // what the GPU runs (--mutate)
+    if (mutate == "lds-small")
+        gpu_options.lds_bytes = 256;
+    else if (mutate == "whole-waves")
+        gpu_options.local_size[0] = (local[0] * local[1] * local[2] + lanes - 1) / lanes * lanes,
+        gpu_options.local_size[1] = gpu_options.local_size[2] = 1;
+    else if (!mutate.empty())
+        die(2, "unknown --mutate " + mutate);
+    if (mutate == "whole-waves" && (local[1] != 1 || local[2] != 1))
+        die(2, "--mutate whole-waves needs a one-dimensional workgroup");
+    // --texture3d: the stage translation, with the texture pairs the runtime must bind.
+    shader::rdna::StageInterface io;
+    std::expected<std::vector<uint32_t>, std::string> spirv;
+    if (!texture3d.empty()) {
+        auto st = shader::rdna::translate_stage(*program, gpu_options);
+        if (st) {
+            io = st->io;
+            spirv = std::move(st->spirv);
+        } else {
+            spirv = std::unexpected(st.error());
+        }
+    } else {
+        spirv = shader::rdna::translate_compute(*program, gpu_options);
+    }
     if (!spirv)
         die(1, "translation failed: " + spirv.error());
+    if (!texture3d.empty() && (io.textures.size() != 1 || io.textures[0].dim != 2))
+        die(1, "expected one 3D texture pair");
     std::printf("program %s: %zu instructions, SPIR-V %zu words\n", path.c_str(), program->size(),
                 spirv->size());
+    { // spirv-val first: an invalid module can crash the driver's compiler
+        namespace fs = std::filesystem;
+        const std::string f =
+            (fs::temp_directory_path() / ("rdna-exec-" + std::to_string(::getpid()) + ".spv")).string();
+        std::ofstream(f, std::ios::binary)
+            .write(reinterpret_cast<const char*>(spirv->data()), static_cast<std::streamsize>(spirv->size() * 4));
+        const std::vector<std::string> val{"spirv-val", "--target-env", "vulkan1.3", f};
+        auto v = harness::process::run_capture(val, std::chrono::seconds(60));
+        fs::remove(f);
+        if (v && v->exit_code != 0)
+            die(1, "spirv-val rejects the translation: " + v->out);
+    }
+    if (!dump_spirv.empty()) { // the module only, no GPU work
+        std::ofstream(dump_spirv, std::ios::binary)
+            .write(reinterpret_cast<const char*>(spirv->data()), static_cast<std::streamsize>(spirv->size() * 4));
+        return 0;
+    }
 
     // Vulkan device: buffer device addresses, 8-bit storage, 64-bit integers.
     if (volkInitialize() != VK_SUCCESS)
@@ -239,6 +341,8 @@ int main(int argc, char** argv) {
     vkGetPhysicalDeviceProperties2(phys, &p2);
     const VkSubgroupFeatureFlags need =
         VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    if (lds_bytes > p2.properties.limits.maxComputeSharedMemorySize)
+        die(77, "LDS larger than maxComputeSharedMemorySize");
     if (sub.subgroupSize != 32 || (sub.supportedOperations & need) != need ||
         !(sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT))
         die(77, "needs subgroup size 32 with ballot and shuffle in compute");
@@ -278,7 +382,8 @@ int main(int argc, char** argv) {
     // The buffer, host-visible and coherent, with a device address.
     auto bci = vk<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
     bci.size = kBytes;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     VkBuffer buffer{};
     check(vkCreateBuffer(device, &bci, nullptr, &buffer), "vkCreateBuffer");
     VkMemoryRequirements req{};
@@ -353,8 +458,133 @@ int main(int argc, char** argv) {
             }
         }
         push = {static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
+        if (images3d) { // image3d.s: A (3D input), B (3D output), C (2D array output), 8x6x5
+            if ((address & 0xff) != 0)
+                die(77, "the buffer must be 256-byte aligned (T# base addresses)");
+            image_descriptor_layered(&init[0x100 / 4], address + kImgA, 8, 6, 5, 10);
+            image_descriptor_layered(&init[0x120 / 4], address + kImgB, 8, 6, 5, 10);
+            image_descriptor_layered(&init[0x140 / 4], address + kImgC, 8, 6, 5, 13);
+        }
+        if (!texture3d.empty()) { // sample3d.s: T# (3D 8x6x5 RGBA8 at kImgA), S#, c
+            if ((address & 0xff) != 0)
+                die(77, "the buffer must be 256-byte aligned (T# base addresses)");
+            image_descriptor_layered(&init[0x100 / 4], address + kImgA, 8, 6, 5, 10);
+            const uint32_t filter = texture3d == "linear" ? 1u : 0u;
+            init[0x160 / 4] = 2u | (2u << 3) | (2u << 6); // clamp to edge (ClampLastTexel) u, v, w
+            init[0x160 / 4 + 1] = 0;                      // min / max LOD 0
+            init[0x160 / 4 + 2] = (filter << 20) | (filter << 22); // mag, min; mip filter none
+            init[0x160 / 4 + 3] = 0;
+            const float c = texture3d == "linear" ? 0.3f : 0.5f;
+            std::memcpy(&init[0x180 / 4], &c, 4);
+        }
     }
     std::memcpy(map, init.data(), kBytes);
+
+    // --texture3d: the image view and sampler the runtime would create for the pair, from the T#
+    // and S# the binding's nodes evaluate to (the frontend's contract: resource.hpp).
+    VkImage tex_image{};
+    VkDeviceMemory tex_memory{};
+    VkImageView tex_view{};
+    VkSampler tex_sampler{};
+    VkDescriptorSetLayout set_layout{};
+    VkDescriptorPool desc_pool{};
+    VkDescriptorSet desc_set{};
+    shader::rdna::TextureView view{};
+    if (!texture3d.empty()) {
+        const auto& b = io.textures[0];
+        int32_t roots[12];
+        std::memcpy(roots, b.image, sizeof b.image);
+        std::memcpy(roots + 8, b.sampler, sizeof b.sampler);
+        uint32_t desc_words[12];
+        auto read = [&](uint64_t a, uint32_t* out) {
+            if (a < address || a + 4 > address + kBytes || (a & 3))
+                return false;
+            *out = init[(a - address) / 4];
+            return true;
+        };
+        if (!shader::rdna::evaluate(io.nodes, roots, push, read, desc_words))
+            die(1, "texture binding: descriptor evaluation failed");
+        auto tv = shader::rdna::describe_texture(std::span<const uint32_t, 8>(desc_words, 8));
+        auto sm = shader::rdna::describe_sampler(std::span<const uint32_t, 4>(desc_words + 8, 4));
+        if (!tv || !sm)
+            die(1, "texture binding: " + (tv ? sm.error() : tv.error()));
+        view = *tv;
+        if (view.view_type != 2 || view.levels != 1)
+            die(1, "texture binding: expected a one-level 3D view");
+        auto ici3 = vk<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        ici3.imageType = VK_IMAGE_TYPE_3D;
+        ici3.format = static_cast<VkFormat>(view.format);
+        ici3.extent = {view.width, view.height, view.depth};
+        ici3.mipLevels = 1;
+        ici3.arrayLayers = 1;
+        ici3.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici3.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici3.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        check(vkCreateImage(device, &ici3, nullptr, &tex_image), "vkCreateImage");
+        VkMemoryRequirements ireq{};
+        vkGetImageMemoryRequirements(device, tex_image, &ireq);
+        auto imai = vk<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        imai.allocationSize = ireq.size;
+        imai.memoryTypeIndex = ~0u;
+        for (uint32_t i = 0; i < mem.memoryTypeCount && imai.memoryTypeIndex == ~0u; ++i)
+            if ((ireq.memoryTypeBits & (1u << i)) &&
+                (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                imai.memoryTypeIndex = i;
+        check(vkAllocateMemory(device, &imai, nullptr, &tex_memory), "vkAllocateMemory(image)");
+        check(vkBindImageMemory(device, tex_image, tex_memory, 0), "vkBindImageMemory");
+        auto ivci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        ivci.image = tex_image;
+        ivci.viewType = static_cast<VkImageViewType>(view.view_type);
+        ivci.format = ici3.format;
+        ivci.components = {static_cast<VkComponentSwizzle>(view.swizzle[0]),
+                           static_cast<VkComponentSwizzle>(view.swizzle[1]),
+                           static_cast<VkComponentSwizzle>(view.swizzle[2]),
+                           static_cast<VkComponentSwizzle>(view.swizzle[3])};
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(device, &ivci, nullptr, &tex_view), "vkCreateImageView");
+        auto sci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+        sci.magFilter = static_cast<VkFilter>(sm->mag_filter);
+        sci.minFilter = static_cast<VkFilter>(sm->min_filter);
+        sci.mipmapMode = static_cast<VkSamplerMipmapMode>(sm->mipmap_mode);
+        sci.addressModeU = static_cast<VkSamplerAddressMode>(sm->address[0]);
+        sci.addressModeV = static_cast<VkSamplerAddressMode>(sm->address[1]);
+        sci.addressModeW = static_cast<VkSamplerAddressMode>(sm->address[2]);
+        sci.mipLodBias = sm->lod_bias;
+        sci.minLod = sm->min_lod;
+        sci.maxLod = sm->max_lod;
+        check(vkCreateSampler(device, &sci, nullptr, &tex_sampler), "vkCreateSampler");
+        VkDescriptorSetLayoutBinding lb[2] = {
+            {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        auto dslci = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        dslci.bindingCount = 2;
+        dslci.pBindings = lb;
+        check(vkCreateDescriptorSetLayout(device, &dslci, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
+        auto dpci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        dpci.maxSets = 1;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = ps;
+        check(vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool), "vkCreateDescriptorPool");
+        auto dsai = vk<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        dsai.descriptorPool = desc_pool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &set_layout;
+        check(vkAllocateDescriptorSets(device, &dsai, &desc_set), "vkAllocateDescriptorSets");
+        VkDescriptorImageInfo dii{VK_NULL_HANDLE, tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo dsi{tex_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        VkWriteDescriptorSet wr[2] = {vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET),
+                                      vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)};
+        wr[0].dstSet = wr[1].dstSet = desc_set;
+        wr[0].dstBinding = 0;
+        wr[1].dstBinding = 1;
+        wr[0].descriptorCount = wr[1].descriptorCount = 1;
+        wr[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        wr[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        wr[0].pImageInfo = &dii;
+        wr[1].pImageInfo = &dsi;
+        vkUpdateDescriptorSets(device, 2, wr, 0, nullptr);
+    }
 
     // Pipeline: push constants = the user SGPRs.
     auto smci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
@@ -366,6 +596,10 @@ int main(int argc, char** argv) {
                               static_cast<uint32_t>(push.size() * 4)};
     auto plci = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     plci.pushConstantRangeCount = 1;
+    if (set_layout != VK_NULL_HANDLE) {
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &set_layout;
+    }
     plci.pPushConstantRanges = &range;
     VkPipelineLayout layout{};
     check(vkCreatePipelineLayout(device, &plci, nullptr, &layout), "vkCreatePipelineLayout");
@@ -397,8 +631,33 @@ int main(int argc, char** argv) {
     check(vkBeginCommandBuffer(cb, &cbbi), "vkBeginCommandBuffer");
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, range.size, push.data());
-    const uint32_t gx = image_kernel ? kGroupsX : 1, gy = image_kernel ? kGroupsY : 1;
-    vkCmdDispatch(cb, gx, gy, 1);
+    if (tex_image != VK_NULL_HANDLE) { // texels (linear rows / slices) from the buffer
+        auto to_dst = vk<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+        to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_dst.srcQueueFamilyIndex = to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.image = tex_image;
+        to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &to_dst);
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = view.address - address;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {view.width, view.height, view.depth};
+        vkCmdCopyBufferToImage(cb, buffer, tex_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        auto to_read = to_dst;
+        to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &to_read);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &desc_set, 0, nullptr);
+    }
+    const uint32_t gx = image_kernel ? kGroupsX : groups[0], gy = image_kernel ? kGroupsY : groups[1],
+                   gz = groups[2];
+    vkCmdDispatch(cb, gx, gy, gz);
     auto mb = vk<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -446,7 +705,41 @@ int main(int argc, char** argv) {
         },
         {},
         {}};
-    for (uint32_t y = 0; y < gy; ++y)
+    if (compute) { // every workgroup: its waves together, with their LDS
+        const uint32_t threads = local[0] * local[1] * local[2];
+        const uint32_t waves = (threads + lanes - 1) / lanes;
+        for (uint32_t z = 0; z < gz; ++z)
+            for (uint32_t y = 0; y < gy; ++y)
+                for (uint32_t x = 0; x < gx; ++x) {
+                    std::vector<uint8_t> lds(lds_bytes, 0);
+                    cpu_mem.lds = lds.data();
+                    cpu_mem.lds_bytes = lds_bytes;
+                    std::vector<shader::rdna::Wave> ws(waves);
+                    for (uint32_t w = 0; w < waves; ++w) {
+                        auto& wv = ws[w];
+                        wv.lanes = lanes;
+                        wv.s[0] = push[0];
+                        wv.s[1] = push[1];
+                        wv.s[2] = x, wv.s[3] = y, wv.s[4] = z;
+                        if (tg_size)
+                            wv.s[5] = (w << 6) | waves;
+                        uint64_t exec = 0;
+                        for (unsigned l = 0; l < lanes; ++l) {
+                            const uint32_t t = w * lanes + l;
+                            if (t < threads)
+                                exec |= uint64_t{1} << l;
+                            wv.v[0][l] = t % local[0];
+                            wv.v[1][l] = (t / local[0]) % local[1];
+                            wv.v[2][l] = t / (local[0] * local[1]);
+                        }
+                        wv.set_mask(shader::rdna::op::kExecLo, exec);
+                    }
+                    auto r = shader::rdna::run_workgroup(*program, ws, cpu_mem);
+                    if (!r)
+                        die(1, "interpreter: " + r.error().message);
+                }
+    }
+    for (uint32_t y = 0; y < gy && !compute; ++y)
         for (uint32_t x = 0; x < gx; ++x) {
             shader::rdna::Wave w;
             w.lanes = lanes;
@@ -488,6 +781,74 @@ int main(int argc, char** argv) {
             const uint32_t r = init[kIn / 4 + i] & 0xff;
             closed_form &= gpu[kOut / 4 + i] == r * 0x01010101u;
         }
+    if (texture3d == "point") {
+        // Texel centres, point filter: both samples are A(x, y, z) / 255 per channel, exactly.
+        size_t bad = 0;
+        for (uint32_t z = 0; z < 5; ++z)
+            for (uint32_t y = 0; y < 6; ++y)
+                for (uint32_t x = 0; x < 8; ++x) {
+                    const uint32_t a = init[(kImgA + ((z * 6 + y) * 8 + x) * 4) / 4];
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        float g;
+                        std::memcpy(&g, &gpu[(0x1000 + ((z * 6 + y) * 8 + x) * 32) / 4 + k], 4);
+                        const float e = static_cast<float>((a >> (8 * (k % 4))) & 0xff) / 255.0f;
+                        if (g != e && bad++ < 8)
+                            std::printf("closed form (%u, %u, %u) channel %u: GPU %.9g expected %.9g\n",
+                                        x, y, z, k, g, e);
+                    }
+                }
+        closed_form = bad == 0;
+    }
+    if (images3d) {
+        // Independent of the interpreter (image3d.s): texel bytes of A moved to B and C.
+        auto texel = [&](const std::vector<uint32_t>& m, uint32_t img, uint32_t x, uint32_t y, uint32_t z) {
+            return m[(img + ((z * 6 + y) * 8 + x) * 4) / 4];
+        };
+        size_t bad = 0;
+        for (uint32_t z = 0; z < 5; ++z)
+            for (uint32_t y = 0; y < 6; ++y)
+                for (uint32_t x = 0; x < 8; ++x) {
+                    const uint32_t a = texel(init, kImgA, x, y, z);
+                    const uint32_t b = texel(gpu, kImgB, x, y, 4 - z);
+                    const uint32_t cz = texel(gpu, kImgC, x, y, z);
+                    const uint32_t c_expect = z + 3 < 5 ? texel(init, kImgA, x, y, z + 3) : 0u;
+                    float rb[2];
+                    std::memcpy(rb, &gpu[(0x1000 + ((z * 6 + y) * 8 + x) * 8) / 4], 8);
+                    const bool ok = b == a && cz == c_expect &&
+                                    rb[0] == static_cast<float>(a & 0xff) / 255.0f &&
+                                    rb[1] == static_cast<float>((a >> 16) & 0xff) / 255.0f;
+                    if (!ok && bad++ < 8)
+                        std::printf("closed form texel (%u, %u, %u): A 0x%08x B 0x%08x C 0x%08x "
+                                    "(expected 0x%08x) r %g b %g\n",
+                                    x, y, z, a, b, cz, c_expect, rb[0], rb[1]);
+                }
+        // Nothing written past C (the dropped store to layer z + 5).
+        for (uint32_t i = (kImgC + kImgBytes) / 4; i < 0x1000 / 4; ++i)
+            if (gpu[i] != init[i] && bad++ < 8)
+                std::printf("dword %u past C written: 0x%08x\n", i, gpu[i]);
+        closed_form = bad == 0;
+    }
+    if (closed_lds) {
+        // lds_w32.s / lds_w64.s (80 threads, 2 workgroups): independent of the interpreter.
+        uint32_t mx = 0;
+        for (uint32_t t = 0; t < 80; ++t)
+            mx = std::max(mx, t ^ 0x35u);
+        const uint32_t waves = (80 + lanes - 1) / lanes;
+        size_t bad = 0;
+        for (uint32_t g = 0; g < 2; ++g)
+            for (uint32_t t = 0; t < 80; ++t) {
+                const uint32_t j = (t + 37) % 80;
+                const uint32_t expect[8] = {3 * j + 1, 79 * 80 / 2, mx, (j ^ 0x5au) & 0xff,
+                                            (j * 257) & 0xffff, (t / 8) % 5,
+                                            ((t / lanes) << 6) | waves, t};
+                for (uint32_t k = 0; k < 8; ++k) {
+                    const size_t i = (g * 80 + t) * 8 + k;
+                    if (gpu[i] != expect[k] && bad++ < 8)
+                        std::printf("closed form dword %zu: GPU 0x%08x, expected 0x%08x\n", i, gpu[i], expect[k]);
+                }
+            }
+        closed_form = bad == 0;
+    }
     if (va_mode) {
         // Independent closed form (guest page 0 = P1, guest page 1 = P0, guest page 2 = P1):
         // the table region and the unmapped / invalid stores must leave everything else alone.
@@ -518,12 +879,20 @@ int main(int argc, char** argv) {
     std::printf(
         "GPU wrote the buffer: %s; dwords differing from the interpreter: %zu; closed form: %s; "
         "validation messages: %u\n",
-        modified ? "yes" : "NO", differ, (image_kernel || va_mode) ? (closed_form ? "yes" : "NO") : "n/a",
+        modified ? "yes" : "NO", differ, (image_kernel || va_mode || closed_lds || images3d || texture3d == "point") ? (closed_form ? "yes" : "NO") : "n/a",
         g_messages);
     const bool pass = differ == 0 && modified && closed_form && g_messages == 0;
     std::printf("result %s\n", pass ? "PASS" : "FAIL");
     vkDestroyPipeline(device, pipeline, nullptr);
     vkDestroyPipelineLayout(device, layout, nullptr);
+    if (tex_image != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(device, desc_pool, nullptr);
+        vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+        vkDestroySampler(device, tex_sampler, nullptr);
+        vkDestroyImageView(device, tex_view, nullptr);
+        vkDestroyImage(device, tex_image, nullptr);
+        vkFreeMemory(device, tex_memory, nullptr);
+    }
     vkDestroyShaderModule(device, module, nullptr);
     vkDestroyCommandPool(device, pool, nullptr);
     vkDestroyBuffer(device, buffer, nullptr);

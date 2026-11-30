@@ -215,6 +215,7 @@ std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> w
                 in.format = Format::ds;
                 in.opcode = static_cast<uint16_t>(bits(w, 25, 18));
                 in.mem_offset = static_cast<int32_t>(bits(w, 15, 0));
+                in.gds = bits(w, 17, 17) != 0;
                 in.vaddr = static_cast<uint16_t>(bits(w1, 7, 0));
                 in.vdata = static_cast<uint16_t>(bits(w1, 15, 8));
                 in.src[1] = static_cast<uint16_t>(bits(w1, 23, 16)); // data1

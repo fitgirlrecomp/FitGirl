@@ -139,6 +139,17 @@ XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                 opt.va_table_spec_id = in->va_table_spec_id;
                 opt.param_copies = in->param_copies;
                 auto r = shader::rdna::translate_stage(*d, opt);
+                // ABI 12 callers bind 2D / 2D array views only (xsh_rdna_texture.arrayed): a
+                // pair sampled as 3D would get a view of the wrong type, so it stays refused
+                // until the binding's dim is part of the ABI (proposal: ABI 13).
+                if (r)
+                    for (const auto& t : r->io.textures)
+                        if (t.dim != 1 && t.dim != 5) {
+                            r = std::unexpected("texture pair sampled with MIMG dim " +
+                                                std::to_string(t.dim) +
+                                                ": only 2D and 2D array bindings in this ABI");
+                            break;
+                        }
                 if (!r) {
                     o->message = std::move(r.error());
                     o->result.base.status = XSH_ERROR_TRANSLATION;
