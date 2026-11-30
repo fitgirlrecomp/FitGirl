@@ -65,6 +65,8 @@ struct StageInterface {
     bool depth = false;            // fragment: MRTZ depth export (FragDepth)
     bool kills = false;            // fragment: may discard (EXP with VM and the lane's EXEC clear)
     uint32_t push_words = 0;       // push constant words read (push_offset + user_sgprs)
+    // User SGPRs s0..s31 the program reads before writing them (user_sgpr_reads below).
+    uint32_t user_sgpr_reads = 0;
     // Sampled textures: pair i is bound by the runtime as set 0 binding 2 i (VkImageView from
     // describe_texture of its T#, dst_sel as the component mapping) and 2 i + 1 (VkSampler from
     // describe_sampler of its S#). The descriptors' dwords are expressions over this stage's user
@@ -84,5 +86,12 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
 // v_readlane/v_writelane with a lane that is not a constant below 32, s_bcnt*, s_ff*, s_flbit*,
 // v_mbcnt_*, ds_permute/bpermute/swizzle, ds_append/consume, GWS.
 std::expected<void, std::string> check_partial_wave64(std::span<const Inst> program);
+
+// The SGPRs s0..s31 a program may read before writing them, as a mask. Conservative: a write
+// shields later reads only in the straight-line code before the first branch. Reads that only
+// feed M0 (the primitive mask, directly or through one SGPR copy) are not counted: the
+// translator does not use M0 (Vulkan interpolates). LIMITATION: in VALU instructions an s0 read
+// is seen only in src0 (unused source fields decode as s0).
+uint32_t user_sgpr_reads(std::span<const Inst> program);
 
 } // namespace shader::rdna

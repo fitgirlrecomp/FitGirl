@@ -527,3 +527,35 @@ TEST_CASE("rdna interp: fmamk, SDWA, negated compares, 64-bit shift, fract, med3
         CHECK(w.v[18][l] == fb(0.5f));                  // median of 3, 0.25, 0.5
     }
 }
+
+TEST_CASE("rdna translate: user SGPRs read before written (root-argument checks of the draw path)") {
+    using shader::rdna::user_sgpr_reads;
+    // The title's VS efc741a5: s8 (table) and s[0:1] (vertex table), s2 (base vertex); s9 is
+    // written before its read by the s_load.
+    auto vs = program("s_mov_b32 s9, 0\ns_mov_b64 s[12:13], s[0:1]\ns_load_dwordx4 s[8:11], s[8:9], 0x0\n"
+                      "v_add_nc_u32 v0, s2, v0\ns_endpgm\n");
+    // The title's PS c4ec50ad: s9 only feeds M0 through s10; s8 is the table.
+    auto ps = program("s_mov_b32 s10, s9\ns_mov_b32 s9, 0\ns_load_dwordx4 s[20:23], s[8:9], 0x0\n"
+                      "s_mov_b32 m0, s10\ns_endpgm\n");
+    // The fixtures' and the title's shape: s10 copies s9 for M0, then s[8:11] is reloaded and the
+    // new s9 / s10 are read: s9's first value only fed M0.
+    auto reuse = program("s_mov_b32 s10, s9\ns_mov_b32 s9, 0\ns_load_dwordx4 s[20:23], s[8:9], 0x0\n"
+                         "s_mov_b32 m0, s10\ns_buffer_load_dwordx4 s[8:11], s[20:23], 0x0\n"
+                         "v_mul_f32 v5, s9, v5\nv_mul_f32 v6, s10, v6\ns_endpgm\n");
+    // Control: the copy is read before M0 takes it: s9 is a real input.
+    auto used = program("s_mov_b32 s10, s9\nv_mov_b32 v1, s10\ns_mov_b32 m0, s10\ns_endpgm\n");
+    // A root constant in s11 read after a branch: the write before it does not shield it.
+    auto br = program("s_cbranch_scc1 1\ns_mov_b32 s11, 0\nv_mov_b32 v1, s11\ns_endpgm\n");
+    // Control: s11 read in straight-line code, then written.
+    auto rw = program("v_mov_b32 v1, s11\ns_mov_b32 s11, 0\ns_endpgm\n");
+    if (!vs || !ps || !br || !rw || !reuse || !used) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*vs) == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 8)));
+    CHECK(user_sgpr_reads(*ps) == (1u << 8));
+    CHECK((user_sgpr_reads(*br) & (1u << 11)) != 0);
+    CHECK(user_sgpr_reads(*rw) == (1u << 11));
+    CHECK(user_sgpr_reads(*reuse) == (1u << 8));
+    CHECK(user_sgpr_reads(*used) == (1u << 9));
+}
