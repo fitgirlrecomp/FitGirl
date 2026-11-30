@@ -52,6 +52,12 @@ target_compile_definitions(harness_tests PRIVATE
     HARNESS_PE_FIXTURES="${HARNESS_PE_FIXTURE_DIR}")
 add_dependencies(harness_tests pe_fixtures)
 
+# The zlib decoder against the system zlib (libz-dev), when present.
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    target_sources(harness_tests PRIVATE test_inflate_zlib.cpp)
+    target_link_libraries(harness_tests PRIVATE ZLIB::ZLIB)
+endif()
 add_test(NAME harness_tests COMMAND harness_tests)
 
 if(HARNESS_PE_WINE)
