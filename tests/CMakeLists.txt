@@ -158,6 +158,15 @@ set_tests_properties(test_labels test_labels_control_unlabeled PROPERTIES TIMEOU
 set_tests_properties(test_labels_control_unlabeled PROPERTIES
     PASS_REGULAR_EXPRESSION "test_labels: FAIL 3 of 5: unlabeled_probe=none both_probe=both locked_probe=gpu-resource-not-gpu\n")
 
+# The boot milestone / stop signature parser (tools/boot-metric) on synthetic fixture runs.
+if(Python3_Interpreter_FOUND)
+    add_test(NAME boot_metric_parser
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_boot_metric.py"
+                     "${CMAKE_SOURCE_DIR}/tools/boot-metric/fg-boot-metric"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/boot-metric")
+    set_tests_properties(boot_metric_parser PROPERTIES TIMEOUT 60)
+endif()
+
 # RDNA2 decoder against llvm-mc on the title's code blobs (isa-code-*.bin dumped by a boot
 # through D3D12XS_SHADER_DUMP; outside the repository). Needs llvm-mc-19.
 set(HARNESS_RDNA_CORPUS_DIR "" CACHE PATH "Directory of dumped RDNA2 code blobs (isa-code-*.bin) for rdna_corpus")
