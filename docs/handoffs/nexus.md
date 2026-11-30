@@ -30,6 +30,10 @@ detached worktree /home/raineri/fitgirl-work/nexus-int; DLL sets under out/dllse
    compression value equals the texture's BC format (1 BC1, 3 BC3, 4 BC4, 5 BC5, 6 BC6H, 7 BC7; 8 zlib
    for all) over all 1,014,499 chunks of the 46 packs: a per-format block codec (BCPack-like:
    hypothesis). 126 reads refused in t2/t3 (not 159: "request failed" lines duplicate 33).
+4a. **Next stop after slot 62 (Vulkan's scratch no-op, boot combined-diag-headless): xg_xs computer
+   slot 6** = GetTexelElementOffsetBytes (exe+0x145151e7d: plane, mip, x, y, z_or_slice, sample ->
+   UINT64 offset). Implemented in b1cbb9d (linear layout, fixture x7-x8; the previous DLL stops on
+   the same stub in the fixture).
 4. **Open, Vulkan:** console command-list slot 62 (vtable offset 0x1f0), called at exe+0x140979699
    as (list, dst = CPU pointer, src = 0x144ecc8f0(resource) = its GPU address 0xba6be0000, bytes
    0x4000, 0): a GPU-to-CPU copy shape. The stub exits 86 (that is our stub exit code, not the
