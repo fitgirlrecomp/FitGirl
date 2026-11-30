@@ -227,6 +227,8 @@ constinit int64_t g_qpc_freq = 0;
 struct PeekRange {
     uint64_t address;
     uint32_t bytes;
+    bool deref;      // "@ptr+off:len": the qword at `address`, plus `offset`
+    uint64_t offset;
 };
 constinit PeekRange g_peek[8] = {};
 constinit uint32_t g_peek_count = 0;
@@ -234,23 +236,33 @@ constinit uint32_t g_peek_count = 0;
 void parse_peek() {
     char v[256] = {};
     const rt::DWORD n = GetEnvironmentVariableA("D3D12XS_STALL_PEEK", v, sizeof v);
-    uint64_t cur = 0, addr = 0;
-    bool have_addr = false;
+    uint64_t cur = 0, addr = 0, off = 0;
+    bool have_addr = false, deref = false, in_off = false;
     for (rt::DWORD i = 0; i <= n && i < sizeof v; ++i) {
         const char c = i < n ? v[i] : ',';
         if (c == 'x' || c == 'X') {
             cur = 0; // "0x" prefix
+        } else if (c == '@') {
+            deref = true;
+        } else if (c == '+') {
+            addr = cur;
+            in_off = true;
+            cur = 0;
         } else if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
             cur = cur * 16 + static_cast<uint64_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
         } else if (c == ':') {
-            addr = cur;
+            if (in_off)
+                off = cur;
+            else
+                addr = cur;
             have_addr = true;
             cur = 0;
         } else if (c == ',') {
             if (have_addr && cur != 0 && g_peek_count < 8)
-                g_peek[g_peek_count++] = PeekRange{addr, static_cast<uint32_t>(cur > 0x400 ? 0x400 : cur)};
-            have_addr = false;
-            cur = 0;
+                g_peek[g_peek_count++] =
+                    PeekRange{addr, static_cast<uint32_t>(cur > 0x400 ? 0x400 : cur), deref, off};
+            have_addr = deref = in_off = false;
+            cur = off = 0;
         }
     }
 }
@@ -258,8 +270,18 @@ void parse_peek() {
 void peek_ranges() {
     for (uint32_t r = 0; r < g_peek_count; ++r) {
         const PeekRange& pr = g_peek[r];
+        uint64_t start = pr.address;
+        if (pr.deref) {
+            if (!readable(pr.address, 8)) {
+                Line().str("d3d12_xs.dll: stall peek").kv("pointer_at", pr.address).str(" (not readable)").emit();
+                continue;
+            }
+            start = *reinterpret_cast<const uint64_t*>(pr.address) + pr.offset;
+            Line().str("d3d12_xs.dll: stall peek").kv("pointer_at", pr.address).kv("plus", pr.offset)
+                .kv("start", start).emit();
+        }
         for (uint32_t off = 0; off < pr.bytes; off += 32) {
-            const uint64_t at = pr.address + off;
+            const uint64_t at = start + off;
             if (!readable(at, 32)) {
                 Line().str("d3d12_xs.dll: stall peek").kv("at", at).str(" (not readable)").emit();
                 break;
@@ -286,11 +308,22 @@ void peek_ranges() {
         }
     }
 }
+// D3D12XS_THREAD_SAMPLE_MS=N (diagnostic): every N ms (at least 1000) all threads are dumped
+// (dump_threads), presents or not: for a state where frames keep coming but the title does not
+// move on (boot s16-readahead: black frames after the legal notices).
+constinit int64_t g_sample_ms = 0;
 rt::DWORD __stdcall stall_sampler(void*) {
+    int64_t last_sample = 0;
     for (;;) {
         Sleep(1000);
         int64_t now = 0;
         QueryPerformanceCounter(&now);
+        if (g_sample_ms != 0 && (now - last_sample) * 1000 / g_qpc_freq >= g_sample_ms) {
+            last_sample = now;
+            Line().str("d3d12_xs.dll: periodic thread sample").emit();
+            dump_threads();
+            peek_ranges();
+        }
         const int64_t last = g_last_present;
         if (last == 0)
             continue;
@@ -364,7 +397,13 @@ void crash_diag_setup() {
     g_watch = GetEnvironmentVariableA("D3D12XS_RESOURCE_WATCH", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
     AddVectoredExceptionHandler(1, &handler);
     char w[4] = {};
-    if (GetEnvironmentVariableA("D3D12XS_STALL_SAMPLER", w, sizeof w) == 1 && w[0] == '1') {
+    char ms[12] = {};
+    const rt::DWORD msn = GetEnvironmentVariableA("D3D12XS_THREAD_SAMPLE_MS", ms, sizeof ms);
+    for (rt::DWORD i = 0; i < msn && ms[i] >= '0' && ms[i] <= '9'; ++i)
+        g_sample_ms = g_sample_ms * 10 + (ms[i] - '0');
+    if (g_sample_ms != 0 && g_sample_ms < 1000)
+        g_sample_ms = 1000;
+    if ((GetEnvironmentVariableA("D3D12XS_STALL_SAMPLER", w, sizeof w) == 1 && w[0] == '1') || g_sample_ms != 0) {
         QueryPerformanceFrequency(&g_qpc_freq);
         parse_peek();
         CreateThread(nullptr, 0, &stall_sampler, nullptr, 0, nullptr);

@@ -125,9 +125,18 @@ HRESULT execute(const Request& r, bool memory_queue) {
     if (memory_queue)
         return inflate(r, r.source);
 
-    // Serialize file staging across queues to bound total compressed input allocation.
+    // At most kStagingSlots file stagings at once across queues (bounds the compressed input
+    // allocated at a time to kStagingSlots * g_staging_bytes). One at a time made the queue's
+    // pool run serially (boot s16-drain: 2.3 s queue waits).
+    constexpr unsigned kStagingSlots = 4;
     static constinit void* staging_lock = nullptr;
+    static constinit void* staging_free = nullptr;
+    static constinit unsigned staging_used = 0;
     AcquireSRWLockExclusive(&staging_lock);
+    while (staging_used >= kStagingSlots)
+        SleepConditionVariableSRW(&staging_free, &staging_lock, 0xffffffffu, 0);
+    ++staging_used;
+    ReleaseSRWLockExclusive(&staging_lock);
     HRESULT hr = kOutOfMemory;
     if (r.source_size <= g_staging_bytes) {
         if (auto* input = HeapAlloc(GetProcessHeap(), 0, r.source_size)) {
@@ -137,6 +146,9 @@ HRESULT execute(const Request& r, bool memory_queue) {
             HeapFree(GetProcessHeap(), 0, input);
         }
     }
+    AcquireSRWLockExclusive(&staging_lock);
+    --staging_used;
+    WakeAllConditionVariable(&staging_free);
     ReleaseSRWLockExclusive(&staging_lock);
     return hr;
 }

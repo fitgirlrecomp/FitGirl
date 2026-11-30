@@ -5,8 +5,10 @@
 // each 64 KiB once inflated, identical to Python's zlib). Pure and freestanding (<stddef.h>,
 // <stdint.h>): no allocation, tables on the stack; unit-tested natively (tests/test_inflate.cpp).
 //
-// Decoding is canonical-Huffman, bit by bit (simple and verifiable; not the fastest: a table
-// decoder can replace it once storage throughput is measured). Rejects: bad header, preset
+// Decoding is canonical-Huffman with a 9-bit lookup table for the short codes (most symbols) and
+// the bit-by-bit decoder for longer codes and the last bits of the input. The bit-by-bit decoder
+// alone ran at ~65 MB/s (one 64 KiB read in ~1 ms, boot s16-drain), slow enough that the title
+// evicted a read's destination before the queue reached it. Rejects: bad header, preset
 // dictionary, reserved block type, stored-length mismatch, over-subscribed or invalid code
 // lengths, invalid length/distance symbols, distances before the start of the output, output
 // beyond `capacity`, truncated input, Adler-32 mismatch.
@@ -49,6 +51,13 @@ struct Bits {
         count -= n;
         return v;
     }
+    // Loads whole bytes while they fit (at least 57 bits buffered when the input allows).
+    void refill() {
+        while (count <= 56 && at < size) {
+            buffer |= uint64_t{in[at++]} << count;
+            count += 8;
+        }
+    }
     void align() { // drop to a byte boundary
         const unsigned drop = count % 8;
         buffer >>= drop;
@@ -58,9 +67,14 @@ struct Bits {
 
 constexpr unsigned kMaxBits = 15;
 
+constexpr unsigned kFastBits = 9;
+
 struct Huffman {
     uint16_t count[kMaxBits + 1]; // codes per length
     uint16_t symbol[320];         // symbols ordered by code
+    // Indexed by the next kFastBits input bits (least significant first): symbol | length << 9
+    // for codes up to kFastBits long, 0 for longer codes (decoded bit by bit).
+    uint16_t fast[1u << kFastBits];
 };
 
 // Builds from code lengths; false when over-subscribed. Incomplete codes are accepted (a single
@@ -83,11 +97,46 @@ inline bool build(Huffman& h, const uint8_t* lengths, unsigned n) {
     for (unsigned s = 0; s < n; ++s)
         if (lengths[s] != 0)
             h.symbol[offset[lengths[s]]++] = static_cast<uint16_t>(s);
+    // Canonical codes (RFC 1951 3.2.2), stored bit-reversed: the stream sends them MSB first.
+    for (unsigned i = 0; i < (1u << kFastBits); ++i)
+        h.fast[i] = 0;
+    unsigned next[kMaxBits + 2];
+    unsigned code = 0;
+    next[0] = 0;
+    for (unsigned len = 1; len <= kMaxBits; ++len) {
+        code = (code + (len >= 2 ? h.count[len - 1] : 0)) << 1;
+        next[len] = code;
+    }
+    for (unsigned s = 0; s < n; ++s) {
+        const unsigned len = lengths[s];
+        if (len == 0)
+            continue;
+        const unsigned c = next[len]++;
+        if (len > kFastBits)
+            continue;
+        unsigned rev = 0;
+        for (unsigned b = 0; b < len; ++b)
+            rev |= ((c >> b) & 1u) << (len - 1 - b);
+        for (unsigned i = rev; i < (1u << kFastBits); i += 1u << len)
+            h.fast[i] = static_cast<uint16_t>(s | (len << 9));
+    }
     return true;
 }
 
 // Next symbol, or -1 (invalid code or end of input).
 inline int decode(Bits& b, const Huffman& h) {
+    b.refill();
+    if (b.count >= kFastBits || b.at == b.size) {
+        // With fewer than kFastBits bits left (end of input), the missing bits read as zero: an
+        // entry is only used when its whole code was really buffered.
+        const unsigned e = h.fast[b.buffer & ((1u << kFastBits) - 1)];
+        const unsigned len = e >> 9;
+        if (e != 0 && len <= b.count) {
+            b.buffer >>= len;
+            b.count -= len;
+            return static_cast<int>(e & 0x1ff);
+        }
+    }
     int code = 0, first = 0, index = 0;
     for (unsigned len = 1; len <= kMaxBits; ++len) {
         code |= static_cast<int>(b.get(1));
@@ -145,7 +194,11 @@ inline Status codes(Bits& b, const Huffman& lit, const Huffman& dist, uint8_t* o
             return Status::bad_data;
         if (len > cap - n)
             return Status::output_full;
-        for (size_t i = 0; i < len; ++i, ++n) // byte by byte: overlapping copies repeat
+        size_t left = len;
+        if (d >= 8) // whole words: each 8-byte source lies in bytes already written
+            for (; left >= 8; left -= 8, n += 8)
+                __builtin_memcpy(out + n, out + n - d, 8);
+        for (; left > 0; --left, ++n) // byte by byte: overlapping copies repeat
             out[n] = out[n - d];
     }
 }
@@ -281,9 +334,16 @@ inline Result zlib_decompress(const uint8_t* in, size_t size, uint8_t* out, size
     const uint32_t expect =
         (uint32_t{t[0]} << 24) | (uint32_t{t[1]} << 16) | (uint32_t{t[2]} << 8) | t[3];
     uint32_t a = 1, c = 0;
-    for (size_t i = 0; i < n; ++i) { // Adler-32
-        a = (a + out[i]) % 65521;
-        c = (c + a) % 65521;
+    // Adler-32, reducing modulo 65521 once per 5552 bytes (zlib's NMAX: the largest run whose
+    // sums cannot overflow 32 bits); the same value as reducing at every byte.
+    for (size_t i = 0; i < n;) {
+        const size_t end = n - i > 5552 ? i + 5552 : n;
+        for (; i < end; ++i) {
+            a += out[i];
+            c += a;
+        }
+        a %= 65521;
+        c %= 65521;
     }
     if (((c << 16) | a) != expect)
         return {Status::bad_checksum, n, 0};
