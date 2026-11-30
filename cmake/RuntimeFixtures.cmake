@@ -222,6 +222,37 @@ harness_xmem_program("${_xm_ctl}" xmem_test.exe "${_xm_fault}")
 harness_xmem_program("${_rt_out}/xmem-stub" xmem_stub.exe "${_xm_dll}" -DXMEM_CALL_STUB)
 list(APPEND _xm_outputs "${_xm_out}/xmem_test.exe" "${_xm_ctl}/xmem_test.exe"
      "${_rt_out}/xmem-stub/xmem_stub.exe")
+# xmem_model: random scatter / single maps against a model (strict: every slot exact; loose:
+# only the slots the test mapped, since read-ahead may show pages early by design).
+set(_xm_model "${_rt_out}/xmem-model")
+foreach(variant strict loose)
+    set(flags)
+    if(variant STREQUAL "loose")
+        set(flags -DLOOSE)
+    endif()
+    add_custom_command(
+        OUTPUT "${_xm_model}/xmem_model_${variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+        COMMAND ${_rt_cc} ${flags} -o "${_xm_model}/xmem_model_${variant}.exe" "${_xm_src}/xmem_model.c"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_xm_src}/xmem_model.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture xmem-model/xmem_model_${variant}.exe"
+        VERBATIM)
+    list(APPEND _xm_outputs "${_xm_model}/xmem_model_${variant}.exe")
+endforeach()
+add_custom_command(
+    OUTPUT "${_xm_model}/xmem_window.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_xm_model}/xmem_window.exe" "${_xm_src}/xmem_window.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_xm_src}/xmem_window.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xmem-model/xmem_window.exe"
+    VERBATIM)
+list(APPEND _xm_outputs "${_xm_model}/xmem_window.exe")
 add_custom_target(xmem_fixtures ALL DEPENDS ${_xm_outputs})
 add_dependencies(xmem_fixtures xmem_dll xmem_dll_fault)
 
@@ -233,6 +264,36 @@ add_test(NAME wine_placeholder_control_plain_fails
 add_test(NAME wine_xmem_dll
          COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-pass.txt"
                  "${_xm_out}/xmem_test.exe" "debug-output: xmem-test debug string 42")
+add_test(NAME wine_xmem_model_strict
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-model.txt"
+                 "${_xm_model}/xmem_model_strict.exe")
+add_test(NAME wine_xmem_model_loose
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-model.txt"
+                 "${_xm_model}/xmem_model_loose.exe")
+# Negative control: with read-ahead on, the strict model must see the early pages.
+add_test(NAME wine_xmem_model_strict_sees_read_ahead
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_model}/xmem_model_strict.exe")
+add_test(NAME wine_xmem_remap_window
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-window.txt"
+                 "${_xm_model}/xmem_window.exe")
+# Negative control: without the window handler the reader faults during the remaps (5: the exit
+# status of a process ended by an unhandled access violation under this Wine).
+add_test(NAME wine_xmem_remap_window_control_faults
+         COMMAND "${_run_wine}" "${_wine_prefix}" 5 - "${_xm_model}/xmem_window.exe")
+set(_xm_model_tests wine_xmem_model_strict wine_xmem_model_loose wine_xmem_model_strict_sees_read_ahead
+    wine_xmem_remap_window wine_xmem_remap_window_control_faults)
+set_tests_properties(${_xm_model_tests} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 900)
+set(_xm_model_env)
+if(HARNESS_PE_WINE)
+    list(APPEND _xm_model_env "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+if(_xm_model_env)
+    set_tests_properties(wine_xmem_model_loose wine_xmem_model_strict_sees_read_ahead
+                         wine_xmem_remap_window PROPERTIES ENVIRONMENT "${_xm_model_env}")
+endif()
+set_tests_properties(wine_xmem_remap_window_control_faults PROPERTIES
+                     ENVIRONMENT "${_xm_model_env};XMEM_REMAP_WINDOW=0")
+set_tests_properties(wine_xmem_model_strict PROPERTIES ENVIRONMENT "${_xm_model_env};XMEM_PREFETCH=0")
 add_test(NAME wine_xmem_dll_control_fault_fails
          COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_ctl}/xmem_test.exe")
 add_test(NAME wine_xmem_dll_stub_exits

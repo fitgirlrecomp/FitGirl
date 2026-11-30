@@ -16,6 +16,8 @@ file zlib reference bytes and canaries observed=1 expected=1 ok
 zero staging excludes file queues observed=1 expected=1 ok
 63 entries below automatic submission threshold observed=1 expected=1 ok
 64th entry automatically submits both markers observed=1 expected=1 ok
+unmapped destination fails the request, no fault observed=1 expected=1 ok
+queue still works after it observed=1 expected=1 ok
 truncated zlib fails before publishing output observed=1 expected=1 ok
 bad zlib checksum observed=1 expected=1 ok
 trailing zlib data observed=1 expected=1 ok
