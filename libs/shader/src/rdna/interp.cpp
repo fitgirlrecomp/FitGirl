@@ -128,6 +128,7 @@ enum class K {
     s_cselect_b32,
     s_bfm_b32,
     s_not_b32,
+    s_brev_b32,
     s_and_saveexec_b32,
     s_or_saveexec_b32,
     s_andn2_saveexec_b32,
@@ -220,6 +221,7 @@ enum class K {
     v_fmaak_f32,
     v_rcp_f32,
     v_sqrt_f32,
+    v_rsq_f32,
     v_exp_f32,
     v_log_f32,
     v_fract_f32,
@@ -283,6 +285,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(s_cselect_b32);
         S(s_bfm_b32);
         S(s_not_b32);
+        S(s_brev_b32);
         S(s_and_saveexec_b32);
         S(s_or_saveexec_b32);
         S(s_andn2_saveexec_b32);
@@ -383,6 +386,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
         S(v_fmaak_f32);
         S(v_rcp_f32);
         S(v_sqrt_f32);
+        S(v_rsq_f32);
         S(v_exp_f32);
         S(v_log_f32);
         S(v_fract_f32);
@@ -812,6 +816,13 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
         case K::s_bfm_b32:
             c.swrite(d, ((1u << (a & 31)) - 1) << (b & 31));
             break;
+        case K::s_brev_b32: { // SCC unchanged
+            uint32_t r = 0;
+            for (unsigned k = 0; k < 32; ++k)
+                r |= ((a >> k) & 1u) << (31 - k);
+            c.swrite(d, r);
+            break;
+        }
         case K::s_not_b32:
             c.swrite(d, ~a);
             wave.scc = ~a != 0;
@@ -1689,6 +1700,10 @@ std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                     break;
                 case K::v_sqrt_f32:
                     r = u(std::sqrt(fx));
+                    is_float = true;
+                    break;
+                case K::v_rsq_f32: // 1 / sqrt: -0 -> -inf, +inf -> 0, negatives -> NaN
+                    r = u(static_cast<float>(1.0 / std::sqrt(static_cast<double>(fx))));
                     is_float = true;
                     break;
                 case K::v_exp_f32:

@@ -1,7 +1,7 @@
 ; Exact VALU ops (rdna-exec --float-inputs --nan-any): a = data[lane], b = data[32 + lane]; results
 ; at data + 256 + 128 k + 4 lane. fmamk / fmaak (literal K), max3 / min3 / med3, bfi, ubyte
 ; conversions, SDWA operand and destination selection, negated / ordered compares, fract, 64-bit
-; shift.
+; shift, scalar bit reverse.
   s_load_dwordx2 s[2:3], s[0:1], 0x0
   s_waitcnt lgkmcnt(0)
   v_lshlrev_b32 v1, 2, v0
@@ -39,6 +39,11 @@
   v_mov_b32 v24, 7
   s_mov_b32 exec_lo, -1
   v_add_nc_u32 v25, 0x800, v1
+  v_readfirstlane_b32 s6, v3
+  s_brev_b32 s7, s6
+  s_brev_b32 s8, 0x12345678
+  v_mov_b32 v30, s7
+  v_mov_b32 v31, s8
   global_store_dword v1, v4, s[2:3] offset:256
   global_store_dword v1, v5, s[2:3] offset:384
   global_store_dword v1, v6, s[2:3] offset:512
@@ -64,4 +69,6 @@
   global_store_dword v25, v27, s[2:3] offset:1024
   global_store_dword v25, v28, s[2:3] offset:1152
   global_store_dword v25, v29, s[2:3] offset:1280
+  global_store_dword v25, v30, s[2:3] offset:1408
+  global_store_dword v25, v31, s[2:3] offset:1536
   s_endpgm
