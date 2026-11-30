@@ -7,6 +7,7 @@ __declspec(dllimport) void* GetProcAddress(void*, const char*);
 
 typedef int (*xapu_connect_fn)(void*, void**, void**);
 typedef unsigned (*xapu_count_fn)(const void*, unsigned);
+typedef int (*xapu_enqueue_fn)(const void*, const unsigned*, unsigned);
 typedef int (*dsp_connect_fn)(void*, unsigned, unsigned, unsigned, unsigned, void**);
 
 static int ok(const char* label, int condition) { return check(label, condition != 0, 1); }
@@ -32,6 +33,18 @@ void start(void) {
     for (unsigned i = 0; shared && i < 0x104000; i += 64) zero &= ((unsigned char*)shared)[i] == 0;
     pass &= ok("u1 the region the title indexes (0x104000 bytes) is zeroed and writable", zero && (((volatile unsigned char*)shared)[0x103fff] = 7) == 7);
     pass &= ok("u2 no command executed: no result", count(connection, 0) == 0);
+    {
+        /* The title's type 1 (open slot 7) and type 2 (close) commands, queue 0. */
+        xapu_enqueue_fn enqueue = (xapu_enqueue_fn)GetProcAddress(xapu, "XApuEnqueueCommand");
+        unsigned open_cmd[14] = {1, 7, 0, 0, 0, 0, 0x5a00};
+        unsigned close_cmd[3] = {2, 7, 0};
+        pass &= ok("u4 XApuEnqueueCommand resolves", enqueue != 0);
+        if (enqueue) {
+            pass &= ok("u4 null command: E_POINTER", enqueue(connection, 0, 0) == (int)0x80004003);
+            pass &= ok("u4 open and close are queued", enqueue(connection, open_cmd, 0) == 0 && enqueue(connection, close_cmd, 0) == 0);
+            pass &= ok("u4 queued commands are not executed: still no result", count(connection, 0) == 0);
+        }
+    }
     static unsigned char dsp_memory[0x60000];
     void* dsp = 0;
     pass &= ok("u3 XDspConnect with a null out pointer: E_POINTER", dsp_connect(dsp_memory, 0x60000, 30, 128, 1, 0) == (int)0x80004003);
