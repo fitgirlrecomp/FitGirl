@@ -51,6 +51,10 @@
 extern "C" {
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
+__declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+__declspec(dllimport) void* GetProcessHeap();
+__declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+__declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 }
 
 namespace d3d {
@@ -167,28 +171,34 @@ void write_null_view(const ViewCall& v, const void* desc, const HeapSlot& slot) 
     stats::add(stats::kViewsNull);
 }
 
-// Census of the texture SRVs left without a T#, by (reason, format, view dimension): printed with
-// the periodic frame stats (srv_census_dump), so encoder work follows what the title creates.
+// Census of the texture SRVs, by (outcome, format, view dimension, resource layout): printed with
+// the periodic frame stats (srv_census_dump) and every D3D12XS_CENSUS_EVERY presents, so encoder
+// work follows what the title creates. The outcome is the reason a T# was not encoded, or
+// kEncoded. The layout is the resource desc's Layout (console values 0x100 + an AMD swizzle mode:
+// ASSUMED, xg.cpp); encoded T#s are linear (SW_MODE 0) whatever it says, so the census shows how
+// many encoded views may describe tiled memory as linear.
 struct CensusEntry {
     const char* why; // a string literal of encode_srv_bytes: compared by address
-    uint32_t format, dim;
+    uint32_t format, dim, layout;
     uint64_t count;
 };
-constexpr unsigned kCensus = 64;
+constexpr const char* kEncoded = "encoded";
+constexpr const char* kEncodedRebased = "encoded, rebased at the first mip / slice";
+constexpr unsigned kCensus = 128;
 constinit CensusEntry g_census[kCensus] = {};
 constinit void* g_census_lock = nullptr;
 constinit uint64_t g_census_overflow = 0;
 
-void srv_census_note(const char* why, uint32_t format, uint32_t dim) {
+void srv_census_note(const char* why, uint32_t format, uint32_t dim, uint32_t layout) {
     AcquireSRWLockExclusive(&g_census_lock);
     bool done = false;
     for (CensusEntry& e : g_census) {
         if (e.why == nullptr) {
-            e = CensusEntry{why, format, dim, 1};
+            e = CensusEntry{why, format, dim, layout, 1};
             done = true;
             break;
         }
-        if (e.why == why && e.format == format && e.dim == dim) {
+        if (e.why == why && e.format == format && e.dim == dim && e.layout == layout) {
             ++e.count;
             done = true;
             break;
@@ -201,13 +211,124 @@ void srv_census_note(const char* why, uint32_t format, uint32_t dim) {
 
 } // namespace
 
+// Texture-memory samples (diagnostic, D3D12XS_SRV_SAMPLE_DUMP=1): the first texture SRV of each
+// (format, Layout, slot 70 or resource view) is remembered, and at the next census dump its memory (the size of
+// this layer's linear layout of the whole resource, at most 16 MiB) is written to
+// D3D12XS_IMAGE_DUMP as txv-f<format> (slot 70) / txr-f<format> (resource view)-l<layout>-<width>x<height>x<depth>-m<mips>-d<dim>-<hash>.bin,
+// so whether the title's streamed texels are linear or AMD-tiled can be checked offline. Derived
+// from the title: outside the repository.
+struct TextureSample {
+    uint64_t address;
+    ResourceDesc rd;
+    bool dumped;
+    bool resource; // a CreateShaderResourceView of a resource (else slot 70)
+};
+constexpr unsigned kTextureSamples = 48;
+constinit TextureSample g_samples[kTextureSamples] = {};
+constinit unsigned g_sample_count = 0;
+
+bool sample_dump_enabled() {
+    static constinit int on = -1;
+    if (on < 0) {
+        char v[4] = {};
+        on = GetEnvironmentVariableA("D3D12XS_SRV_SAMPLE_DUMP", v, sizeof v) == 1 && v[0] == '1';
+    }
+    return on == 1;
+}
+
+void note_texture_sample(uint64_t address, const ResourceDesc& rd, bool resource) {
+    if (!sample_dump_enabled() || rd.dimension < 2 || rd.dimension > 4)
+        return;
+    AcquireSRWLockExclusive(&g_census_lock);
+    bool seen = false;
+    for (unsigned i = 0; i < g_sample_count; ++i)
+        seen |= g_samples[i].rd.format == rd.format && g_samples[i].rd.layout == rd.layout &&
+                g_samples[i].resource == resource;
+    if (!seen && g_sample_count < kTextureSamples)
+        g_samples[g_sample_count++] = TextureSample{address, rd, false, resource};
+    ReleaseSRWLockExclusive(&g_census_lock);
+}
+
+void put_dec(char*& o, uint64_t v) {
+    char t[24];
+    int n = 0;
+    do {
+        t[n++] = static_cast<char>('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    while (n > 0)
+        *o++ = t[--n];
+}
+
+void dump_texture_samples() { // called with g_census_lock held
+    bool pending = false;
+    for (unsigned i = 0; i < g_sample_count; ++i)
+        pending |= !g_samples[i].dumped;
+    if (!pending)
+        return;
+    constexpr uint64_t kMax = 16ull << 20;
+    void* buffer = HeapAlloc(GetProcessHeap(), 0, kMax);
+    if (buffer == nullptr)
+        return;
+    for (unsigned i = 0; i < g_sample_count; ++i) {
+        TextureSample& t = g_samples[i];
+        if (t.dumped)
+            continue;
+        t.dumped = true;
+        const rt::TextureShape shape{t.rd.dimension, t.rd.width, t.rd.height,
+                                     t.rd.depth_or_array_size, t.rd.mip_levels, t.rd.format};
+        uint64_t bytes = rt::layout_bytes(shape);
+        if (bytes == 0)
+            continue;
+        if (bytes > kMax)
+            bytes = kMax;
+        // Shrink to what is readable (a resource near the end of a mapping).
+        while (bytes >= 4096 && !read_guest_memory(t.address, buffer, bytes))
+            bytes /= 2;
+        if (bytes < 4096)
+            continue;
+        char kind[96];
+        char* o = kind;
+        for (const char* k = t.resource ? "txr-f" : "txv-f"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.format);
+        for (const char* k = "-l"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.layout);
+        *o++ = '-';
+        put_dec(o, t.rd.width);
+        *o++ = 'x';
+        put_dec(o, t.rd.height);
+        *o++ = 'x';
+        put_dec(o, t.rd.depth_or_array_size);
+        for (const char* k = "-m"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.mip_levels);
+        for (const char* k = "-d"; *k; ++k) *o++ = *k;
+        put_dec(o, t.rd.dimension);
+        *o = 0;
+        const uint64_t hash = dump_blob(kind, buffer, bytes);
+        Line().str("d3d12_xs.dll: texture sample dumped ").str(kind).kv("address", t.address)
+            .kv("bytes", bytes).kv("hash", hash).emit();
+    }
+    HeapFree(GetProcessHeap(), 0, buffer);
+}
+
 void srv_census_dump() {
     AcquireSRWLockExclusive(&g_census_lock);
+    dump_texture_samples();
     for (const CensusEntry& e : g_census) {
         if (e.why == nullptr)
             break;
-        Line().str("d3d12_xs.dll: srv census: no T#").kv("format", e.format).kv("dim", e.dim)
-            .kv("count", e.count).str(" (").str(e.why).str(")").emit();
+        Line()
+            .str(e.why == kEncoded || e.why == kEncodedRebased
+                     ? "d3d12_xs.dll: srv census: T# (linear)"
+                     : "d3d12_xs.dll: srv census: no T#")
+            .kv("format", e.format)
+            .kv("dim", e.dim)
+            .kv("layout", e.layout)
+            .kv("count", e.count)
+            .str(" (")
+            .str(e.why)
+            .str(")")
+            .emit();
     }
     if (g_census_overflow != 0)
         Line().str("d3d12_xs.dll: srv census: other combinations").kv("count", g_census_overflow).emit();
@@ -229,26 +350,51 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
     const uint32_t first_mip = w[4], mips = w[5], first_slice = array ? w[6] : 0,
                    slices = array ? w[7] : 1, plane = array ? w[8] : w[6];
     const uint32_t resource_mips = rd.mip_levels != 0 ? rd.mip_levels : 1;
+    const uint32_t resource_slices = rd.depth_or_array_size != 0 ? rd.depth_or_array_size : 1;
     const uint32_t levels = mips == 0xffffffffu ? resource_mips - (first_mip < resource_mips ? first_mip : 0) : mips;
-    const char* why = (dim != 4 && dim != 5)                 ? "view dimension (Texture2D / 2DArray only)"
-                      : rd.sample_count > 1                  ? "multisampled resource"
-                      : first_mip != 0 || first_slice != 0   ? "most detailed mip / first slice not 0"
-                      : plane != 0                           ? "plane slice not 0"
-                      : levels == 0 || levels > resource_mips ? "mip range"
-                      : slices == 0 || slices > rd.depth_or_array_size ? "array range"
-                      : slot.increment < 32                  ? "descriptor slot smaller than a T#"
-                                                             : nullptr;
+    const char* why =
+        (dim != 4 && dim != 5) ? "view dimension (Texture2D / 2DArray only)"
+        : rd.sample_count > 1  ? "multisampled resource"
+        : plane != 0           ? "plane slice not 0"
+        : first_mip >= resource_mips || levels == 0 || levels > resource_mips - first_mip
+            ? "mip range"
+        : first_slice >= resource_slices || slices == 0 || slices > resource_slices - first_slice
+            ? "array range"
+        : slot.increment < 32 ? "descriptor slot smaller than a T#"
+                              : nullptr;
+    // A view from a later mip / slice is the standalone texture at its first subresource
+    // (rt::rebase_texture_view: exact in the linear layout, or refused).
+    uint64_t base = address;
+    uint32_t width = static_cast<uint32_t>(rd.width), height = rd.height;
+    const bool rebased = why == nullptr && (first_mip != 0 || first_slice != 0);
+    if (rebased) {
+        const rt::TextureShape shape{3,
+                                     rd.width,
+                                     rd.height,
+                                     static_cast<uint16_t>(resource_slices),
+                                     static_cast<uint16_t>(resource_mips),
+                                     rd.format};
+        rt::RebasedView v{};
+        // A render-target / depth resource's contents live in its image, which draws find by the
+        // resource's base address only (resource_rendered_at): such views stay null.
+        if ((rd.flags & 0x3) != 0)
+            why = "most detailed mip / first slice not 0 of a render-target or depth resource";
+        else if (rd.mip_levels == 0 || rd.dimension != 3 ||
+                 !rt::rebase_texture_view(shape, first_mip, levels, first_slice, slices, &v))
+            why = "most detailed mip / first slice not 0 (array view of part of the mip chain)";
+        else
+            base = address + v.offset, width = v.width, height = v.height;
+    }
     uint32_t t[8] = {};
     if (why == nullptr) {
-        const rt::TextureSrv s{address, format, static_cast<uint32_t>(rd.width), rd.height, levels,
-                               slices, array, mapping};
+        const rt::TextureSrv s{base, format, width, height, levels, slices, array, mapping};
         if (!rt::encode_texture_srv(s, t))
             why = "format, address or size outside the T# encoder";
     }
     if (why != nullptr) {
         static constinit uint64_t refused = 0;
         stats::add(stats::kSrvNotEncoded);
-        srv_census_note(why, format, dim);
+        srv_census_note(why, format, dim, rd.layout);
         if (rt::should_log(rt::bump(&refused), 16))
             Line().str("d3d12_xs.dll: CreateShaderResourceView: T# NOT encoded (null descriptor left): ")
                 .str(why).kv("format", format).kv("dim", dim).kv("width", rd.width).kv("height", rd.height)
@@ -256,7 +402,16 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
         return;
     }
     __builtin_memcpy(slot.guest, t, sizeof t);
+    srv_census_note(rebased ? kEncodedRebased : kEncoded, format, dim, rd.layout);
     stats::add(stats::kSrvEncoded);
+}
+
+// A texture SRV of a 1D or 3D resource: no encoder, the bytes stay zero (a null T#).
+void note_unencoded_texture(const uint8_t* desc, const ResourceDesc& rd) {
+    uint32_t w[2] = {};
+    __builtin_memcpy(w, desc, sizeof w);
+    stats::add(stats::kSrvNotEncoded);
+    srv_census_note("resource dimension (1D / 3D: no T# encoder)", w[0], w[1], rd.layout);
 }
 
 // The guest bytes of a buffer SRV / UAV: its RDNA2 V# (structured and raw views; typed ones stay
@@ -316,8 +471,12 @@ void write_resource_view(const ViewCall& v, const void* resource, const void* de
     }
     for (uint32_t i = 0; i < slot.increment; ++i)
         slot.guest[i] = 0;
+    if (v.type == ViewType::srv && wants >= 2 && wants <= 4)
+        note_texture_sample(address, rd, true);
     if (v.type == ViewType::srv && wants == 3)
         encode_srv_bytes(static_cast<const uint8_t*>(desc), address, rd, slot);
+    else if (v.type == ViewType::srv && wants != 1)
+        note_unencoded_texture(static_cast<const uint8_t*>(desc), rd);
     if (wants == 1 && (v.type == ViewType::srv || v.type == ViewType::uav))
         encode_buffer_bytes(v, static_cast<const uint8_t*>(desc), address, slot);
     CanonicalDescriptor* c = slot.canonical;
@@ -502,8 +661,12 @@ void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t de
         encode_buffer_bytes(kSrv, v, address, slot);
     else if (rd->dimension == 3)
         encode_srv_bytes(v, address, *rd, slot);
+    else
+        note_unencoded_texture(v, *rd);
     CanonicalDescriptor* c = slot.canonical;
     *c = CanonicalDescriptor{};
+    if (rd->dimension >= 2 && rd->dimension <= 4)
+        note_texture_sample(address, *rd, false);
     c->kind = DescriptorKind::srv_at_address;
     c->extra = extra;
     c->address = address;

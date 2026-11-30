@@ -281,8 +281,10 @@ void start(void) {
         }
     }
     /* v19 GetResourceAllocationInfo (slot 25): 16-byte struct through the return buffer in
-       rcx, `this` in rdx. Conservative upper bound: buffers to 64 KiB; a 256x256 RGBA8 texture
-       without mips is exactly its 128x128-block-aligned size; an invalid desc gives ~0. */
+       rcx, `this` in rdx. The console's AMD tiled size (rt/resource_size.hpp): buffers to 64 KiB;
+       a 256x256 RGBA8 texture without mips is its 128x128-block-aligned size; a small-resource
+       request (Alignment 4096) gets 4 KiB only when mip 0 fits 16 4 KiB tiles (64x64 RGBA8: 2x2
+       tiles of 32x32), else 64 KiB (256x256: 8x8 tiles); an invalid desc gives ~0. */
     {
         typedef unsigned long long* (*alloc_fn)(unsigned long long*, object*, unsigned, unsigned, const res_desc*);
         unsigned long long info[2] = {0, 0};
@@ -291,7 +293,11 @@ void start(void) {
         pass &= ok("v19 buffer: 128 KiB, 64 KiB aligned", info[0] == 131072 && info[1] == 65536);
         res_desc t = {3, 4096, 256, 256, 1, 1, 28, 1, 0, 0, 0};
         ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
-        pass &= ok("v19 256x256 RGBA8 asked with Alignment 4096 (small resource): 256 KiB, 4 KiB aligned", info[0] == 262144 && info[1] == 4096);
+        pass &= ok("v19 256x256 RGBA8 asked with Alignment 4096 (small resource, 64 tiles): 256 KiB, 64 KiB aligned", info[0] == 262144 && info[1] == 65536);
+        t.width = t.height = 64;
+        ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
+        pass &= ok("v19 64x64 RGBA8 asked with Alignment 4096 (4 tiles): 16 KiB, 4 KiB aligned", info[0] == 16384 && info[1] == 4096);
+        t.width = t.height = 256;
         t.align = 0;
         ((alloc_fn)dev->vtable[25])(info, dev, 0, 1, &t);
         pass &= ok("v19 the same with Alignment 0: 64 KiB aligned", info[0] == 262144 && info[1] == 65536);
@@ -314,7 +320,7 @@ void start(void) {
             pass &= ok("v20 committed memory is 64 KiB aligned and writable", ((unsigned long long)p & 0xffff) == 0 && p[262143] == 2);
             /* Texture2D SRV of it (the boot's first texture view) into a title-memory heap: the slot
                holds the RDNA2 T# (table 45: address >> 8, 8_8_8_8 format 56, width / height - 1,
-               resource level, dst_sel XYZW, 2D type), as the console GPU reads it. An sRGB view
+               resource level, dst_sel XYZW, 2D type), as the console GPU reads it. An integer (UINT) view
                (outside the encoder) leaves zeros, a null T#. */
             static unsigned char tv[32 * 3];
             for (unsigned i = 0; i < sizeof tv; ++i)
@@ -323,9 +329,9 @@ void start(void) {
             object* theap = 0;
             if (((heap_create_fn)dev->vtable[14])(dev, th, heap_iid, (void**)&theap) == 0 && theap) {
                 unsigned srv2d[10] = {28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
-                unsigned srgb[10] = {29, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
+                unsigned integer_view[10] = {30, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0}; /* R8G8B8A8_UINT */
                 ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, srv2d, (unsigned long long)tv + 32);
-                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, srgb, (unsigned long long)tv + 64);
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, integer_view, (unsigned long long)tv + 64);
                 const unsigned long long va = (unsigned long long)p >> 8;
                 const unsigned want[8] = {(unsigned)va, (unsigned)((va >> 32) & 0xff) | (56u << 20) | (3u << 30),
                                           (255u >> 2) | (255u << 14) | (1u << 31), 0xfacu | (9u << 28), 0, 0, 0, 0};
@@ -336,8 +342,51 @@ void start(void) {
                 for (unsigned i = 0; i < 32; ++i)
                     z &= tv[64 + i] == 0, kept &= tv[i] == 0xAB;
                 pass &= ok("v20 Texture2D SRV of the committed texture: slot holds its T#", words);
-                pass &= ok("v20 sRGB SRV (not encodable): null T#; neighbour slot kept", z && kept);
+                pass &= ok("v20 integer SRV (not encodable): null T#; neighbour slot kept", z && kept);
                 ((refcount_fn)theap->vtable[2])(theap);
+            }
+            /* Views from a later mip / slice: a 64x64 RGBA8 texture with 7 mips and 4 slices. In the
+               layer's linear layout (each subresource at a 256-byte multiple) mip 2 of slice 0 is at
+               20480 and the slice stride is 22528 (computed by hand: 16384, 4096, 1024, 256, 64, 16,
+               4 bytes per mip). Such a view is the standalone texture at its first subresource;
+               an array view of part of the mip chain is refused (null T#). */
+            res_desc mt = {3, 0, 64, 64, 4, 7, 28, 1, 0, 0, 0};
+            object* mr = 0;
+            static unsigned char mv[32 * 4] __attribute__((aligned(64))); /* heap addresses are 64-byte aligned */
+            unsigned mh[8] = {0, 4, 1, 1, (unsigned)(unsigned long long)mv, (unsigned)((unsigned long long)mv >> 32), sizeof mv, 0};
+            object* mheap = 0;
+            if (((committed_fn)dev->vtable[127])(dev, props, 8, &mt, 0, 0, 0, 0, 0, resource_iid, (void**)&mr) == 0 && mr &&
+                ((heap_create_fn)dev->vtable[14])(dev, mh, heap_iid, (void**)&mheap) == 0 && mheap) {
+                const unsigned long long mp = ((gpuva_fn)mr->vtable[11])(mr);
+                for (unsigned i = 0; i < sizeof mv; ++i)
+                    mv[i] = 0xAB;
+                unsigned mip2[10] = {28, 4, 0x1688, 0, 2, 2, 0, 0, 0, 0};                   /* Texture2D, mips 2-3 */
+                unsigned slices[10] = {28, 5, 0x1688, 0, 0, 0xffffffffu, 2, 2, 0, 0};      /* 2DArray, slices 2-3 */
+                unsigned partial[10] = {28, 5, 0x1688, 0, 1, 0xffffffffu, 1, 2, 0, 0};     /* slices 1-2 from mip 1 */
+                typedef void (*srv_fn)(object*, const void*, const void*, unsigned long long);
+                ((srv_fn)dev->vtable[18])(dev, mr, mip2, (unsigned long long)mv);
+                ((srv_fn)dev->vtable[18])(dev, mr, slices, (unsigned long long)mv + 32);
+                ((srv_fn)dev->vtable[18])(dev, mr, partial, (unsigned long long)mv + 64);
+                const unsigned long long a2 = (mp + 20480) >> 8, as = (mp + 2 * 22528) >> 8;
+                const unsigned want2[8] = {(unsigned)a2, (unsigned)((a2 >> 32) & 0xff) | (56u << 20) | (3u << 30),
+                                           (15u >> 2) | (15u << 14) | (1u << 31), 0xfacu | (1u << 16) | (9u << 28), 0, 0, 0, 0};
+                const unsigned wants[8] = {(unsigned)as, (unsigned)((as >> 32) & 0xff) | (56u << 20) | (3u << 30),
+                                           (63u >> 2) | (63u << 14) | (1u << 31), 0xfacu | (6u << 16) | (13u << 28), 1, 0, 0, 0};
+                const unsigned *g2 = (const unsigned*)mv, *gs = (const unsigned*)(mv + 32);
+                int m_ok = 1, s_ok = 1, null_ok = 1;
+                for (unsigned i = 0; i < 8; ++i) {
+                    m_ok &= g2[i] == want2[i];
+                    s_ok &= gs[i] == wants[i];
+                }
+                for (unsigned i = 64; i < 96; ++i)
+                    null_ok &= mv[i] == 0;
+                pass &= ok("v20 SRV from mip 2: T# of the 16x16 texture at mip 2's offset, 2 levels", m_ok);
+                pass &= ok("v20 2DArray SRV from slice 2: T# at slice 2's offset, 2 layers, 7 levels", s_ok);
+                pass &= ok("v20 array SRV of part of the mip chain from slice 1: refused (null T#)", null_ok);
+                ((refcount_fn)mheap->vtable[2])(mheap);
+                ((refcount_fn)mr->vtable[2])(mr);
+            } else {
+                pass &= ok("v20 mipmapped array texture and heap", 0);
             }
             /* RTV of it into a CPU RTV heap the layer allocates (type 2, increment 128). */
             unsigned rh[8] = {2, 4, 0, 1, 0, 0, 0, 0};
