@@ -1759,6 +1759,11 @@ std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::st
 std::expected<void, std::string> Translator::check_interpolation() {
     auto uses = [](const Inst& in, uint16_t vgpr) {
         const uint16_t code = static_cast<uint16_t>(256 + vgpr);
+        // v_interp_mov's VSRC field selects P10 / P20 / P0 (0..2): it is no VGPR. It was read as
+        // one, so a flat read between a p1 and its p2 refused valid programs (the title's
+        // f39fabe063eda276, boot s14: p1 v2; v_interp_mov v3, p0, ...; p2 v2).
+        if (in.format == Format::vintrp && in.opcode == 2)
+            return in.dst == code;
         return in.src[0] == code || in.src[1] == code || in.src[2] == code || in.dst == code ||
                (in.format != Format::vintrp && (in.vaddr == vgpr || in.vdata == vgpr)) ||
                (in.format == Format::mimg && in.nsa_dwords != 0 &&
