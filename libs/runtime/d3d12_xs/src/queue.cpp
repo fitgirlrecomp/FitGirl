@@ -213,9 +213,10 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
             resource_dump_ppm(reinterpret_cast<const void*>(plane[0]), "frame");
         if (every != 0) {
             stats::print_summary(); // runs ended by a timeout never reach the detach summary
-            rdna_trace_dump();
+            rdna_trace_dump(plane != nullptr ? reinterpret_cast<const void*>(plane[0]) : nullptr);
         }
     }
+    note_present();
     // Show the first plane's render target (the plane description starts with the resource).
     if (entries != nullptr && count != 0 && entries[2] != 0)
         present_render_target(
