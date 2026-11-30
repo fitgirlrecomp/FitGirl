@@ -171,6 +171,26 @@ static int prefix(ctx* c, int control) {
     ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)cdst, 16384, 0);
     ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)(cdst + 4096), 16384, 1);
     if (reserved) ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)reserved, 16384, 0);
+    /* p8: a GPU-only page mapping (queue slot 31) reaches the GPU through the pool's CPU view.
+       A 4-page pool (committed memory, registered with device slot 74) and a reserved GPU range
+       with no CPU pages: slot 31 maps pool page 2 at the range, slot 62 copies into it, and the
+       data lands in pool page 2. Unmapped again (slot 31 kind 2), a second copy writes nothing. */
+    unsigned char* pool = (unsigned char*)VirtualAlloc(0, 4 * 65536, 0x3000, 4);
+    unsigned char* gva = (unsigned char*)VirtualAlloc(0, 2 * 65536, 0x2000 /* MEM_RESERVE */, 4);
+    if (!pool || !gva) return ok("p8 memory", 0);
+    for (unsigned i = 0; i < 4 * 65536 / 4; ++i) ((unsigned*)pool)[i] = 0x33333333u;
+    unsigned pool_index = 0xffffffffu;
+    const int registered = ((int (*)(object*, unsigned long long, unsigned, void*))c->dev->vtable[74])(
+                               c->dev, (unsigned long long)pool, 4, &pool_index) == 0;
+    typedef struct { unsigned kind, pool_page, pages; } page_run;
+    typedef struct { unsigned long long va; unsigned runs, pad; const page_run* run; } page_mapping;
+    typedef int (*map_fn)(object*, unsigned, const page_mapping*, unsigned long long, unsigned, unsigned);
+    const page_run map_run = {1, 2, 1}, unmap_run = {2, 0, 1};
+    const page_mapping m_map = {(unsigned long long)gva, 1, 0, &map_run}, m_unmap = {(unsigned long long)gva, 1, 0, &unmap_run};
+    const int mapped = ((map_fn)c->q->vtable[31])(c->q, 1, &m_map, (unsigned long long)pool, 4, 0) == 0;
+    ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)(gva + 0x100), 16384, 0);
+    const int unmapped = ((map_fn)c->q->vtable[31])(c->q, 1, &m_unmap, (unsigned long long)pool, 4, 0) == 0;
+    ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)(gva + 0x8000), 16384, 0);
     pass &= submit(c);
     pass &= ok("p5 slot 71 wrote the value into an imported buffer", u1[200] == 0x5eed1234u);
     pass &= ok("p5 slot 71 wrote the value into title memory that is no resource", stray[3] == 0x5eed4321u);
@@ -186,6 +206,17 @@ static int prefix(ctx* c, int control) {
     pass &= ok("p7 slot 62 copied 16 KiB of title memory on the GPU", copied);
     pass &= ok("p7 slot 62 with flags not 0 copied nothing", untouched);
     pass &= ok("p7 a reserved destination was not written (and nothing broke)", reserved != 0);
+    int through = 1, after_unmap = 1, others = 1;
+    const unsigned* page2 = (const unsigned*)(pool + 2 * 65536);
+    for (unsigned i = 0; i < 4096; ++i) {
+        through &= page2[0x100 / 4 + i] == 0xC0DE0000u + i;
+        after_unmap &= page2[0x8000 / 4 + i] == 0x33333333u;
+    }
+    for (unsigned i = 0; i < 2 * 65536 / 4; ++i) others &= ((const unsigned*)pool)[i] == 0x33333333u; /* pages 0, 1 */
+    pass &= ok("p8 pool registered (device slot 74) and the page mapped / unmapped (queue slot 31)",
+               registered && mapped && unmapped);
+    pass &= ok("p8 slot 62 into a GPU-only mapping wrote the pool page behind it", through);
+    pass &= ok("p8 after the unmap the copy wrote nothing; other pool pages untouched", after_unmap && others);
     int scan_ok = 1, totals_ok = 1, changed = 0;
     for (unsigned g = 0; g < GROUPS; ++g) {
         unsigned acc = 0;

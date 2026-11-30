@@ -262,12 +262,13 @@ HRESULT queue_wait_x(Object* self, void* fence, uint64_t value) {
 // kind 1 maps `pages` pool pages from `pool page` at VA, kind 2 (pool page 0) unmaps `pages` pages
 // at VA. A GPU page-mapping update (ASSUMED; no public reference); the VAs seen are GPU-only (not
 // the CPU views the title maps itself).
-// This layer's GPU sees title memory only through on-demand imports of CPU mappings, so it cannot
-// show these GPU-only mappings yet: they are recorded (counted), and a later GPU access to such a
-// VA finds no CPU mapping and its draw / dispatch is refused as "not importable" instead of
-// reading wrong memory. A range a live import already covers stops with a diagnostic (the import
-// would keep the old pages). Mirroring the mappings as CPU views of the pool's physical pages is
-// the missing piece.
+// This layer's GPU sees title memory only through on-demand imports of CPU mappings. The pool is
+// the title's CPU view of the same physical pages, so each mapped run is recorded as an alias of
+// pool + pool page * 64 KiB (gpu_alias_map, rt/page_alias.hpp) and unmapped runs are dropped: an
+// access to the GPU address imports and uses the alias (va_to_buffer / va_to_device /
+// va_import_guest). A range whose pool pages are not consecutive is still refused ("not
+// importable"). Shader-side raw addresses (the VA table) do not see aliases yet. A range a live
+// import already covers stops with a diagnostic (the import would keep the old pages).
 struct PageRun {
     uint32_t kind, pool_page, pages;
 };
@@ -285,7 +286,7 @@ HRESULT queue_update_page_mappings(Object* self, uint32_t count, const PageMappi
     static constinit uint64_t calls = 0;
     if (count != 0 && entries == nullptr)
         rt::stub("d3d12_xs.dll", "ID3D12CommandQueue slot 31 (null entries)", caller, count, 0, pool, a);
-    uint64_t mapped = 0, unmapped = 0;
+    uint64_t mapped = 0, unmapped = 0, unaliased = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const PageMapping& e = entries[i];
         if (e.runs == 0 || e.run == nullptr)
@@ -302,7 +303,14 @@ HRESULT queue_update_page_mappings(Object* self, uint32_t count, const PageMappi
                 rt::stub("d3d12_xs.dll",
                          "ID3D12CommandQueue slot 31 (remaps pages a GPU import still holds)",
                          caller, va, bytes, run.kind, run.pool_page);
-            (run.kind == 1 ? mapped : unmapped) += run.pages;
+            if (run.kind == 1) {
+                if (!gpu_alias_map(pool, run.pool_page, va, run.pages))
+                    ++unaliased;
+                mapped += run.pages;
+            } else {
+                gpu_alias_unmap(va, run.pages);
+                unmapped += run.pages;
+            }
             va += bytes;
         }
     }
@@ -321,8 +329,15 @@ HRESULT queue_update_page_mappings(Object* self, uint32_t count, const PageMappi
             .kv("a", a)
             .kv("b", b)
             .kv("caller", reinterpret_cast<uint64_t>(caller))
-            .str(" (recorded; GPU-only mappings are not visible to this layer's GPU yet)")
+            .kv("runs_not_aliased", unaliased)
+            .str(" (aliased to the pool's CPU view)")
             .emit();
+    if (unaliased != 0) {
+        static constinit uint64_t failed = 0;
+        if (rt::should_log(rt::bump(&failed), 16))
+            Line().str("d3d12_xs.dll: GPU page mapping runs NOT aliased (pool not registered, pages outside it, or "
+                       "the alias table full)").kv("runs", unaliased).kv("pool", pool).emit();
+    }
     (void)self;
     return kOk;
 }

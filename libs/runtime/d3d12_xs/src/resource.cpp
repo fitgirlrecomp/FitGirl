@@ -19,6 +19,7 @@
 //   11 GetGPUVirtualAddress -> the address
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
+#include <rt/page_alias.hpp>
 #include <rt/va_table.hpp>
 
 #include "objects.hpp"
@@ -761,7 +762,7 @@ bool resource_vk_buffer(void* resource, VkBuffer* buffer, uint64_t* offset) {
     return true;
 }
 
-bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* ownership) {
+bool va_to_device_direct(uint64_t va, uint64_t bytes, uint64_t* device, Recording* ownership) {
     if (!bytes || va > UINT64_MAX - bytes)
         return false;
     import_lock();
@@ -777,8 +778,8 @@ bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* owne
     return ok;
 }
 
-bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset,
-                  Recording* ownership) {
+bool va_to_buffer_direct(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset,
+                         Recording* ownership) {
     if (!bytes || va > UINT64_MAX - bytes)
         return false;
     import_lock();
@@ -794,6 +795,21 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
         }
     import_unlock();
     return ok;
+}
+
+// The allocation that holds [va, va + bytes), or the one that holds its CPU alias when the
+// address is a GPU-only page mapping (gpu_alias_resolve).
+bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* ownership) {
+    uint64_t cpu = 0;
+    return va_to_device_direct(va, bytes, device, ownership) ||
+           (gpu_alias_resolve(va, bytes, &cpu) && va_to_device_direct(cpu, bytes, device, ownership));
+}
+
+bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset,
+                  Recording* ownership) {
+    uint64_t cpu = 0;
+    return va_to_buffer_direct(va, bytes, buffer, offset, ownership) ||
+           (gpu_alias_resolve(va, bytes, &cpu) && va_to_buffer_direct(cpu, bytes, buffer, offset, ownership));
 }
 
 bool acquire_buffer_range(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Object** owner) {
@@ -1545,6 +1561,40 @@ HRESULT register_memory_pool(uint64_t address, uint32_t pages, void* out, void* 
     return kOk;
 }
 
+// GPU-only page mappings (queue slot 31: runs of pool pages mapped at GPU addresses without a CPU
+// mapping) as CPU aliases: the pool registered with slot 74 is the title's CPU view of the same
+// physical pages (XMemMapPhysicalPages of all 0x185c0 pages at the pool address, right before
+// slot 74: boot t2-pages), so pool page p is at pool + p * 64 KiB. The table follows the updates
+// as the title makes them (on the CPU timeline; their GPU-queue ordering is not modelled,
+// ASSUMED harmless while the title maps before it records the work that reads the pages).
+constinit rt::PageAliasTable<19> g_gpu_alias{};
+constinit void* g_alias_lock = nullptr;
+
+bool gpu_alias_map(uint64_t pool, uint64_t pool_page, uint64_t va, uint64_t pages) {
+    const uint32_t count = __atomic_load_n(&g_pool_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count && i < kMaxPools; ++i)
+        if (g_pools[i].address == pool && pool_page <= g_pools[i].pages && pages <= g_pools[i].pages - pool_page) {
+            AcquireSRWLockExclusive(&g_alias_lock);
+            const bool ok = g_gpu_alias.map(va, pool + (pool_page << 16), pages);
+            ReleaseSRWLockExclusive(&g_alias_lock);
+            return ok;
+        }
+    return false;
+}
+
+void gpu_alias_unmap(uint64_t va, uint64_t pages) {
+    AcquireSRWLockExclusive(&g_alias_lock);
+    g_gpu_alias.unmap(va, pages);
+    ReleaseSRWLockExclusive(&g_alias_lock);
+}
+
+bool gpu_alias_resolve(uint64_t va, uint64_t bytes, uint64_t* cpu) {
+    AcquireSRWLockExclusive(&g_alias_lock);
+    const bool ok = g_gpu_alias.size() != 0 && g_gpu_alias.resolve(va, bytes, cpu);
+    ReleaseSRWLockExclusive(&g_alias_lock);
+    return ok;
+}
+
 } // namespace d3d
 
 // ---- On-demand imports of title memory and the descriptor arena ------------------------------------
@@ -1576,9 +1626,12 @@ bool va_import_guest(uint64_t va, uint64_t bytes, Recording* recording) {
     uint64_t device = 0;
     if (va_to_device(va, bytes, &device, recording)) // covered already: just retain it
         return true;
+    // A GPU-only page mapping has no CPU pages of its own: its alias in the pool's view is imported.
+    uint64_t alias = 0;
+    const bool aliased = gpu_alias_resolve(va, bytes, &alias);
     Resource pseudo{};
     pseudo.header.magic = rt::com::kObjectMagic;
-    pseudo.address = va;
+    pseudo.address = aliased ? alias : va;
     pseudo.desc.dimension = 1;
     pseudo.desc.width = bytes;
     import_lock();
@@ -1595,7 +1648,7 @@ bool va_import_guest(uint64_t va, uint64_t bytes, Recording* recording) {
         allocation_release(a);
     static constinit uint64_t imports = 0;
     if (rt::should_log(rt::bump(&imports), 16))
-        Line().str("d3d12_xs.dll: on-demand guest import (held by the recording)").kv("va", va).kv("bytes", bytes).kv("held", held ? 1u : 0u).emit();
+        Line().str("d3d12_xs.dll: on-demand guest import (held by the recording)").kv("va", va).kv("bytes", bytes).kv("alias", aliased ? alias : 0).kv("held", held ? 1u : 0u).emit();
     return held && va_to_device(va, bytes, &device, recording);
 }
 
