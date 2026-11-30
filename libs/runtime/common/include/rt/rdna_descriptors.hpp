@@ -223,7 +223,7 @@ inline bool encode_texture_srv(const TextureSrv& v, uint32_t* t) {
 // A view of a 2D texture that starts past mip 0 or slice 0 (MostDetailedMip / FirstArraySlice),
 // encoded as a standalone texture whose mip 0 / layer 0 is the view's first subresource: the
 // decoder takes BASE_LEVEL / BASE_ARRAY 0 only. Exact in the layer's linear layout
-// (rt/texture_layout.hpp), where every subresource starts at a 512-byte multiple from the
+// (rt/texture_layout.hpp), where every subresource starts at a 256-byte multiple from the
 // resource base and its size depends on its own extent only, so a texture of the rebased size
 // lays out the view's subresources at the same relative offsets, when the view is one slice
 // (any mip range) or covers every mip of each of its slices; otherwise (an array view of part of

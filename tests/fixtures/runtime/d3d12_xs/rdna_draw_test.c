@@ -765,7 +765,7 @@ void start(void) {
     }
 
     /* Mipmaps. A mipmapped texture in the layer's linear layout (each level starts at the next
-     * multiple of 512 bytes, rows packed): every level a solid color, so the output names the
+     * multiple of 256 bytes, rows packed): every level a solid color, so the output names the
      * level that was sampled. 64x64 over a 16x16 rectangle: 4 texels per pixel, level 2. */
     {
         const unsigned level_color[7] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xff00ffffu,
@@ -776,7 +776,7 @@ void start(void) {
         unsigned at = 0;
         for (unsigned level = 0; level < 7; ++level) {
             const unsigned side = 64u >> level;
-            at = (at + 511) & ~511u;
+            at = (at + 255) & ~255u;
             for (unsigned k = 0; k < side * side; ++k)
                 ((unsigned*)(base + at))[k] = level_color[level];
             at += side * side * 4;
@@ -812,7 +812,7 @@ void start(void) {
     }
 
     /* 2D array textures. Three 4x4 layers, each a solid color, in the layer's linear layout
-     * (subresource layer * levels + level, each at the next multiple of 512 bytes); the T# is type
+     * (subresource layer * levels + level, each at the next multiple of 256 bytes); the T# is type
      * 13 with DEPTH = last layer. The slice comes from the constant buffer (offset 0x30): the
      * expected layer is clamp(round(slice), 0, 2), computed here, not by the translator. */
     {
@@ -822,7 +822,7 @@ void start(void) {
         if (!layers) finish(0, 0);
         for (unsigned k = 0; k < 3; ++k)
             for (unsigned i = 0; i < 16; ++i)
-                ((unsigned*)(layers + 512 * k))[i] = layer_color[k];
+                ((unsigned*)(layers + 256 * k))[i] = layer_color[k];
         d[5] = (unsigned long long)rdna_arr_ps;
         d[6] = sizeof rdna_arr_ps;
         object *isa_a = 0, *arr = 0;

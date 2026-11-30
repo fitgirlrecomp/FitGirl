@@ -426,7 +426,7 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
         !va_to_buffer(out.view.address, bytes, &buffer, &offset, l->ownership) || (offset & 3) != 0)
         return "texel memory is not importable";
     // A buffer-to-image copy starts at a multiple of the element (texel or BC block) size; the
-    // layout's subresources are 512-byte multiples from the base.
+    // layout's subresources are 256-byte multiples from the base.
     if (out.view.texel_bytes == 0 || offset % out.view.texel_bytes != 0)
         return "texel memory is not aligned to the format's element size";
     out.buffer = reinterpret_cast<uint64_t>(buffer);
