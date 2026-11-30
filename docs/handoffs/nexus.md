@@ -15,6 +15,7 @@ detached worktree /home/raineri/fitgirl-work/nexus-int; DLL sets under out/dllse
 | Atlas v1 (nexus 9830c75) | sizing fix only | int3 0x144ffd879 at 37 s: ttdb_graphics record 381, mip 1 read inside mip 0 (tile order) |
 | t1-tiling (5c77749) | + tile order | no int3; 630 texture reads refused (option bit 21); exit 86 at 42 s: stub d3d12_xs console-command-list slot 62 |
 | t2-pages (c8a426c) | + physical-page destinations | zlib page reads delivered; 126 reads with codecs 1/5/7 refused; same slot-62 stub, exit 86 at 42 s |
+| t3-b78 (caa9f30 + vulkan b78d32c) | + oracle 3D request model; Vulkan's layout sizing | oracle 87993/87993, 0 stops (control without b78d32c: record 901 stops); boot: same slot-62 stub at 37.5 s, 126 reads refused (6/100/20 for codecs 1/5/7) |
 
 1. **GetResourceTiling tile order (5c77749, cross-owner: rt/texture_tiling.hpp is vulkan+nexus).**
    The title builds its level table from the start tiles (exe+0x1403441f0, packed mips at tile 0)
@@ -25,8 +26,10 @@ detached worktree /home/raineri/fitgirl-work/nexus-int; DLL sets under out/dllse
    heap) >> 16] (exe+0x144ffd8c0), page offset = address & 0xffff; entries are xmem page numbers
    (exe+0x1455aa6a0). New xmem host export XMemHostWritePhysicalPages; fixture
    wine_xcrdapi_physical_pages + control.
-3. **Open, Nexus:** pack codecs 1, 5, 7 (options 0x200002 / 0x20000a / 0x20000e; chunks with
-   compression 1/5/7, not zlib): 126 reads refused in t2. Format not identified yet.
+3. **Pack codecs (RAI-16, Helios identifies the decoder; Nexus wires it into xcrdapi):** the chunk
+   compression value equals the texture's BC format (1 BC1, 3 BC3, 4 BC4, 5 BC5, 6 BC6H, 7 BC7; 8 zlib
+   for all) over all 1,014,499 chunks of the 46 packs: a per-format block codec (BCPack-like:
+   hypothesis). 126 reads refused in t2/t3 (not 159: "request failed" lines duplicate 33).
 4. **Open, Vulkan:** console command-list slot 62 (vtable offset 0x1f0), called at exe+0x140979699
    as (list, dst = CPU pointer, src = 0x144ecc8f0(resource) = its GPU address 0xba6be0000, bytes
    0x4000, 0): a GPU-to-CPU copy shape. The stub exits 86 (that is our stub exit code, not the
