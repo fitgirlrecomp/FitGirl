@@ -94,6 +94,10 @@ struct Presenter {
     uint32_t image_count = 0;
     VkImage images[16]{};
     uint64_t swapchains_created = 0;
+    // Rebuild-storm guard (see note_suboptimal / note_out_of_date).
+    uint32_t suboptimal_rebuilds = 0;  // consecutive SUBOPTIMAL rebuilds at `extent`
+    uint32_t out_of_date_rebuilds = 0; // consecutive OUT_OF_DATE with no present in between
+    uint32_t out_of_date_skip = 0;     // presents still skipped before the next rebuild
     // Frames.
     VkCommandPool pool{};
     Slot slots[kSlots];
@@ -120,6 +124,58 @@ uint32_t memory_type(const vkb::Backend& b, uint32_t bits, VkMemoryPropertyFlags
 bool env_is_one(const char* name) {
     char v[4] = {};
     return GetEnvironmentVariableA(name, v, sizeof v) == 1 && v[0] == '1';
+}
+
+// Fault injection for the storm-guard fixtures: D3D12XS_PRESENT_INJECT=s reports every present as
+// SUBOPTIMAL, =o every acquire as OUT_OF_DATE (without calling it, so nothing is acquired).
+// D3D12XS_PRESENT_NO_STORM_GUARD=1 disables the guard (the fixtures' negative control).
+char present_injection() {
+    char v[4] = {};
+    return GetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", v, sizeof v) == 1 ? v[0] : 0;
+}
+
+// A surface that keeps reporting SUBOPTIMAL / OUT_OF_DATE at an unchanged extent would otherwise
+// rebuild the swapchain (retiring every slot first) on every present. SUBOPTIMAL images are still
+// shown, so after kSuboptimalRebuilds consecutive rebuilds at one extent the swapchain is kept
+// until the extent changes or a present succeeds. OUT_OF_DATE ones are not, so after
+// kOutOfDateRebuilds consecutive rebuilds that never presented, presents are skipped (fast) for an
+// exponentially growing count (2, 4, .. 64) before the next attempt. A successful present resets
+// both.
+constexpr uint32_t kSuboptimalRebuilds = 2, kOutOfDateRebuilds = 3;
+
+void note_suboptimal(Presenter& p) {
+    if (p.suboptimal_rebuilds >= kSuboptimalRebuilds &&
+        !env_is_one("D3D12XS_PRESENT_NO_STORM_GUARD")) {
+        if (p.suboptimal_rebuilds++ == kSuboptimalRebuilds)
+            rt::Line()
+                .str(
+                    "d3d12_xs.dll: presentation keeps a SUBOPTIMAL swapchain (rebuild storm guard)")
+                .kv("width", p.extent.width)
+                .kv("height", p.extent.height)
+                .kv("swapchains_created", p.swapchains_created)
+                .emit();
+        return;
+    }
+    ++p.suboptimal_rebuilds;
+    p.stale = true;
+}
+
+void note_out_of_date(Presenter& p) {
+    p.stale = true;
+    if (++p.out_of_date_rebuilds < kOutOfDateRebuilds ||
+        env_is_one("D3D12XS_PRESENT_NO_STORM_GUARD"))
+        return;
+    const uint32_t shift = p.out_of_date_rebuilds - kOutOfDateRebuilds + 1;
+    p.out_of_date_skip = 1u << (shift < 6 ? shift : 6);
+    static constinit uint64_t logged = 0;
+    if (rt::should_log(rt::bump(&logged), 8))
+        rt::Line()
+            .str("d3d12_xs.dll: presentation OUT_OF_DATE persists; presents skipped (rebuild storm "
+                 "guard)")
+            .kv("consecutive", p.out_of_date_rebuilds)
+            .kv("skip", p.out_of_date_skip)
+            .kv("swapchains_created", p.swapchains_created)
+            .emit();
 }
 
 void release_object(Object* o) {
@@ -265,6 +321,7 @@ void drop_surface(Presenter& p) {
         p.destroy_surface(vkb::get().instance, p.surface, nullptr);
     p.surface = VK_NULL_HANDLE;
     p.window = nullptr;
+    p.suboptimal_rebuilds = p.out_of_date_rebuilds = p.out_of_date_skip = 0;
 }
 
 // A surface for `window` and a swapchain matching its current extent.
@@ -354,6 +411,8 @@ VkResult ensure_swapchain(Presenter& p, void* window, uint32_t width, uint32_t h
     TRY(p.swapchain_images(b.device, p.swapchain, &count, p.images));
     p.image_count = count;
     p.format = chosen;
+    if (extent.width != p.extent.width || extent.height != p.extent.height)
+        p.suboptimal_rebuilds = 0;
     p.extent = extent;
     ++p.swapchains_created;
     rt::Line()
@@ -439,6 +498,11 @@ VkResult present_locked(Presenter& p, void* window, const PresentSource& src, ui
     p.format_properties(b.physical, src.format, &sp);
     if (!presentable_format(src.format) || !(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (p.out_of_date_skip > 0 && p.window == window) { // storm guard backoff
+        --p.out_of_date_skip;
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    const char inject = present_injection();
     const uint64_t frame = ++p.frames;
     const bool sync = src.image == VK_NULL_HANDLE || frame <= 3 || env_is_one("D3D12XS_PRESENT_SYNC");
     VkBuffer source{};
@@ -473,9 +537,13 @@ VkResult present_locked(Presenter& p, void* window, const PresentSource& src, ui
         g_present_stage = "acquire";
         // Bounded: FIFO with minImageCount + 1 images blocks at most about a refresh; a longer wait
         // means the window is not being composited (the present is skipped, not the title).
-        acquired = p.acquire(b.device, p.swapchain, 1000000000ull, s.acquired, VK_NULL_HANDLE, &index);
+        acquired = inject == 'o' ? VK_ERROR_OUT_OF_DATE_KHR
+                                 : p.acquire(b.device, p.swapchain, 1000000000ull, s.acquired,
+                                             VK_NULL_HANDLE, &index);
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
-            p.stale = true;
+            note_out_of_date(p);
+            if (p.out_of_date_skip > 0)
+                break;
             continue;
         }
         if (acquired == VK_ERROR_SURFACE_LOST_KHR) {
@@ -484,9 +552,8 @@ VkResult present_locked(Presenter& p, void* window, const PresentSource& src, ui
         }
         break;
     }
-    if (acquired == VK_SUBOPTIMAL_KHR)
-        p.stale = true; // presented now, rebuilt next time
-    else if (acquired != VK_SUCCESS)
+    // SUBOPTIMAL: presented now, rebuilt next time (note_suboptimal, after the present).
+    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR)
         return acquired == VK_TIMEOUT || acquired == VK_NOT_READY ? VK_TIMEOUT : acquired;
     VkImage target = p.images[index];
 
@@ -631,6 +698,8 @@ VkResult present_locked(Presenter& p, void* window, const PresentSource& src, ui
     if (submitted && recorded == VK_SUCCESS) {
         g_present_stage = "queue present";
         result = p.queue_present(b.queue, &show);
+        if (inject == 's' && result == VK_SUCCESS)
+            result = VK_SUBOPTIMAL_KHR;
         // These engine errors still enqueue the semaphore wait and the maintenance fence.
         s.present_pending = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
                             result == VK_ERROR_OUT_OF_DATE_KHR ||
@@ -651,8 +720,16 @@ VkResult present_locked(Presenter& p, void* window, const PresentSource& src, ui
         s.frame = frame;
         p.next = (p.next + 1) % kSlots;
     }
-    if (result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR)
-        p.stale = true;
+    if (submitted && recorded == VK_SUCCESS) {
+        if (result == VK_ERROR_OUT_OF_DATE_KHR)
+            note_out_of_date(p);
+        else if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
+            p.out_of_date_rebuilds = 0; // shown
+        if (result == VK_SUBOPTIMAL_KHR || acquired == VK_SUBOPTIMAL_KHR)
+            note_suboptimal(p);
+        else if (result == VK_SUCCESS)
+            p.suboptimal_rebuilds = 0;
+    }
     if (result == VK_ERROR_SURFACE_LOST_KHR)
         drop_surface(p);
     if (recorded != VK_SUCCESS)

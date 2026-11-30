@@ -14,5 +14,15 @@ rendered geometry presents with verified swapchain pixel observed=1 expected=1 o
 60 presents into one window reuse its swapchain observed=1 expected=1 ok
 resized window presents the frame observed=1 expected=1 ok
 resized window rebuilds the swapchain once observed=1 expected=1 ok
+minimized window: presents are refused without waiting (<250 ms each) observed=1 expected=1 ok
+minimized window keeps its swapchain observed=1 expected=1 ok
+restored window presents the frame with at most one rebuild observed=1 expected=1 ok
+drag resize: each new extent presents and rebuilds once, none at a constant one observed=1 expected=1 ok
+control: injected SUBOPTIMAL without the guard rebuilds on every present observed=1 expected=1 ok
+persistent SUBOPTIMAL: every frame shown, at most 2 rebuilds in 20 presents observed=1 expected=1 ok
+control: injected OUT_OF_DATE without the guard rebuilds on every present observed=1 expected=1 ok
+OUT_OF_DATE cleared: the next present shows the frame observed=1 expected=1 ok
+persistent OUT_OF_DATE: presents refused, at most 8 rebuilds in 40 presents observed=1 expected=1 ok
+after the guard's backoff (at most 64 presents) the frame is shown again observed=1 expected=1 ok
 a new window gets its own swapchain and shows the frame observed=1 expected=1 ok
 result PASS
