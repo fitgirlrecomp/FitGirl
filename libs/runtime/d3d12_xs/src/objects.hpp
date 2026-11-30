@@ -63,6 +63,7 @@ struct CommandList {
     // refused.
     const struct RootLayout* compute_root;
     const void* compute_pso;
+    const void* compute_isa; // an ISA compute pipeline bound with SetPipelineState (not runnable yet)
     VkPipeline compute_pipeline;
     uint64_t root_valid; // bit per root parameter
     alignas(8) uint8_t push[256];
@@ -436,6 +437,7 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
 // The compute VkPipeline (null when it cannot run) and root layout of one of our compute
 // pipeline objects; false for anything else (pipeline.cpp).
 bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);
+uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k); // diagnostics; 0: not ISA
 
 // Console device slots 67 (compute) and 57 (graphics) (pipeline.cpp).
 HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void* caller,

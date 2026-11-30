@@ -7,6 +7,11 @@
 // CORPUS_DIR holds isa-code-<hash>.bin; MANIFEST_LOG has the runtime's "isa-manifest gfx" lines,
 // which pair the code hashes of each pipeline (pixel stage first, then vertex). Output: aggregate
 // counts and failure messages with offsets removed. Nothing is written.
+//
+// Compute programs ("isa-manifest cs" lines, which also name the register blob isa-a-<hash>.bin)
+// are translated with the options d3d12_xs derives from that blob (user SGPRs, workgroup id
+// SGPRs, local id VGPRs, workgroup size; wave64). --program HASH prints one compute program's
+// interface (user SGPRs read, push words, textures) or its failure.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +26,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "../../libs/shader/include/shader/rdna_compute_regs.hpp"
 #include "../../libs/shader/src/rdna/decode.hpp"
 #include "../../libs/shader/src/rdna/translate.hpp"
 
@@ -63,11 +69,14 @@ int main(int argc, char** argv) {
     }
     bool validate = false;
     size_t top = 12;
+    std::string only;
     for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--validate")
             validate = true;
         else if (std::string(argv[i]) == "--top" && i + 1 < argc)
             top = static_cast<size_t>(std::atoi(argv[++i]));
+        else if (std::string(argv[i]) == "--program" && i + 1 < argc)
+            only = argv[++i];
     }
     std::ifstream log(argv[2]);
     if (!log) {
@@ -75,9 +84,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::set<std::string> pixel, vertex;
-    const std::regex code(" code=0x([0-9a-f]{16})");
+    std::map<std::string, std::string> compute; // code hash -> register blob hash
+    const std::regex code(" code=0x([0-9a-f]{16})"), blob_a(" a=0x([0-9a-f]{16})");
     std::string line;
     while (std::getline(log, line)) {
+        std::smatch m;
+        if (line.find("isa-manifest cs") != std::string::npos && std::regex_search(line, m, code)) {
+            const std::string c = m[1];
+            if (std::regex_search(line, m, blob_a))
+                compute[c] = m[1];
+            continue;
+        }
         if (line.find("isa-manifest gfx") == std::string::npos)
             continue;
         std::vector<std::string> codes;
@@ -129,8 +146,85 @@ int main(int argc, char** argv) {
                 ++t.valid;
         }
     }
-    for (int stage = 0; stage < 2; ++stage) {
-        const Totals& t = totals[stage];
+    // Compute.
+    Totals ct;
+    for (const auto& [hash, a] : compute) {
+        if (!only.empty() && hash != only)
+            continue;
+        auto read = [&](const std::string& name) {
+            std::ifstream f(fs::path(argv[1]) / name, std::ios::binary);
+            return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
+        };
+        const std::vector<char> b = read("isa-code-" + hash + ".bin"), ab = read("isa-a-" + a + ".bin");
+        if (b.empty())
+            continue;
+        ++ct.programs;
+        xsh_rdna_compute_regs regs{};
+        if (!xsh_rdna_decode_compute_regs(ab.data(), ab.size(), &regs)) {
+            ++ct.failures["register blob not of the observed layout"];
+            continue;
+        }
+        std::vector<uint32_t> w(b.size() / 4);
+        std::memcpy(w.data(), b.data(), w.size() * 4);
+        auto program = decode(w);
+        if (!program) {
+            ++ct.failures["decode: " + normalize(program.error().message)];
+            continue;
+        }
+        for (size_t i = 0; i < program->size(); ++i)
+            if ((*program)[i].name && std::strcmp((*program)[i].name, "s_code_end") == 0) {
+                program->resize(i);
+                break;
+            }
+        ComputeOptions o; // as d3d12_xs isa compute pipelines
+        o.stage = Stage::compute;
+        o.wave_size = 64;
+        o.user_sgprs = regs.user_sgprs;
+        for (int i = 0; i < 3; ++i) {
+            o.tgid_sgpr[i] = regs.tgid_sgpr[i];
+            o.local_size[i] = regs.threads[i];
+        }
+        o.local_id_vgprs = regs.local_id_vgprs;
+        o.va_table_spec_id = 100;
+        const uint32_t threads = regs.threads[0] * regs.threads[1] * regs.threads[2];
+        if (threads % 64 != 0 || regs.tg_size_sgpr >= 0 || regs.scratch) {
+            ++ct.failures[threads % 64 != 0 ? "workgroup not a multiple of 64 threads"
+                          : regs.scratch     ? "scratch enabled"
+                                             : "thread-group size SGPR enabled"];
+            continue;
+        }
+        auto r = translate_stage(*program, o);
+        if (!r) {
+            ++ct.failures[normalize(r.error())];
+            if (!only.empty())
+                std::printf("cs %s: %s\n", hash.c_str(), r.error().c_str());
+            continue;
+        }
+        ++ct.translated;
+        ++ct.textures[r->io.textures.size()];
+        if (validate && spirv_valid(r->spirv))
+            ++ct.valid;
+        if (!only.empty())
+            std::printf("cs %s: threads %u %u %u user_sgprs %u tgid %d %d %d local_vgprs %u "
+                        "user_sgpr_reads 0x%x push_words %u textures %zu words %zu\n",
+                        hash.c_str(), regs.threads[0], regs.threads[1], regs.threads[2],
+                        regs.user_sgprs, regs.tgid_sgpr[0], regs.tgid_sgpr[1], regs.tgid_sgpr[2],
+                        regs.local_id_vgprs, r->io.user_sgpr_reads, r->io.push_words,
+                        r->io.textures.size(), r->spirv.size());
+    }
+    for (int stage = 0; stage < 3; ++stage) {
+        const Totals& t = stage == 2 ? ct : totals[stage];
+        if (stage == 2)
+            std::printf("compute: %u programs, %u translated", t.programs, t.translated), std::printf(validate ? ", %u pass spirv-val\n" : "\n", t.valid);
+        if (stage == 2) {
+            std::vector<std::pair<unsigned, std::string>> order;
+            for (const auto& [m, c] : t.failures)
+                order.emplace_back(c, m);
+            std::sort(order.rbegin(), order.rend());
+            for (size_t i = 0; i < order.size() && i < top; ++i)
+                std::printf("  %5u  %s\n", order[i].first, order[i].second.c_str());
+            continue;
+        }
         std::printf("%s: %u programs, %u translated", stage == 0 ? "pixel" : "vertex", t.programs, t.translated);
         if (validate)
             std::printf(", %u pass spirv-val", t.valid);

@@ -140,7 +140,7 @@ TEST_CASE("rdna interp: wave64 masks, saveexec_b64, readlane from the upper half
 }
 
 TEST_CASE("rdna interp: unsupported instructions stop with their name") {
-    auto p = program("v_rsq_f32 v1, v0\ns_endpgm\n");
+    auto p = program("s_mul_hi_u32 s0, s1, s2\ns_endpgm\n");
     if (!p) {
         MESSAGE("llvm-mc-19 not available: skipped");
         return;
@@ -149,7 +149,7 @@ TEST_CASE("rdna interp: unsupported instructions stop with their name") {
     Wave w = fresh();
     auto r = run(*p, w, buf.memory());
     REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().message.find("v_rsq_f32") != std::string::npos);
+    CHECK(r.error().message.find("s_mul_hi_u32") != std::string::npos);
 }
 
 #include <filesystem>
@@ -185,12 +185,12 @@ TEST_CASE("rdna translate: the shared program translates to valid SPIR-V (spirv-
 }
 
 TEST_CASE("rdna translate: unsupported instructions fail translation with their name") {
-    auto p = program("v_rsq_f32 v1, v0\ns_endpgm\n");
+    auto p = program("s_mul_hi_u32 s0, s1, s2\ns_endpgm\n");
     if (!p)
         return;
     auto spv = translate_compute(*p, ComputeOptions{});
     REQUIRE_FALSE(spv.has_value());
-    CHECK(spv.error().find("v_rsq_f32") != std::string::npos);
+    CHECK(spv.error().find("s_mul_hi_u32") != std::string::npos);
 }
 
 TEST_CASE(

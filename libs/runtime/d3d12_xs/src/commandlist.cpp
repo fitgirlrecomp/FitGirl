@@ -562,6 +562,7 @@ void list_set_pipeline_state(CommandList* l, const void* pso) {
     const bool known = compute_pipeline_info(pso, &p, &root);
     l->compute_pso = known ? pso : nullptr;
     l->compute_pipeline = known ? p : VK_NULL_HANDLE;
+    l->compute_isa = !known && isa_pipeline_code_hash(pso, 0) != 0 ? pso : nullptr;
     if (known)
         recording_hold(l->ownership, pso);
 }
@@ -675,6 +676,8 @@ void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
             .kv("y", y)
             .kv("z", z)
             .kv("root_valid", l->root_valid)
+            .kv("pso", reinterpret_cast<uint64_t>(l->compute_pso))
+            .kv("isa_code", isa_pipeline_code_hash(l->compute_isa, 0))
             .str(refuse != nullptr ? " REFUSED: " : "")
             .str(refuse != nullptr ? refuse : "")
             .emit();
