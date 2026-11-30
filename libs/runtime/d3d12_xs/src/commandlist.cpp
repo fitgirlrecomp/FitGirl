@@ -28,6 +28,9 @@ extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+__declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+__declspec(dllimport) void AcquireSRWLockExclusive(void*);
+__declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 }
 
 namespace d3d {
@@ -649,15 +652,214 @@ void list_set_compute_root_uav(CommandList* l, uint32_t index, uint64_t va) {
     set_root_descriptor(l, index, va, 4, "SetComputeRootUnorderedAccessView");
 }
 
+// ---- RDNA2 compute at Dispatch (Helios, RAI-14) ---------------------------------------------
+//
+// With D3D12XS_RDNA_COMPUTE=1 (off by default), a Dispatch with an ISA compute pipeline (slot 67)
+// bound runs its translated stage (pipeline.cpp isa_compute_prepare: VkPipeline with the user
+// SGPRs as push words 0..31 and guest addresses through the VA table). The title's ABI, as the
+// dispatched programs show it (boot t5-setup: 311b9e5f 1558 of 1560 dispatches, 69d96b2f,
+// 653c7925; all translate): RSRC2 gives 6 user SGPRs, the code reads only s5, as a 32-bit
+// pointer to a table of descriptors (s_mov_b32 s10, s5; s_mov_b32 s11, 0; s_load_dwordx8 /
+// _dwordx4 at 0x00, 0x20, 0x40, 0x60), and the stage's metadata lists exactly those entries
+// (IsaTableRecord). The table is a descriptor table: GPU descriptor handles are title addresses
+// of AMD descriptors (descriptor_heap.cpp). HYPOTHESIS (checked at every Dispatch, refused when
+// it does not hold): the one user SGPR the program reads before writing it receives the low 32
+// bits of the one descriptor-table root argument set, and every table entry the metadata lists
+// is then a descriptor this path can give the GPU (a V#, a linear T# the translator addresses,
+// or a null descriptor the heap's canonical entry says is null). Programs reading other user
+// SGPRs (root constants, a second table) are refused: their mapping is not established.
+// Guest memory a dispatch reaches (the table, each V#'s range, each T#'s level 0) is imported
+// for the recording (held until it retires). Refusals are counted per reason and logged.
+bool rdna_compute_enabled() {
+    static constinit int on = 0; // 0 unknown, 1 off, 2 on
+    if (on == 0) {
+        char v[4] = {};
+        on = GetEnvironmentVariableA("D3D12XS_RDNA_COMPUTE", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+    }
+    return on == 2;
+}
+
+struct DispatchRefusal {
+    const char* why; // a string literal, compared by address
+    uint64_t count;
+};
+constinit DispatchRefusal g_dispatch_refusals[48] = {};
+constinit void* g_dispatch_refusals_lock = nullptr;
+void rdna_dispatch_refused(const char* why, uint64_t code, uint64_t a = 0, uint64_t b = 0) {
+    AcquireSRWLockExclusive(&g_dispatch_refusals_lock);
+    uint64_t count = 0;
+    for (DispatchRefusal& r : g_dispatch_refusals)
+        if (r.why == why || r.why == nullptr) {
+            r.why = why;
+            count = ++r.count;
+            break;
+        }
+    ReleaseSRWLockExclusive(&g_dispatch_refusals_lock);
+    if (count == 0 || rt::should_log(count, 16))
+        Line().str("d3d12_xs.dll: RDNA dispatch refused: ").str(why).kv("reason_count", count)
+            .kv("code", code).kv("a", a).kv("b", b).emit();
+}
+
+// Linear-image formats the translator's image_load / image_store address (translate.cpp
+// emit_image): bytes per texel, 0 for any other format.
+uint32_t emulated_texel_bytes(uint32_t format) {
+    return format == 1 ? 1 : format == 20 || format == 22 || format == 56 ? 4 : format == 77 ? 16 : 0;
+}
+
+// Checks one table entry and imports the guest memory it describes. Null when it is usable.
+const char* rdna_table_entry(CommandList* l, const IsaTableRecord& rec, uint64_t at, const uint32_t* w) {
+    bool zero = true;
+    for (uint32_t k = 0; k < rec.dwords; ++k)
+        zero &= w[k] == 0;
+    if (zero) {
+        // Null only when the heap says so: a view of a resource whose bytes stayed zero (an
+        // encoder gap) would otherwise read 0 and drop stores silently.
+        CanonicalDescriptor c{};
+        const bool known = heap_snapshot(l->descriptor_heaps[0], at, &c);
+        if (known && (c.kind == DescriptorKind::null_srv || c.kind == DescriptorKind::null_uav))
+            return nullptr;
+        return rec.kind == 0x303 ? "a UAV the program uses has zero descriptor bytes (view not encoded or not a null view)"
+                                 : "an SRV / CBV the program uses has zero descriptor bytes (view not encoded or not a null view)";
+    }
+    if (rec.dwords == 4) { // V#: base 48 bits, stride, records (bytes when the stride is 0)
+        const uint64_t base = w[0] | (uint64_t{w[1] & 0xffff} << 32);
+        const uint64_t stride = (w[1] >> 16) & 0x3fff;
+        const uint64_t bytes = stride != 0 ? stride * w[2] : w[2];
+        if (bytes == 0)
+            return nullptr; // never dereferenced: every access is out of range
+        return base != 0 && va_import_guest(base, bytes, l->ownership) ? nullptr
+                                                                       : "buffer memory of a V# is not importable";
+    }
+    // T#: level 0 of a linear image (the translator's emulation; tiled layouts read 0).
+    const uint64_t base = (w[0] | (uint64_t{w[1] & 0xff} << 32)) << 8;
+    const uint32_t format = (w[1] >> 20) & 0x1ff;
+    const uint64_t width = (((w[1] >> 30) & 3) | (w[2] & 0x3fff) << 2) + 1, height = ((w[2] >> 14) & 0x3fff) + 1;
+    const uint32_t type = w[3] >> 28, sw_mode = (w[3] >> 20) & 0x1f;
+    const uint64_t depth = type == 10 || type == 13 ? (w[4] & 0x1fff) + 1 : 1; // 3D, 2D array
+    if (sw_mode != 0)
+        return "a T# the program uses is tiled (the translator addresses linear images only)";
+    if (emulated_texel_bytes(format) == 0)
+        return "a T# the program uses has a format the translator's image_load / image_store does not address";
+    const uint64_t bytes = width * height * depth * emulated_texel_bytes(format);
+    return base != 0 && va_import_guest(base, bytes, l->ownership) ? nullptr
+                                                                   : "texel memory of a T# is not importable";
+}
+
+// Diagnostic: the root arguments and table entries of the first dispatches of each program.
+void rdna_dispatch_trace(const CommandList* l, const IsaCompute& c, uint64_t table) {
+    static constinit uint64_t seen[64] = {};
+    static constinit uint32_t seen_n = 0;
+    static constinit void* lock = nullptr;
+    AcquireSRWLockExclusive(&lock);
+    bool known = false;
+    for (uint32_t i = 0; i < seen_n; ++i)
+        known |= seen[i] == c.code_hash;
+    if (!known && seen_n < 64)
+        seen[seen_n++] = c.code_hash;
+    ReleaseSRWLockExclusive(&lock);
+    if (known)
+        return;
+    const RootLayout* r = l->compute_root;
+    Line ln;
+    ln.str("d3d12_xs.dll: RDNA dispatch inputs").kv("code", c.code_hash).kv("user_sgprs", c.user_sgprs)
+        .kv("user_reads", c.user_sgpr_reads).kv("root_valid", l->root_valid).kv("table", table);
+    for (uint32_t i = 0; r != nullptr && i < r->param_count && i < 8; ++i) {
+        ln.str(" p").dec(i).str("=").dec(r->params[i].type);
+        if (r->params[i].type == 0)
+            ln.str(":").hex(l->descriptor_tables[i]);
+    }
+    ln.emit();
+    for (uint32_t i = 0; i < c.record_count && table != 0; ++i) {
+        uint32_t w[8] = {};
+        const IsaTableRecord& rec = c.records[i];
+        Line e;
+        e.str("d3d12_xs.dll: RDNA dispatch table entry").kv("kind", rec.kind).kv("offset", rec.offset);
+        if (read_guest_memory(table + rec.offset * 4ull, w, rec.dwords * 4ull))
+            for (uint32_t k = 0; k < rec.dwords; ++k)
+                e.str(" ").hex_digits(w[k], 8);
+        else
+            e.str(" (not readable)");
+        e.emit();
+    }
+}
+
+void rdna_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
+    const uint64_t code = isa_pipeline_code_hash(l->compute_isa, 0);
+    IsaCompute c{};
+    const char* why = nullptr;
+    char message[160] = {};
+    if (!l->recording)
+        return rdna_dispatch_refused("closed list", code);
+    if (!isa_compute_prepare(l->compute_isa, &c, &why, message, sizeof message))
+        return rdna_dispatch_refused(why != nullptr ? why : "compute stage not runnable", code);
+    const uint32_t user_mask = c.user_sgprs >= 32 ? ~0u : (1u << c.user_sgprs) - 1;
+    const uint32_t reads = c.user_sgpr_reads & user_mask;
+    uint32_t push[kIsaComputePushBytes / 4] = {};
+    uint64_t table = 0;
+    if (reads != 0) {
+        if ((reads & (reads - 1)) != 0)
+            return rdna_dispatch_refused("program reads more than one user SGPR (only the table pointer is mapped)",
+                                         code, reads);
+        const RootLayout* r = l->compute_root;
+        if (r == nullptr)
+            return rdna_dispatch_refused("no compute root signature for the table pointer", code);
+        uint32_t tables = 0, index = 0;
+        for (uint32_t i = 0; i < r->param_count && i < 64; ++i)
+            if (r->params[i].type == 0 && ((l->root_valid >> i) & 1) != 0) {
+                ++tables;
+                index = i;
+            }
+        if (tables != 1)
+            return rdna_dispatch_refused("table pointer needs exactly one descriptor-table root argument set",
+                                         code, tables, r->param_count);
+        table = l->descriptor_tables[index];
+        if ((table >> 32) != 0)
+            return rdna_dispatch_refused("descriptor-table address does not fit the 32-bit table SGPR", code, table);
+        push[__builtin_ctz(reads)] = static_cast<uint32_t>(table);
+    } else if (c.record_count != 0) {
+        return rdna_dispatch_refused("metadata lists table entries but the program reads no user SGPR", code);
+    }
+    rdna_dispatch_trace(l, c, table);
+    uint32_t bytes = 0;
+    for (uint32_t i = 0; i < c.record_count; ++i)
+        bytes = c.records[i].offset * 4 + c.records[i].dwords * 4 > bytes ? c.records[i].offset * 4 + c.records[i].dwords * 4
+                                                                          : bytes;
+    if (bytes != 0 && !va_import_guest(table, bytes, l->ownership))
+        return rdna_dispatch_refused("descriptor table memory is not importable", code, table, bytes);
+    for (uint32_t i = 0; i < c.record_count; ++i) {
+        uint32_t w[8] = {};
+        const uint64_t at = table + c.records[i].offset * 4ull;
+        if (!read_guest_memory(at, w, c.records[i].dwords * 4ull))
+            return rdna_dispatch_refused("descriptor table is not readable", code, at);
+        if (const char* bad = rdna_table_entry(l, c.records[i], at, w); bad != nullptr)
+            return rdna_dispatch_refused(bad, code, c.records[i].kind, c.records[i].offset);
+    }
+    const auto& b = vkb::get();
+    l->ownership->indirect_addresses = true;
+    if (!recording_hold(l->ownership, l->compute_isa) || !retain_gpu_allocations(l->ownership))
+        return rdna_dispatch_refused("recording could not hold the pipeline or the guest memory", code);
+    b.cmd_bind_pipeline(l->cb, VK_PIPELINE_BIND_POINT_COMPUTE, c.pipeline);
+    b.cmd_push_constants(l->cb, c.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+    b.cmd_dispatch(l->cb, x, y, z);
+    stats::add(stats::kDispatches);
+    static constinit uint64_t recorded = 0;
+    if (rt::should_log(rt::bump(&recorded), 16))
+        Line().str("d3d12_xs.dll: RDNA dispatch recorded").kv("code", code).kv("x", x).kv("y", y).kv("z", z)
+            .kv("table", table).kv("recorded", recorded).emit();
+}
+
 // 14 Dispatch: binds the pipeline, pushes the whole root block, dispatches. Refused (logged,
 // nothing recorded) without a runnable pipeline, with a mismatched root signature, or with a root
-// parameter never set or not translatable.
+// parameter never set or not translatable. An ISA compute pipeline runs on the RDNA path above
+// when D3D12XS_RDNA_COMPUTE=1.
 void list_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
     VkPipeline pipeline = VK_NULL_HANDLE;
     const RootLayout* pso_root = nullptr;
     if (graphics_active(l)) { l->ownership->valid = false; return; }
+    if (l->compute_isa != nullptr && l->compute_pso == nullptr && rdna_compute_enabled())
+        return rdna_dispatch(l, x, y, z);
     const bool has_pso = compute_pipeline_info(l->compute_pso, &pipeline, &pso_root);
     const RootLayout* r = l->compute_root;
     const uint64_t need =
