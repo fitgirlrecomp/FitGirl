@@ -108,6 +108,8 @@ __declspec(dllimport) BOOL TlsSetValue(DWORD, void*);
 __declspec(dllimport) int QueryPerformanceCounter(int64_t*);
 __declspec(dllimport) int QueryPerformanceFrequency(int64_t*);
 __declspec(dllimport) DWORD GetEnvironmentVariableA(const char*, char*, DWORD);
+__declspec(dllimport) void* AddVectoredExceptionHandler(uint32_t, long (*)(void*));
+__declspec(dllimport) void Sleep(DWORD);
 }
 
 namespace {
@@ -316,10 +318,90 @@ bool map_view(char* at, uintptr_t section, uint64_t index, uint64_t pages) {
     return true;
 }
 
+// ---- Remap window ------------------------------------------------------------------------
+//
+// A host view cannot be unmapped in part: changing one page of a multi-page view unmaps the
+// whole view and maps its other pages again (drop_view). On the console a remap is atomic for
+// the pages it does not touch, so other threads may read those pages meanwhile; here they would
+// fault in that window (boot s16-pool: the title read a live object at 0x5a7a1b848 while a
+// scatter split the view around it; the page was mapped again by the time the fault was
+// handled). xmem publishes the range it is re-placing; a vectored handler makes an access
+// violation inside it wait for the window to close and then retries the instruction when the
+// page is accessible again. A fault outside a window, or on a page still not accessible after
+// it, goes on to the other handlers as before.
+constinit volatile uint64_t g_window_lo = 0, g_window_hi = 0;
+constinit volatile uint64_t g_last_lo = 0, g_last_hi = 0; // the window closed last
+constinit uint64_t g_window_retries = 0;
+
+void window_open(const char* lo, const char* hi) {
+    __atomic_store_n(&g_window_hi, reinterpret_cast<uint64_t>(hi), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_window_lo, reinterpret_cast<uint64_t>(lo), __ATOMIC_RELEASE);
+}
+void window_extend(const char* lo, const char* hi) {
+    const uint64_t l = reinterpret_cast<uint64_t>(lo), h = reinterpret_cast<uint64_t>(hi);
+    if (h > __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_window_hi, h, __ATOMIC_RELEASE);
+    if (l < __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_window_lo, l, __ATOMIC_RELEASE);
+}
+void window_close() {
+    __atomic_store_n(&g_last_lo, __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_last_hi, __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_window_lo, uint64_t{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_window_hi, uint64_t{0}, __ATOMIC_RELEASE);
+}
+
+bool accessible(uint64_t p, bool write) {
+    BasicInformation info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(p), &info, sizeof info) == 0 || info.state != 0x1000)
+        return false;
+    const DWORD prot = info.protect & 0xff;
+    if ((info.protect & 0x100) != 0 || prot == 0x01)
+        return false;
+    return !write || prot == 0x04 || prot == 0x08 || prot == 0x40 || prot == 0x80;
+}
+
+long window_handler(void* pointers) {
+    auto** pp = static_cast<void**>(pointers);
+    const auto* rec = static_cast<const uint8_t*>(pp[0]);
+    if (*reinterpret_cast<const uint32_t*>(rec) != 0xC0000005u)
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    const uint64_t kind = *reinterpret_cast<const uint64_t*>(rec + 32);
+    const uint64_t addr = *reinterpret_cast<const uint64_t*>(rec + 40);
+    auto in_window = [&] {
+        const uint64_t lo = __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE);
+        const uint64_t hi = __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE);
+        return addr >= lo && addr < hi;
+    };
+    // The fault belongs to a window when one covers the address now, or the last one did (it may
+    // have closed between the fault and this handler).
+    const uint64_t last_lo = __atomic_load_n(&g_last_lo, __ATOMIC_ACQUIRE);
+    const uint64_t last_hi = __atomic_load_n(&g_last_hi, __ATOMIC_ACQUIRE);
+    if (!in_window() && !(addr >= last_lo && addr < last_hi))
+        return 0;
+    // Wait until no window covers the address and the page is accessible; windows may follow
+    // each other (a scatter places run after run), so one closing is not enough.
+    for (uint32_t spins = 0; spins < 4000000; ++spins) {
+        if (!in_window() && accessible(addr, kind == 1)) {
+            const uint64_t n = __atomic_add_fetch(&g_window_retries, 1, __ATOMIC_RELAXED);
+            if (should_log(n, 8))
+                Line().str("xmem: access inside a remap window retried").kv("address", addr)
+                    .kv("write", kind).kv("retries", n).emit();
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+        if (spins < 64)
+            __builtin_ia32_pause();
+        else
+            Sleep(0);
+    }
+    return 0; // still not accessible: a real fault (the page stays unmapped)
+}
+
 // Unmaps our view at `vbase` (keeping its placeholder) and maps again its parts outside [a, b).
 // *unmap_failed tells a refused unmap (nothing changed) from a failed remap.
 bool drop_view(char* vbase, const xmem::View& v, char* a, char* b, bool* unmap_failed) {
     char* vend = vbase + v.pages * kPage;
+    window_extend(vbase, vend);
     BOOL unmapped;
     {
         PrimTimer t(kPrimUnmap);
@@ -460,7 +542,9 @@ bool map_run(char* at, size_t n, const uint64_t* numbers) {
 bool place(char* at, size_t n, const uint64_t* numbers) {
     static constinit uint64_t failures = 0;
     const DWORD before = GetLastError();
+    window_open(at, at + n * kPage);
     bool ok = views_ready() && clear_range(at, at + n * kPage) && (numbers == nullptr || map_run(at, n, numbers));
+    window_close();
     if (!ok) {
         const DWORD error = GetLastError();
         if (should_log(bump(&failures), 16))
@@ -485,8 +569,13 @@ bool place(char* at, size_t n, const uint64_t* numbers) {
 extern "C" {
 
 BOOL __stdcall _DllMainCRTStartup(void*, DWORD reason, void*) {
-    if (reason == 1) // DLL_PROCESS_ATTACH: xmem loads first; log the title's debug strings
+    if (reason == 1) { // DLL_PROCESS_ATTACH: xmem loads first; log the title's debug strings
         rt::install_debug_output_log();
+        char v[4] = {};
+        // XMEM_REMAP_WINDOW=0: no handler (negative control of the window fixture).
+        if (!(GetEnvironmentVariableA("XMEM_REMAP_WINDOW", v, sizeof v) == 1 && v[0] == '0'))
+            AddVectoredExceptionHandler(1, &window_handler);
+    }
     return 1;
 }
 

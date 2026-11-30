@@ -24,6 +24,7 @@ __declspec(dllimport) rt::DWORD WaitForSingleObject(void*, rt::DWORD);
 __declspec(dllimport) rt::BOOL CloseHandle(void*);
 __declspec(dllimport) rt::DWORD GetLastError();
 __declspec(dllimport) int QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) void Sleep(rt::DWORD);
 __declspec(dllimport) int QueryPerformanceFrequency(int64_t*);
 struct XcrdMemInfo {
     void* base;
@@ -200,8 +201,14 @@ void note_latency(const void* q, int64_t enq, int64_t t0, int64_t t1, uint64_t b
 // Runs one read (destination check, execute, latency, failure log); returns its result.
 HRESULT run_read(const Queue* q, const Command& c) {
     HRESULT hr = c.validation;
-    if (hr == kOk && c.read.destination != nullptr &&
-        !writable(c.read.destination, c.read.destination_size)) {
+    // xmem may be re-placing the destination's pages this instant (its remap window): look again
+    // for up to ~20 ms before calling the destination unmapped.
+    bool dest_ok = c.read.destination == nullptr || writable(c.read.destination, c.read.destination_size);
+    for (unsigned i = 0; hr == kOk && !dest_ok && i < 20; ++i) {
+        Sleep(1);
+        dest_ok = writable(c.read.destination, c.read.destination_size);
+    }
+    if (hr == kOk && !dest_ok) {
         hr = kInvalidAddress;
         static constinit int64_t freq = 0;
         if (freq == 0)
