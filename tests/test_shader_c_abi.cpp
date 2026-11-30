@@ -1,8 +1,8 @@
-// The xshader C ABI (libs/shader/include/shader/shader_c.h) as d3d12_xs sees it: a layout snapshot
-// of every struct that crosses the DLL boundary (a change that moves a field fails to compile
-// here, and must bump XSH_ABI_VERSION), and the rules that keep older callers safe: an ABI 12
-// caller's xsh_rdna_options size selects the ABI 12 texture stride and refuses 3D pairs, and
-// xsh_describe_texture never writes past the ABI 12 xsh_texture_view.
+// The xshader C ABI (libs/shader/include/shader/shader_c.h) as d3d12_xs sees it: the rules that
+// keep older callers safe (an ABI 12 caller's xsh_rdna_options size selects the ABI 12 texture
+// stride and refuses 3D pairs; xsh_describe_texture never writes past the ABI 12
+// xsh_texture_view). The layout itself (sizes, offsets, enum values, signatures, XSH_ABI_VERSION)
+// is the golden snapshot of the contract test xsh_abi_snapshot (tests/contract/xsh_abi).
 #include <shader/rdna_compute_regs.hpp>
 #include <shader/shader_c.h>
 
@@ -14,32 +14,6 @@
 #include <vulkan/vulkan_core.h>
 
 #include "rdna_test_util.hpp"
-
-// Layout snapshot, ABI 13 (x86-64 and the MinGW-w64 PE build: LLP64 differs only in `long`,
-// which the ABI does not use).
-static_assert(XSH_ABI_VERSION == 13u);
-static_assert(sizeof(xsh_rdna_options) == 72 && offsetof(xsh_rdna_options, wave_size) == 16 &&
-              offsetof(xsh_rdna_options, tgid_sgpr) == 28 &&
-              offsetof(xsh_rdna_options, local_size) == 40 &&
-              offsetof(xsh_rdna_options, local_id_vgprs) == 52 &&
-              offsetof(xsh_rdna_options, va_table_spec_id) == 56 &&
-              offsetof(xsh_rdna_options, param_copies) == 60 &&
-              offsetof(xsh_rdna_options, tg_size_sgpr) == 64 &&
-              offsetof(xsh_rdna_options, lds_bytes) == 68);
-static_assert(XSH_RDNA_OPTIONS_SIZE_12 == 64);
-static_assert(sizeof(xsh_rdna_node) == 24);
-static_assert(sizeof(xsh_rdna_texture) == 56 && offsetof(xsh_rdna_texture, sampler) == 32 &&
-              offsetof(xsh_rdna_texture, arrayed) == 48 && offsetof(xsh_rdna_texture, dim) == 52);
-static_assert(sizeof(xsh_rdna_result) == 112 && offsetof(xsh_rdna_result, stage) == 40 &&
-              offsetof(xsh_rdna_result, textures) == 80 && offsetof(xsh_rdna_result, nodes) == 96 &&
-              offsetof(xsh_rdna_result, user_sgpr_reads) == 104 &&
-              offsetof(xsh_rdna_result, flat_copies) == 108);
-static_assert(sizeof(xsh_texture_view) == 64 && offsetof(xsh_texture_view, swizzle) == 24 &&
-              offsetof(xsh_texture_view, levels) == 40 && offsetof(xsh_texture_view, layers) == 44 &&
-              offsetof(xsh_texture_view, arrayed) == 48 && offsetof(xsh_texture_view, depth) == 52 &&
-              offsetof(xsh_texture_view, view_type) == 56);
-static_assert(XSH_TEXTURE_VIEW_SIZE_12 == 56);
-static_assert(sizeof(xsh_sampler_state) == 44);
 
 namespace {
 
@@ -93,8 +67,8 @@ bool has_dim3d_image(const xsh_rdna_result* r) { // OpTypeImage (25) with Dim3D 
 
 } // namespace
 
-TEST_CASE("shader C ABI: version 13") {
-    CHECK(xsh_abi_version() == 13u);
+TEST_CASE("shader C ABI: the library reports the header's version") {
+    CHECK(xsh_abi_version() == XSH_ABI_VERSION);
 }
 
 TEST_CASE("shader C ABI: xsh_describe_texture keeps the ABI 12 extent; _sized gives 3D views") {
