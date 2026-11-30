@@ -21,7 +21,7 @@ TEST_CASE("texture layout: 2D RGBA8 rows are packed tightly") {
     CHECK_FALSE(rt::subresource_layout(t, 1, &l));
 }
 
-TEST_CASE("texture layout: BC formats count 4x4 blocks; mips follow at 512-byte offsets") {
+TEST_CASE("texture layout: BC formats count 4x4 blocks; mips follow at 256-byte offsets") {
     rt::TextureShape t{3, 256, 128, 1, 0, kBC1}; // full chain: 9 mips
     CHECK(rt::mip_count(t) == 9);
     rt::SubresourceLayout l0{}, l1{}, last{};
@@ -30,7 +30,7 @@ TEST_CASE("texture layout: BC formats count 4x4 blocks; mips follow at 512-byte 
     CHECK(l0.rows == 32);
     REQUIRE(rt::subresource_layout(t, 1, &l1));
     CHECK(l1.offset == l0.bytes);
-    CHECK(l1.offset % 512 == 0);
+    CHECK(l1.offset % 256 == 0);
     REQUIRE(rt::subresource_layout(t, 8, &last)); // 1x1 texels: one block
     CHECK(last.rows == 1);
     CHECK(last.row_bytes == 8);

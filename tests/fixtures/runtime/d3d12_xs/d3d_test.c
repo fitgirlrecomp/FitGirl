@@ -340,8 +340,8 @@ void start(void) {
                 ((refcount_fn)theap->vtable[2])(theap);
             }
             /* Views from a later mip / slice: a 64x64 RGBA8 texture with 7 mips and 4 slices. In the
-               layer's linear layout (each subresource at a 512-byte multiple) mip 2 of slice 0 is at
-               20480 and the slice stride is 23552 (computed by hand: 16384, 4096, 1024, 256, 64, 16,
+               layer's linear layout (each subresource at a 256-byte multiple) mip 2 of slice 0 is at
+               20480 and the slice stride is 22528 (computed by hand: 16384, 4096, 1024, 256, 64, 16,
                4 bytes per mip). Such a view is the standalone texture at its first subresource;
                an array view of part of the mip chain is refused (null T#). */
             res_desc mt = {3, 0, 64, 64, 4, 7, 28, 1, 0, 0, 0};
@@ -361,7 +361,7 @@ void start(void) {
                 ((srv_fn)dev->vtable[18])(dev, mr, mip2, (unsigned long long)mv);
                 ((srv_fn)dev->vtable[18])(dev, mr, slices, (unsigned long long)mv + 32);
                 ((srv_fn)dev->vtable[18])(dev, mr, partial, (unsigned long long)mv + 64);
-                const unsigned long long a2 = (mp + 20480) >> 8, as = (mp + 2 * 23552) >> 8;
+                const unsigned long long a2 = (mp + 20480) >> 8, as = (mp + 2 * 22528) >> 8;
                 const unsigned want2[8] = {(unsigned)a2, (unsigned)((a2 >> 32) & 0xff) | (56u << 20) | (3u << 30),
                                            (15u >> 2) | (15u << 14) | (1u << 31), 0xfacu | (1u << 16) | (9u << 28), 0, 0, 0, 0};
                 const unsigned wants[8] = {(unsigned)as, (unsigned)((as >> 32) & 0xff) | (56u << 20) | (3u << 30),

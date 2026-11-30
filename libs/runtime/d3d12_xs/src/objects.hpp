@@ -192,7 +192,7 @@ inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) 
     }
     if (view.layers == 0 || view.layers > 0xffff)
         return false;
-    // Subresource i = layer * levels + level (D3D12 order), each at the next 512-byte multiple.
+    // Subresource i = layer * levels + level (D3D12 order), each at the next 256-byte multiple.
     *out = {3 /* TEXTURE2D */, view.width, view.height, static_cast<uint16_t>(view.layers),
             static_cast<uint16_t>(view.levels), dxgi};
     return true;
