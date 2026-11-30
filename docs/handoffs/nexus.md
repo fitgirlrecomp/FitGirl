@@ -5,7 +5,38 @@ Own build (`build/debug`), boot prefixes and logs under `out/` (untracked). Boot
 (fresh WINEPREFIX per run, prefix and game copy deleted after the run, GPU held only around the
 title run through `/home/raineri/fitgirl-work/bin/gpu-run`).
 
-## State (2026-11-30)
+## Latest (2026-11-30 20:10Z): past the read-planner int3; stop = d3d12_xs command-list slot 62
+
+Boot ladder on the combination main + nexus + vulkan fcb4ec3 + helios bae3491 (own scratch merge,
+detached worktree /home/raineri/fitgirl-work/nexus-int; DLL sets under out/dllsets/*-int-*):
+
+| Boot | Nexus | Stop |
+|---|---|---|
+| Atlas v1 (nexus 9830c75) | sizing fix only | int3 0x144ffd879 at 37 s: ttdb_graphics record 381, mip 1 read inside mip 0 (tile order) |
+| t1-tiling (5c77749) | + tile order | no int3; 630 texture reads refused (option bit 21); exit 86 at 42 s: stub d3d12_xs console-command-list slot 62 |
+| t2-pages (c8a426c) | + physical-page destinations | zlib page reads delivered; 126 reads with codecs 1/5/7 refused; same slot-62 stub, exit 86 at 42 s |
+
+1. **GetResourceTiling tile order (5c77749, cross-owner: rt/texture_tiling.hpp is vulkan+nexus).**
+   The title builds its level table from the start tiles (exe+0x1403441f0, packed mips at tile 0)
+   and reads its packs level by level with it (exe+0x1443c4850). The console order is smallest
+   mips first. tools/ttdb-resource-sizes now checks every level-streamed texture (e0b1765): 27034
+   of 27046 would stop with mip 0 first, 0 now. Combination: 87993/87993 sizes exact, 0 stops.
+2. **Physical-page destinations (c8a426c).** Option bit 21: destination = &pageTable[(address -
+   heap) >> 16] (exe+0x144ffd8c0), page offset = address & 0xffff; entries are xmem page numbers
+   (exe+0x1455aa6a0). New xmem host export XMemHostWritePhysicalPages; fixture
+   wine_xcrdapi_physical_pages + control.
+3. **Open, Nexus:** pack codecs 1, 5, 7 (options 0x200002 / 0x20000a / 0x20000e; chunks with
+   compression 1/5/7, not zlib): 126 reads refused in t2. Format not identified yet.
+4. **Open, Vulkan:** console command-list slot 62 (vtable offset 0x1f0), called at exe+0x140979699
+   as (list, dst = CPU pointer, src = 0x144ecc8f0(resource) = its GPU address 0xba6be0000, bytes
+   0x4000, 0): a GPU-to-CPU copy shape. The stub exits 86 (that is our stub exit code, not the
+   title's). It is called whether or not the texture reads succeed (t1 and t2).
+5. Exit 3 (earlier stops) is the title's Breakpad handler after the int3 (crash log + minidump in
+   T:, upload fails: no network), confirmed for v1.
+6. Record 901 (256x32x8 R16_FLOAT): sized exactly as 3D by the oracle (Vulkan's type-field patch,
+   applied in e0b1765); how the title builds its desc is not confirmed from code; it is not a stop.
+
+## State (2026-11-30, earlier)
 
 The ~4 s-after-A boot failures were two distinct defects.
 
