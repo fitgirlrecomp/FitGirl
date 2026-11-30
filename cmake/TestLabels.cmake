@@ -23,7 +23,7 @@ set(FITGIRL_TEST_LABEL_RULES
     "^(harness_tests|pe_runtime_layout|pe_readobj_crosscheck|pe_inspector_mutation_fuzz)$" cpu
     "^(scripts_ro_exec|sdk_graphics_abi|shader_corpus|rdna_corpus)$" cpu
     "^(test_labels|test_labels_control_unlabeled|boot_metric_parser)$" cpu
-    "^ttdb_resource_sizes$"                                 cpu,contract # Nexus's oracle on rt::resource_bound_bytes (Vulkan)
+    "^ttdb_resource_sizes$"                                 cpu,contract # Nexus's oracle on rt::resource_bound_bytes and rt::resource_tiling (Vulkan+Nexus)
 )
 
 # Labels every test registered in `dir` and its subdirectories (call once, deferred, from the top).
