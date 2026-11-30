@@ -53,6 +53,11 @@ target_compile_definitions(harness_tests PRIVATE
     HARNESS_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/tmp"
     HARNESS_PE_FIXTURES="${HARNESS_PE_FIXTURE_DIR}")
 add_dependencies(harness_tests pe_fixtures)
+# The xshader C ABI (layout snapshot and older-caller rules), when the translator library is built.
+if(TARGET shader_translate)
+    target_sources(harness_tests PRIVATE test_shader_c_abi.cpp)
+    target_link_libraries(harness_tests PRIVATE shader_translate)
+endif()
 
 # The zlib decoder against the system zlib (libz-dev), when present.
 find_package(ZLIB QUIET)
