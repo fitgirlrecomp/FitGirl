@@ -50,7 +50,7 @@ void start(void) {
     free_fn release = (free_fn)GetProcAddress(dll, "xsh_result_free");
     pass &= ok("x1 exports present", version && translate && release);
     if (!(version && translate && release)) finish(1, 0);
-    pass &= ok("x2 ABI version 10 (sampler anisotropy)", version() == 10);
+    pass &= ok("x2 ABI version 11 (user SGPR reads)", version() == 11);
     translate_with_fn translate_with = (translate_with_fn)GetProcAddress(dll, "xsh_translate_with");
     pass &= ok("x2 xsh_translate_with exported", translate_with != 0);
     xsh_result* r = translate(0, 0);

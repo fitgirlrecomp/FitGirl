@@ -2248,6 +2248,155 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
 
 } // namespace
 
+namespace {
+unsigned sgpr_width(const char* name) {
+    if (name == nullptr)
+        return 1;
+    const std::string_view n(name);
+    if (n.find("x16") != n.npos)
+        return 16;
+    if (n.find("x8") != n.npos)
+        return 8;
+    if (n.find("x4") != n.npos)
+        return 4;
+    if (n.find("x2") != n.npos || n.find("64") != n.npos)
+        return 2;
+    return 1;
+}
+bool is_branch(const Inst& in) {
+    return in.format == Format::sopp && in.name != nullptr &&
+           (std::string_view(in.name).find("branch") != std::string_view::npos ||
+            std::string_view(in.name).find("setpc") != std::string_view::npos);
+}
+} // namespace
+
+uint32_t user_sgpr_reads(std::span<const Inst> program) {
+    constexpr uint16_t kM0 = 124;
+    auto is_mov = [](const Inst& in) {
+        return in.format == Format::sop1 && in.name != nullptr && std::string_view(in.name) == "s_mov_b32";
+    };
+    // Instructions whose SGPR read only feeds M0: "s_mov_b32 m0, sA", and "s_mov_b32 sA, sB"
+    // when sA is read nowhere else than by such a move.
+    std::vector<bool> m0_feed(program.size(), false);
+    for (size_t i = 0; i < program.size(); ++i) {
+        const Inst& in = program[i];
+        if (!is_mov(in) || in.dst != kM0 || in.src[0] >= 32)
+            continue;
+        m0_feed[i] = true;
+        const uint16_t a = in.src[0];
+        // The copy "s_mov_b32 sA, sB" before it, in straight-line code: its value must reach no
+        // other reader before sA is written again (a later read of a new sA value is not one).
+        auto writes = [](const Inst& in, uint16_t r) {
+            if (in.format == Format::smem)
+                return r >= in.sdata && r < in.sdata + sgpr_width(in.name);
+            return in.format != Format::sopc && in.format != Format::sopp && in.dst == r;
+        };
+        auto reads = [](const Inst& in, uint16_t r) {
+            if (in.format == Format::smem)
+                return r == in.sbase || r == in.sbase + 1 || in.soffset == r;
+            if (in.format == Format::vintrp || in.format == Format::exp || in.format == Format::sopp)
+                return false;
+            return in.src[0] == r || in.src[1] == r || in.src[2] == r;
+        };
+        for (size_t k = i; k-- > 0;) {
+            const Inst& p = program[k];
+            if (is_branch(p))
+                break;
+            if (!(is_mov(p) && p.dst == a)) {
+                if (writes(p, a))
+                    break;
+                continue;
+            }
+            bool other_reader = false, reached = false;
+            for (size_t j = k + 1; j < program.size() && !other_reader; ++j) {
+                if (j == i) {
+                    reached = true;
+                    break;
+                }
+                if (reads(program[j], a))
+                    other_reader = true;
+                else if (writes(program[j], a))
+                    break;
+            }
+            if (reached && !other_reader && p.src[0] < 32)
+                m0_feed[k] = true;
+            break;
+        }
+    }
+    uint32_t written = 0, read = 0;
+    bool straight = true;
+    auto rd = [&](unsigned reg, unsigned n) {
+        for (unsigned k = 0; k < n; ++k)
+            if (reg + k < 32 && (written >> (reg + k) & 1) == 0)
+                read |= 1u << (reg + k);
+    };
+    auto wr = [&](unsigned reg, unsigned n) {
+        if (straight)
+            for (unsigned k = 0; k < n; ++k)
+                if (reg + k < 32)
+                    written |= 1u << (reg + k);
+    };
+    for (size_t i = 0; i < program.size(); ++i) {
+        const Inst& in = program[i];
+        if (in.name != nullptr && std::string_view(in.name) == "s_code_end")
+            break;
+        const unsigned w = sgpr_width(in.name);
+        switch (in.format) {
+        case Format::smem:
+            rd(in.sbase, 2);
+            if (in.soffset < 32)
+                rd(in.soffset, 1);
+            wr(in.sdata, w);
+            break;
+        case Format::mubuf:
+        case Format::mtbuf:
+            rd(in.srsrc * 4u, 4);
+            if (in.soffset < 32)
+                rd(in.soffset, 1);
+            break;
+        case Format::mimg:
+            rd(in.srsrc * 4u, 8);
+            rd(in.ssamp * 4u, 4);
+            break;
+        case Format::global:
+        case Format::flat:
+        case Format::scratch:
+            if (in.saddr < 32)
+                rd(in.saddr, 2);
+            break;
+        case Format::vintrp:
+        case Format::exp:
+        case Format::sopp:
+            break;
+        case Format::sop1:
+        case Format::sop2:
+        case Format::sopc:
+        case Format::sopk:
+            if (!m0_feed[i])
+                for (unsigned s = 0; s < (in.format == Format::sop1 ? 1u : 2u); ++s)
+                    if (in.src[s] < 32)
+                        rd(in.src[s], w);
+            if (in.format != Format::sopc && in.dst < 32)
+                wr(in.dst, w);
+            break;
+        default: // VOP*: scalar operands are one dword (64-bit VALU operands two)
+            // Unused source fields decode as 0, the code of s0: in src1 / src2 it is not counted
+            // (LIMITATION: a real s0 read there is missed; src0 is always a real operand).
+            for (unsigned s = 0; s < 3; ++s)
+                if (in.src[s] < 32 && (in.src[s] != 0 || s == 0))
+                    rd(in.src[s], w == 2 ? 2 : 1);
+            if (in.sdst < 32)
+                wr(in.sdst, 2);
+            if (in.dst < 32)
+                wr(in.dst, 1);
+            break;
+        }
+        if (is_branch(in))
+            straight = false;
+    }
+    return read;
+}
+
 std::expected<void, std::string> check_partial_wave64(std::span<const Inst> program) {
     for (const Inst& in : program) {
         if (in.name == nullptr)
@@ -2302,6 +2451,7 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
         return std::unexpected(words.error());
     t.io_.textures = std::move(textures->bindings);
     t.io_.nodes = std::move(textures->nodes);
+    t.io_.user_sgpr_reads = user_sgpr_reads(program);
     return StageResult{std::move(*words), t.io_};
 }
 

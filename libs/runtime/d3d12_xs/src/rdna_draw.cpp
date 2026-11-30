@@ -141,12 +141,12 @@ void set_arg(CommandList* l, uint32_t index, uint8_t kind, uint64_t value) {
 // Console slots 38 / 40: SetGraphicsRoot32BitConstant(index, value, offset) and
 // SetGraphicsRoot32BitConstants(index, count, data, offset) (public 34 / 36 plus the list shift;
 // 40 seen with (1, 2, data) at exe+0x140032472, boot s14). The values are recorded; which user
-// SGPRs a root constant reaches is not known yet, so a draw with root constants set is refused
-// (rdna_draw: "root constants") rather than run with shader inputs this layer does not supply.
+// SGPRs a root constant reaches is not known yet: a draw whose stages read a user SGPR this path
+// does not supply is refused (see the draw), while root constants no stage reads do not matter.
 void set_root_constants(CommandList* l, uint32_t index, uint32_t count, const void* data,
                         uint32_t offset) {
     static constinit uint64_t calls = 0;
-    log_call(&l->meta, 40, "SetGraphicsRoot32BitConstants (recorded; draws with them refused)",
+    log_call(&l->meta, 40, "SetGraphicsRoot32BitConstants (recorded, not mapped to SGPRs)",
              &calls, __builtin_return_address(0), index, count, offset);
     auto* s = rdna(l);
     if (s == nullptr || index >= 16 || data == nullptr || offset + count > 16) {
@@ -460,10 +460,18 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
         return refuse("no usable vertex buffer 0");
     if (s->args[0].kind != 1)
         return refuse("root parameter 0 is not a descriptor table");
-    for (uint32_t i = 0; i < 16; ++i)
-        if (s->args[i].kind == 5)
-            return refuse("root constants set (their user SGPRs are not mapped yet)", i,
-                          reinterpret_cast<uint64_t>(s->pso));
+    // User SGPRs this path supplies (push words): VS s[0:1] the vertex table (from the IA view), s2
+    // the base vertex, s8 the table of root parameter 0; PS s8 the same table. That root parameter
+    // 0 lands in s8 of the VS too is a HYPOTHESIS: the title's VS efc741a5 loads its constant
+    // buffer's V# through s8, and its metadata has the same 0x41 record (field 0x302) as the PS
+    // c4ec50ad, whose s8 table is verified. A stage reading any other user SGPR (a root constant,
+    // a second table) is refused: those are not mapped yet. Root constants a stage does not read
+    // do not matter.
+    constexpr uint32_t kVsSupplied = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8);
+    constexpr uint32_t kPsSupplied = 1u << 8;
+    if ((st.vs_user_reads & ~kVsSupplied) != 0 || (st.ps_user_reads & ~kPsSupplied) != 0)
+        return refuse("a stage reads user SGPRs this path does not supply (VS mask a, PS mask b)",
+                      st.vs_user_reads, st.ps_user_reads);
     const uint64_t table_va = s->args[0].value;
     if ((table_va >> 32) != 0)
         return refuse("pixel-shader table address does not fit 32 bits", table_va);
@@ -555,6 +563,7 @@ void draw(CommandList* l, uint32_t count, uint32_t instances, uint32_t first, ui
     push[0] = static_cast<uint32_t>(vs_table);
     push[1] = static_cast<uint32_t>(vs_table >> 32);
     push[2] = 0;
+    push[8] = static_cast<uint32_t>(table_va); // VS s8: root parameter 0 (HYPOTHESIS, above)
     push[16 + 8] = static_cast<uint32_t>(table_va);
     Sampled sampled;
     LateBinding* late = nullptr;

@@ -33,6 +33,10 @@ null constant-buffer V#: list executes observed=1 expected=1 ok
 null constant-buffer V#: the draw reads zeros observed=1 expected=1 ok
 control: with the V# the draw executes observed=1 expected=1 ok
 control: with the V# the color is not zero observed=1 expected=1 ok
+pipeline reading s11 observed=1 expected=1 ok
+s11 reader: list executes observed=1 expected=1 ok
+s11 reader: draw refused (the clear stays) observed=1 expected=1 ok
+control: the same draw with rdna_draw_ps is not the clear observed=1 expected=1 ok
 textured pipeline observed=1 expected=1 ok
 textured draw executes observed=1 expected=1 ok
 point sampling matches the oracle observed=1 expected=1 ok
