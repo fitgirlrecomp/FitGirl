@@ -16,6 +16,7 @@ EXPECT = {
     'int3-seh-only': ('signed_in', 'int3 rip=0x144ffd879', 'e2c678b7b3dd', 0),
     'watchdog-before-picker': ('first_frame', 'watchdog rip=0x142215c35', '74b85dd61a88', 0),
     'av-title': ('boot_loading', 'av rip=0x144e8b4b4 kind=0', None, 0),
+    'handled-av-then-int3': ('boot_loading', 'int3 rip=0x144ffd879', '76aee2e133a8', 0),  # Atlas's report: not the first AV
     'legal-black': ('legal_notices', 'black_screen', None, 0),
     'stub-stop': ('account_picker', 'stub_stop xgameruntime.dll!game-save[slot 14]', None, 0),
     'hang': ('account_picker', 'hang', None, 0),
