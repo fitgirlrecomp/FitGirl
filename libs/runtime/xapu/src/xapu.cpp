@@ -19,8 +19,24 @@
 //   none has been enqueued or executed here, so the answer is the number of completed commands
 //   not yet dequeued: 0 (a counter that XApuEnqueueCommand will feed once it is implemented).
 //
-// XApuEnqueueCommand, XApuDequeueResult and XApuDisconnect are diagnostic stops until the
-// title's use of each is examined.
+//   XApuEnqueueCommand(connection, const void* command, UINT32 queue) -> HRESULT: four call sites
+//   (boot s16, after the A press at the account picker), all with queue 0, a command built on the
+//   stack and the result ignored. Commands begin {u32 type, u32 slot} where slot is the title's
+//   APU slot index (0..0xff, from its own free list):
+//     type 1 (exe+0x144ee9920): open a slot; +0x8 = 0, +0x18 = a parameter of the caller.
+//     type 2 (exe+0x144f20900): close the slot; +0x8 = 0.
+//     type 3 (exe+0x144f20ad0): one packet: input copied into the 640-byte record of the slot,
+//            +0x24 = 0x3c0 (960: a 20 ms frame at 48 kHz), +0x2c = record address, +0x28 = packet
+//            bytes, +0x38 = the slot's 0x1e00-byte output block, +0x34 = 0xf00 * channels, +0x1c
+//            a float rate. The shape of a compressed-audio frame decode (HYPOTHESIS: Opus, whose
+//            standard frame is 960 samples at 48 kHz).
+//     type 5 (exe+0x140048390): +0x8 = 0, +0xc = 4.
+//   The audio processor is NOT emulated: a command is validated, counted and logged, then left
+//   unexecuted; no result is ever produced (XApuGetResultCount stays 0), so the title sees an
+//   APU that has not completed anything. S_OK means "queued", which is what happened.
+//
+// XApuDequeueResult and XApuDisconnect are diagnostic stops until the title's use of each is
+// examined.
 
 #include <stdint.h>
 
@@ -93,12 +109,38 @@ uint32_t XApuGetResultCount(const void* connection, uint32_t queue) {
     static constinit uint64_t calls = 0;
     const uint64_t n = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
     if (rt::should_log(n, 4))
-        Line().str("xapu.dll: XApuGetResultCount #").dec(n).kv("queue", queue).str(" -> 0 (no command executed)").emit();
+        Line().str("xapu.dll: XApuGetResultCount #").dec(n).kv("queue", queue).str(" -> 0 (no command executed: none ever completes)").emit();
     return 0;
+}
+
+HRESULT XApuEnqueueCommand(const void* connection, const uint32_t* command, uint32_t queue) {
+    if (connection != &g_connection || g_connection.magic != kConnectionMagic)
+        rt::stub("xapu.dll", "XApuEnqueueCommand (not our connection)", __builtin_return_address(0),
+                 reinterpret_cast<uint64_t>(connection), reinterpret_cast<uint64_t>(command), queue, 0);
+    if (command == nullptr)
+        return kPointer;
+    if (queue != 0)
+        rt::stub("xapu.dll", "XApuEnqueueCommand (queue other than 0)", __builtin_return_address(0),
+                 reinterpret_cast<uint64_t>(connection), reinterpret_cast<uint64_t>(command), queue, 0);
+    // Per command type (0..7; anything else is counted in the last entry).
+    static constinit uint64_t by_type[9] = {};
+    const uint32_t type = command[0];
+    const uint64_t n = __atomic_add_fetch(&by_type[type < 8 ? type : 8], 1, __ATOMIC_RELAXED);
+    if (rt::should_log(n, 4)) {
+        Line l;
+        l.str("xapu.dll: XApuEnqueueCommand type ").dec(type).str(" #").dec(n)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(" (queued, NOT executed: no audio processor) words:");
+        // Type 2 is 12 bytes; the others are larger (type 3 reaches +0x40).
+        const unsigned words = type == 2 ? 3 : 16;
+        for (unsigned i = 0; i < words; ++i)
+            l.str(" ").hex_digits(command[i], 8);
+        l.emit();
+    }
+    return kOk;
 }
 
 } // extern "C"
 
 RT_STUB("xapu.dll", XApuDequeueResult)
 RT_STUB("xapu.dll", XApuDisconnect)
-RT_STUB("xapu.dll", XApuEnqueueCommand)
