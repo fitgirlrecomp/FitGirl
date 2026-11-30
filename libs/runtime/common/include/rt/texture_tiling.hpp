@@ -18,8 +18,12 @@
 // only: ttdb_graphics record 381 (512x512x32 BC7) holds the packed mips of the 32 slices, then mip
 // 1, then mip 0; with mip 0 first the title read mip 1 inside mip 0's chunks and its read planner
 // stopped (int3 exe+0x144ffd879, boot 20261130T160144Z-v1). tools/ttdb-resource-sizes checks
-// every level-streamed texture of the packs. A packed subresource's tiling is
-// {0, 0, 0, D3D12_PACKED_TILE}.
+// every level-streamed texture of the packs. Slices stay slice-major (slice s from s *
+// tiles_per_slice): the title reads only slice 0's start tiles and stores total tiles / slices
+// (exe+0x1403441f0), apparently as the slice stride of the resource's memory (INFERRED, not traced
+// for slices other than 0), while its packs are
+// stored level-major (start(L) * slices + s * tiles(L)), which is the pack's order, not the
+// resource's. A packed subresource's tiling is {0, 0, 0, D3D12_PACKED_TILE}.
 #pragma once
 
 #include <stdint.h>
