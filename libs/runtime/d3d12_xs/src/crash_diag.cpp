@@ -162,10 +162,34 @@ long handler(void* pointers) {
             return w;
     }
     const uint32_t code = *reinterpret_cast<const uint32_t*>(rec);
-    if (code != 0xc0000005u || __atomic_fetch_add(&g_reported, 1, __ATOMIC_RELAXED) >= 4)
-        return 0; // EXCEPTION_CONTINUE_SEARCH
     const auto* info = reinterpret_cast<const uint64_t*>(rec + 0x20);
     auto reg = [&](unsigned off) { return *reinterpret_cast<const uint64_t*>(ctx + off); };
+    // A title int3 (its asserts: boot s16-window, exe+0x144ffd879, a partial read of a compressed
+    // archive chunk) gets the same register dump, every register, and a stack hint.
+    const bool title_break = code == 0x80000003u && reg(0xf8) >= 0x140000000ull && reg(0xf8) < 0x14b000000ull;
+    if ((code != 0xc0000005u && !title_break) || __atomic_fetch_add(&g_reported, 1, __ATOMIC_RELAXED) >= 4)
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    if (title_break) {
+        Line l;
+        l.str("d3d12_xs.dll: crash-diag title breakpoint").kv("rip", reg(0xf8)).kv("rsp", reg(0x98))
+            .kv("rbp", reg(0xa0)).kv("r10", reg(0xc8)).kv("r11", reg(0xd0)).kv("r12", reg(0xd8))
+            .kv("r15", reg(0xf0));
+        rt::stack_hint(l, reinterpret_cast<const void*>(reg(0x98)), 96);
+        l.emit();
+        static const struct { const char* name; unsigned off; } more[] = {
+            {"rbp", 0xa0}, {"r12", 0xd8}, {"r15", 0xf0}};
+        for (const auto& r : more) {
+            const uint64_t v = reg(r.off);
+            if (!readable(v, 64))
+                continue;
+            Line m;
+            m.str("d3d12_xs.dll: crash-diag ").str(r.name).kv("value", v).str(" ->");
+            const auto* q = reinterpret_cast<const uint64_t*>(v);
+            for (unsigned i = 0; i < 8; ++i)
+                m.str(" ").hex(q[i]);
+            m.emit();
+        }
+    }
     if (reg(0xf8) == 0x142215c35ull && info[1] == 0) {
         Line().str("d3d12_xs.dll: the title's hang watchdog fired (exe+0x142215c35): threads now")
             .kv("import_lock_owner", import_lock_owner()).kv("queue_lock_owner", vkb::queue_lock_owner())
@@ -180,8 +204,9 @@ long handler(void* pointers) {
         }
         dump_threads();
     }
-    Line().str("d3d12_xs.dll: crash-diag access violation")
-        .kv("rip", reg(0xf8)).kv("kind", info[0]).kv("address", info[1]).emit();
+    if (!title_break)
+        Line().str("d3d12_xs.dll: crash-diag access violation")
+            .kv("rip", reg(0xf8)).kv("kind", info[0]).kv("address", info[1]).emit();
     static const struct { const char* name; unsigned off; } regs[] = {
         {"rax", 0x78}, {"rcx", 0x80}, {"rdx", 0x88}, {"rbx", 0x90}, {"rsi", 0xa8}, {"rdi", 0xb0},
         {"r8", 0xb8},  {"r9", 0xc0},  {"r13", 0xe0}, {"r14", 0xe8}};
