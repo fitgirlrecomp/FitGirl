@@ -123,6 +123,10 @@ indexed R32, base vertex 3: drawn observed=1 expected=1 ok
 indexed R16, base vertex 0 (off screen): nothing drawn observed=1 expected=1 ok
 indexed with an unknown index format: refused observed=1 expected=1 ok
 indexed range past the index view: refused observed=1 expected=1 ok
+triangle strip: both triangles drawn observed=1 expected=1 ok
+triangle strip, cull back: the odd triangle keeps its facing observed=1 expected=1 ok
+control: the same vertices as a list draw one triangle observed=1 expected=1 ok
+indexed triangle strip: refused (nothing drawn) observed=1 expected=1 ok
 tag 1 wireframe pipeline observed=1 expected=1 ok
 tag 1 wireframe: draw refused observed=1 expected=1 ok
 placed buffers over the texels and their new contents observed=1 expected=1 ok

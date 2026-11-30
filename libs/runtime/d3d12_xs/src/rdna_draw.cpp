@@ -571,9 +571,14 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         return refuse("pixel shader samples too many (T#, S#) pairs", st.ps_textures);
     if (st.ps_flat != 0)
         return refuse("flat attributes with the rect list emulation");
-    const bool rect = s->topology == 0x11;
-    if (!rect && s->topology != 4)
+    // D3D_PRIMITIVE_TOPOLOGY: 4 triangle list, 5 triangle strip, 0x11 the console's rect list.
+    // Indexed strips are refused: whether the console pipeline enables primitive restart (cut
+    // indices) is not established, and drawing through a cut index would join unrelated strips.
+    const bool rect = s->topology == 0x11, strip = s->topology == 5;
+    if (!rect && s->topology != 4 && !(strip && vkb::get().cmd_set_primitive_topology))
         return refuse("topology not supported", s->topology);
+    if (strip && index != nullptr)
+        return refuse("indexed triangle strip (primitive restart state not established)");
     if (rect && count != 3)
         return refuse("rect list with a vertex count other than 3", count);
     if (rect && index != nullptr)
@@ -677,6 +682,7 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     d.ps_bytes = st.ps_bytes;
     d.ps_textures = st.ps_textures;
     d.rect_list = rect;
+    d.strip = strip;
     d.cull_mode = st.cull_mode;
     d.front_face = st.front_face;
     if (s->dsv != 0 && st.depth.set && st.depth.test) {

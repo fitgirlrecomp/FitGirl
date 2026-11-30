@@ -207,6 +207,7 @@ struct RdnaDraw {
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures;
     bool rect_list;
+    bool strip;         // triangle strip (dynamic topology of the non-rect pipeline), else a list
     uint32_t gs_params; // rect list: count of vertex outputs (locations 0..n-1), 1..8
     uint32_t cull_mode, front_face; // VkCullModeFlags, VkFrontFace; rect lists are not culled
     BlendState blend;

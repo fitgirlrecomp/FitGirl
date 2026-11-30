@@ -54,6 +54,8 @@ struct Backend {
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
     PFN_vkCmdSetBlendConstants cmd_set_blend_constants = nullptr;
+    // Vulkan 1.3 core (dynamic primitive topology); null when the device does not expose it.
+    PFN_vkCmdSetPrimitiveTopology cmd_set_primitive_topology = nullptr;
     PFN_vkCmdBindVertexBuffers2 cmd_bind_vertex_buffers2 = nullptr;
     PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;

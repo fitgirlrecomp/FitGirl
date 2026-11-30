@@ -110,6 +110,7 @@ typedef struct {
     unsigned index_format, index_bytes, index_count;
     int base_vertex;
     unsigned vb_vertices;          /* vertices in the IA view (0: 3) */
+    unsigned draw_count;           /* DrawInstanced vertex count (0: 3) */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
@@ -147,7 +148,7 @@ static int run(const job* j, object* pso) {
         ((void (*)(object*, const unsigned long long*))SLOT(l, 47))(l, iv);
         ((void (*)(object*, unsigned, unsigned, unsigned, int, unsigned))SLOT(l, 13))(l, j->index_count, 1, 0, j->base_vertex, 0);
     } else {
-        ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
+        ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, j->draw_count ? j->draw_count : 3, 1, 0, 0);
     }
     if (((close_fn)SLOT(l, 9))(l)) return 0;
     if (j->abandon) {
@@ -1000,6 +1001,41 @@ void start(void) {
                 if (!(ran && near_(px[4], want))) { put("indexed got "); put_int((long)px[4]); put("\n"); }
                 pass &= check(ic[i].name, ran && near_(px[4], want) && near_(px[3], blue), 1);
             }
+        }
+        /* Triangle strips (D3D topology 5): four vertices BL, BR, TL, TR. As a strip they cover
+         * the quad: (12, 20) and (20, 12) are drawn. The second triangle (BR, TL, TR) is odd: with
+         * the strip winding rule it is front-facing like the first, so cull back keeps both.
+         * Controls: the same four vertices as a list draw one triangle (BL, BR, TL), which leaves
+         * (20, 12) clear; an indexed strip is refused. */
+        {
+            vertex* quad = (vertex*)(mem + 0x6300);
+            const float qx[4] = {-0.5f, 0.5f, -0.5f, 0.5f}, qy[4] = {-0.5f, -0.5f, 0.5f, 0.5f};
+            for (unsigned k = 0; k < 4; ++k) {
+                quad[k] = vtx[0];
+                quad[k].x = qx[k];
+                quad[k].y = qy[k];
+            }
+            job st = z;
+            st.vb = (unsigned long long)quad;
+            st.vb_vertices = 4;
+            st.draw_count = 4;
+            st.topology = 5;
+            int ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("triangle strip: both triangles drawn", ran && near_(px[4], drawn) && near_(px[3], drawn), 1);
+            ran = run(&st, rs[1]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("triangle strip, cull back: the odd triangle keeps its facing", ran && near_(px[4], drawn) && near_(px[3], drawn), 1);
+            st.topology = 4;
+            ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("control: the same vertices as a list draw one triangle", ran && near_(px[4], drawn) && near_(px[3], blue), 1);
+            unsigned short* si = (unsigned short*)(mem + 0x6200);
+            si[0] = 0; si[1] = 1; si[2] = 2; si[3] = 3;
+            st.topology = 5;
+            st.index_va = (unsigned long long)si;
+            st.index_format = 57;
+            st.index_bytes = 8;
+            st.index_count = 4;
+            ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("indexed triangle strip: refused (nothing drawn)", ran && near_(px[4], blue) && near_(px[3], blue), 1);
         }
         z.topology = 0;
         blk[1] = 2; /* wireframe */
