@@ -71,4 +71,6 @@ a2 XSpeechSynthesizerCreate gives a handle observed=1 expected=1 ok
 a2 null out pointer is E_POINTER observed=1 expected=1 ok
 a3 no installed voice: callback not called observed=1 expected=1 ok
 a3 null callback is E_INVALIDARG observed=1 expected=1 ok
+a4 SetDefaultVoice on our synthesizer observed=1 expected=1 ok
+a4 SetDefaultVoice on a foreign handle is E_INVALIDARG observed=1 expected=1 ok
 querying
