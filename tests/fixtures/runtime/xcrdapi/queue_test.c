@@ -8,6 +8,7 @@ __declspec(dllimport) void* GetProcAddress(HANDLE, const char*);
 __declspec(dllimport) HANDLE CreateFileW(const unsigned short*, DWORD, DWORD, void*, DWORD, DWORD,
                                          HANDLE);
 __declspec(dllimport) void Sleep(DWORD);
+__declspec(dllimport) void* VirtualAlloc(void*, unsigned long long, DWORD, DWORD);
 __declspec(dllimport) uint64_t GetTickCount64(void);
 typedef struct {
     void** vt;
@@ -270,6 +271,16 @@ void start(void) {
     mark(q, s, 1);
     pass &= ok("64th entry automatically submits both markers",
                wait_result(s, 1) == 0 && wait_result(s, 0) == 0 && dst[1] == 42);
+    {
+        /* A destination that is reserved but not committed (the title evicted its pages): the
+           request fails with ERROR_INVALID_ADDRESS; the worker does not fault. */
+        unsigned char* reserved = VirtualAlloc(0, 0x10000, 0x2000 /* MEM_RESERVE */, 0x04);
+        Request u = r;
+        u.destination = reserved + 0x100;
+        pass &= ok("unmapped destination fails the request, no fault",
+                   reserved != 0 && batch(q, s, &u) == (int)0x800701E7);
+        pass &= ok("queue still works after it", batch(q, s, &r) == 0 && dst[1] == 42);
+    }
 #ifdef WITH_ZLIB
     memset(dst, 0xa5, sizeof dst);
     r.flags |= 1;
