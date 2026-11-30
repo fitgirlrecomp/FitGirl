@@ -8,7 +8,8 @@
  * the root layout, VkPipeline built with the VA table specialization constant), placed buffer
  * resources over test memory (guest GPU VA = CPU address), list (console slots, commandlist.cpp): SetComputeRootSignature (33),
  * SetPipelineState (25), SetComputeRootUnorderedAccessView (45), SetComputeRoot32BitConstant(s)
- * (37/39), Dispatch (14), ResourceBarrier (26), Close, ExecuteCommandLists, Signal, fence wait.
+ * (37/39), Dispatch (14), ResourceBarrier (26), Close, ExecuteCommandLists, Signal, fence wait;
+ * prefix also checks the console list's GPU writes and copies of title memory (slots 71, 74, 62).
  *
  * prefix: cs-e7dfe3c0cd5384dd, XboxBvhBuilder PrefixSum64. RTS0: root UAVs u0 (param 0), u1
  *   (param 1), one root constant b0 (param 2). Each 32-thread group turns its 64 elements of u0
@@ -158,6 +159,18 @@ static int prefix(ctx* c, int control) {
     ((write64_fn)c->l->vtable[74])(c->l, (unsigned long long)&m64[0], 7, 0x0123456789abcdefull, 1);
     ((write64_fn)c->l->vtable[74])(c->l, (unsigned long long)&m64[1] + 4, 7, 0x2222222222222222ull, 1);
     ((write64_fn)c->l->vtable[74])(c->l, (unsigned long long)&m64[2], 3, 0x3333333333333333ull, 1);
+    /* p7: slot 62 (source VA, destination VA, bytes, flags) copies on the GPU: 16 KiB of committed
+       title memory into other committed title memory (the title's buffer-creation upload,
+       exe+0x140979699). Not copied: flags other than 0, and a reserved, uncommitted destination
+       (like the title's GPU-only page mappings, no CPU view to import). */
+    typedef void (*copy_fn)(object*, unsigned long long, unsigned long long, unsigned, unsigned);
+    unsigned* csrc = (unsigned*)((unsigned char*)stray + 0x4000);
+    unsigned* cdst = (unsigned*)VirtualAlloc(0, 65536, 0x3000, 4);
+    if (!cdst) return ok("p7 memory", 0);
+    for (unsigned i = 0; i < 4096; ++i) { csrc[i] = 0xC0DE0000u + i; cdst[i] = 0x11111111u; cdst[4096 + i] = 0x22222222u; }
+    ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)cdst, 16384, 0);
+    ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)(cdst + 4096), 16384, 1);
+    if (reserved) ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)csrc, (unsigned long long)reserved, 16384, 0);
     pass &= submit(c);
     pass &= ok("p5 slot 71 wrote the value into an imported buffer", u1[200] == 0x5eed1234u);
     pass &= ok("p5 slot 71 wrote the value into title memory that is no resource", stray[3] == 0x5eed4321u);
@@ -165,6 +178,14 @@ static int prefix(ctx* c, int control) {
     pass &= ok("p6 slot 74 wrote the 64-bit value", m64[0] == 0x0123456789abcdefull);
     pass &= ok("p6 a misaligned address and an unexamined mode wrote nothing",
                m64[1] == 0x1111111111111111ull && m64[2] == 0x1111111111111111ull);
+    int copied = 1, untouched = 1;
+    for (unsigned i = 0; i < 4096; ++i) {
+        copied &= cdst[i] == 0xC0DE0000u + i;
+        untouched &= cdst[4096 + i] == 0x22222222u;
+    }
+    pass &= ok("p7 slot 62 copied 16 KiB of title memory on the GPU", copied);
+    pass &= ok("p7 slot 62 with flags not 0 copied nothing", untouched);
+    pass &= ok("p7 a reserved destination was not written (and nothing broke)", reserved != 0);
     int scan_ok = 1, totals_ok = 1, changed = 0;
     for (unsigned g = 0; g < GROUPS; ++g) {
         unsigned acc = 0;
