@@ -153,10 +153,32 @@ TEST_CASE("rdna resource: S# to a Vulkan sampler") {
         CHECK_MESSAGE(x.error().find(what) != std::string::npos, x.error());
     };
     refused({6u, 0, 0, 0}, "clamp");      // ClampBorder
-    refused({1u << 9, 0, 0, 0}, "aniso"); // 2:1
+    refused({5u << 9, 0, 0, 0}, "aniso"); // ratio 5: beyond 16:1
     refused({1u << 15, 0, 0, 0}, "unnormalized");
     refused({1u << 29, 0, 0, 0}, "filter_mode"); // min reduction
-    refused({0, 0, 2u << 20, 0}, "mag filter");  // aniso-point
+    refused({0, 0, 1u << 24, 0}, "z filter");
+}
+
+TEST_CASE("rdna resource: anisotropic S# (the title's textured draw, boot s14)") {
+    // Ratio 2 (4:1) with anisotropic-linear mag and min filters, mip linear.
+    auto r = describe_sampler(std::array<uint32_t, 4>{2u << 9, 0, (3u << 20) | (3u << 22) | (2u << 26), 0});
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error()));
+    CHECK(r->mag_filter == VK_FILTER_LINEAR);
+    CHECK(r->min_filter == VK_FILTER_LINEAR);
+    CHECK(r->max_anisotropy == doctest::Approx(4.0));
+    // The same ratio with plain bilinear filters: no anisotropic filtering.
+    auto b = describe_sampler(std::array<uint32_t, 4>{2u << 9, 0, (1u << 20) | (1u << 22), 0});
+    REQUIRE(b.has_value());
+    CHECK(b->max_anisotropy == doctest::Approx(1.0));
+    // Anisotropic point: nearest, with anisotropy; ratio 4 is 16:1.
+    auto p = describe_sampler(std::array<uint32_t, 4>{4u << 9, 0, (2u << 20) | (2u << 22), 0});
+    REQUIRE(p.has_value());
+    CHECK(p->mag_filter == VK_FILTER_NEAREST);
+    CHECK(p->max_anisotropy == doctest::Approx(16.0));
+    // Anisotropic filters with ratio 0: 1:1, off.
+    auto z = describe_sampler(std::array<uint32_t, 4>{0, 0, (3u << 20) | (3u << 22), 0});
+    REQUIRE(z.has_value());
+    CHECK(z->max_anisotropy == doctest::Approx(1.0));
 }
 
 namespace {

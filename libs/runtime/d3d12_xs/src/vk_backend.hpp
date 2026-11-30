@@ -20,6 +20,8 @@ struct Backend {
     bool graphics = false;
     bool update_after_bind = false; // sampled image and sampler descriptors
     bool geometry_shader = false; // geometryShader enabled (rect list emulation)
+    bool sampler_anisotropy = false; // samplerAnisotropy enabled
+    float max_sampler_anisotropy = 1.0f;
     VkPhysicalDeviceLimits limits{};
     bool timeline_semaphore = false;
     bool pipeline_statistics = false; // VkPhysicalDeviceFeatures::pipelineStatisticsQuery enabled

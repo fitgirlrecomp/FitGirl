@@ -103,8 +103,9 @@ std::expected<SamplerState, std::string> describe_sampler(std::span<const uint32
             return refuse("S# clamp mode (border modes not implemented)", mode);
         r.address[k] = kMap[mode];
     }
-    if (const uint32_t v = field(s, 9, 3))
-        return refuse("S# max aniso ratio", v);
+    const uint32_t ratio = field(s, 9, 3); // MAX_ANISO_RATIO: 0..4 = 1x..16x
+    if (ratio > 4)
+        return refuse("S# max aniso ratio", ratio);
     if (const uint32_t v = field(s, 15, 1))
         return refuse("S# force unnormalized", v);
     if (const uint32_t v = field(s, 19, 1))
@@ -119,16 +120,14 @@ std::expected<SamplerState, std::string> describe_sampler(std::span<const uint32
         return refuse("S# lod bias sec", v);
     const uint32_t mag = field(s, 84, 2), min = field(s, 86, 2), z = field(s, 88, 2),
                    mip = field(s, 90, 2);
-    if (mag > 1)
-        return refuse("S# xy mag filter (anisotropic)", mag);
-    if (min > 1)
-        return refuse("S# xy min filter (anisotropic)", min);
+    // XY filters: 0 point, 1 bilinear, 2 anisotropic point, 3 anisotropic linear.
     if (z != 0)
         return refuse("S# z filter", z);
     if (mip > 2)
         return refuse("S# mip filter", mip);
-    r.mag_filter = mag == 0 ? vkenum::kFilterNearest : vkenum::kFilterLinear;
-    r.min_filter = min == 0 ? vkenum::kFilterNearest : vkenum::kFilterLinear;
+    r.mag_filter = mag == 0 || mag == 2 ? vkenum::kFilterNearest : vkenum::kFilterLinear;
+    r.min_filter = min == 0 || min == 2 ? vkenum::kFilterNearest : vkenum::kFilterLinear;
+    r.max_anisotropy = (mag >= 2 || min >= 2) && ratio != 0 ? static_cast<float>(1u << ratio) : 1.0f;
     r.mipmap_mode = mip == 2 ? vkenum::kMipmapLinear : vkenum::kMipmapNearest;
     r.min_lod = static_cast<float>(field(s, 32, 12)) / 256.0f; // u4.8
     r.max_lod = static_cast<float>(field(s, 44, 12)) / 256.0f;

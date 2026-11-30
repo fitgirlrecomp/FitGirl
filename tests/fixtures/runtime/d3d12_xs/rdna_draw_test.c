@@ -447,6 +447,20 @@ void start(void) {
     s_sharp(table + 16, 1);
     pass &= check("textured draw with linear filter executes", run(&t, tex), 1);
     pass &= check("bilinear sampling matches the oracle", texture_matches(probe, rt, ref, 1, 0, 0xffff0000), 1);
+    /* Anisotropic S# (the title's textured draw, boot s14): ratio 2 (4:1), anisotropic-linear xy
+     * filters. A screen-aligned quad has an isotropic footprint: the bilinear result. */
+    table[16] |= 2u << 9;
+    table[18] = (3u << 20) | (3u << 22);
+    pass &= check("textured draw with an anisotropic sampler executes", run(&t, tex), 1);
+    pass &= check("anisotropic 4:1 on an isotropic footprint matches bilinear", texture_matches(probe, rt, ref, 1, 0, 0xffff0000), 1);
+    table[16] = (table[16] & ~(7u << 9)) | (5u << 9); /* ratio 5: beyond 16:1 */
+    {
+        job r5 = t; /* clears to (0, 0, 1, 1) first */
+        unsigned xy[2] = {16, 16}, px[1] = {0};
+        pass &= check("ratio 5 sampler: list executes", run(&r5, tex), 1);
+        probe(rt, xy, 1, px);
+        pass &= check("ratio 5 sampler: draw refused (clear color stays)", near_(px[0], 0xffff0000), 1);
+    }
     s_sharp(table + 16, 0);
     t.late_texel = &texels[5];
     t.late_value = ref[5] = 0xff8040c0u;

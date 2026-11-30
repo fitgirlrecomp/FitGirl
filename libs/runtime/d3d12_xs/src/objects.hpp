@@ -131,6 +131,7 @@ struct SamplerState {
     uint32_t address[3];
     float min_lod, max_lod, lod_bias;
     uint32_t base_level_only;
+    float max_anisotropy; // xshader ABI 10: 1 = off
 };
 // The layer's linear layout of a sampled texture in guest memory; false for a format it lacks.
 inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) {
