@@ -16,8 +16,11 @@
 // That test also shows the NVIDIA null *image* descriptors are not zero bytes (ffffffff), so a
 // zeroed host heap is not a heap of null descriptors; the host side has to write them.
 // Also implemented: views of this layer's resources, buffer and texture (canonical entry with
-// the resource, its address and desc; guest bytes zero: AMD buffer and texture descriptors are
-// not encoded). Not implemented: default views (null desc), UAV counters. They stop with a
+// the resource, its address and desc). Guest bytes: a Texture2D / Texture2DArray SRV gets its
+// RDNA2 T# (rt/rdna_descriptors.hpp; the title copies these bytes into the tables its shaders
+// read, boot s15) when the view is in the encoder's subset, else zeros (a null T#, counted in
+// srv_tsharp_not_encoded and logged). Buffer views and UAVs: zeros (V# and storage T# not
+// encoded yet). Not implemented: default views (null desc), UAV counters. They stop with a
 // diagnostic instead of pretending.
 //
 // Console slot 70 (exe+0x144ecc800, called from the texture-view builder at exe+0x144ecc510
@@ -28,8 +31,8 @@
 // virtual address at +0x28 (exe+0x144ecc8f0: the resource's GetGPUVirtualAddress, or its
 // address remapped through a title range table), and a u32 at +0x3c (3, or another value from
 // texture flags; meaning unknown). Recorded: the canonical entry, with both structs and the
-// address. Guest bytes: zero, because AMD texture descriptors are not encoded here (known gap:
-// a title that reads the bytes back would see a null descriptor).
+// address. Guest bytes: the T# (2D textures) or V# (buffers: the builder passes buffer descs
+// through this slot too) the encoders below produce, else zeros.
 //
 // View descs: the public layouts (SRV/UAV 40 bytes, RTV/DSV 24). The title's first SRV calls confirm the SRV
 // header (Format, ViewDimension, Shader4ComponentMapping = 0x1688, the D3D12 default mapping).
@@ -43,6 +46,7 @@
 
 #include "objects.hpp"
 #include "stats.hpp"
+#include <rt/rdna_descriptors.hpp>
 
 namespace d3d {
 namespace {
@@ -158,6 +162,70 @@ void write_null_view(const ViewCall& v, const void* desc, const HeapSlot& slot) 
     stats::add(stats::kViewsNull);
 }
 
+// The guest bytes of a texture SRV: the RDNA2 T# the console GPU would read (rt/rdna_descriptors.hpp)
+// when the view is in the encoder's subset; otherwise they stay zero (a null T#), counted and
+// logged with what was not encodable.
+void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc& rd, const HeapSlot& slot) {
+    uint32_t w[10] = {};
+    __builtin_memcpy(w, desc, sizeof w);
+    const uint32_t format = w[0], dim = w[1], mapping = w[2];
+    // Texture2D: MostDetailedMip, MipLevels, PlaneSlice @16; Texture2DArray: MostDetailedMip,
+    // MipLevels, FirstArraySlice, ArraySize, PlaneSlice @16.
+    const bool array = dim == 5;
+    const uint32_t first_mip = w[4], mips = w[5], first_slice = array ? w[6] : 0,
+                   slices = array ? w[7] : 1, plane = array ? w[8] : w[6];
+    const uint32_t resource_mips = rd.mip_levels != 0 ? rd.mip_levels : 1;
+    const uint32_t levels = mips == 0xffffffffu ? resource_mips - (first_mip < resource_mips ? first_mip : 0) : mips;
+    const char* why = (dim != 4 && dim != 5)                 ? "view dimension (Texture2D / 2DArray only)"
+                      : rd.sample_count > 1                  ? "multisampled resource"
+                      : first_mip != 0 || first_slice != 0   ? "most detailed mip / first slice not 0"
+                      : plane != 0                           ? "plane slice not 0"
+                      : levels == 0 || levels > resource_mips ? "mip range"
+                      : slices == 0 || slices > rd.depth_or_array_size ? "array range"
+                      : slot.increment < 32                  ? "descriptor slot smaller than a T#"
+                                                             : nullptr;
+    uint32_t t[8] = {};
+    if (why == nullptr) {
+        const rt::TextureSrv s{address, format, static_cast<uint32_t>(rd.width), rd.height, levels,
+                               slices, array, mapping};
+        if (!rt::encode_texture_srv(s, t))
+            why = "format, address or size outside the T# encoder";
+    }
+    if (why != nullptr) {
+        static constinit uint64_t refused = 0;
+        stats::add(stats::kSrvNotEncoded);
+        if (rt::should_log(rt::bump(&refused), 16))
+            Line().str("d3d12_xs.dll: CreateShaderResourceView: T# NOT encoded (null descriptor left): ")
+                .str(why).kv("format", format).kv("dim", dim).kv("width", rd.width).kv("height", rd.height)
+                .kv("address", address).emit();
+        return;
+    }
+    __builtin_memcpy(slot.guest, t, sizeof t);
+    stats::add(stats::kSrvEncoded);
+}
+
+// The guest bytes of a buffer SRV / UAV: its RDNA2 V# (structured and raw views; typed ones stay
+// zero, counted and logged). The title copies these into its tables too: the composite pass's VS
+// (1493f104) reads a structured float4x4 buffer through table dword 0 (metadata record 0x300).
+void encode_buffer_bytes(const ViewCall& v, const uint8_t* desc, uint64_t address, const HeapSlot& slot) {
+    const BufferView b = buffer_view(v, desc);
+    uint32_t format = 0;
+    __builtin_memcpy(&format, desc, 4);
+    uint32_t d[4] = {};
+    const rt::BufferSrv s{address, b.first_element, b.num_elements, b.stride, format, (b.flags & 1) != 0};
+    if (slot.increment < 16 || !rt::encode_buffer_view(s, d)) {
+        static constinit uint64_t refused = 0;
+        stats::add(stats::kVsharpNotEncoded);
+        if (rt::should_log(rt::bump(&refused), 16))
+            Line().str("d3d12_xs.dll: ").str(v.name).str(": V# NOT encoded (null descriptor left)")
+                .kv("format", format).kv("first", b.first_element).kv("count", b.num_elements)
+                .kv("stride", b.stride).kv("flags", b.flags).emit();
+        return;
+    }
+    __builtin_memcpy(slot.guest, d, sizeof d);
+    stats::add(stats::kVsharpEncoded);
+}
+
 // A view of one of our resources. The view dimension must suit the resource dimension (a
 // mismatch is logged, as the D3D12 debug layer would report it, and recorded as passed). Raw
 // and structured buffer views are range-checked against the resource width (typed views would
@@ -193,6 +261,10 @@ void write_resource_view(const ViewCall& v, const void* resource, const void* de
     }
     for (uint32_t i = 0; i < slot.increment; ++i)
         slot.guest[i] = 0;
+    if (v.type == ViewType::srv && wants == 3)
+        encode_srv_bytes(static_cast<const uint8_t*>(desc), address, rd, slot);
+    if (wants == 1 && (v.type == ViewType::srv || v.type == ViewType::uav))
+        encode_buffer_bytes(v, static_cast<const uint8_t*>(desc), address, slot);
     CanonicalDescriptor* c = slot.canonical;
     *c = CanonicalDescriptor{};
     c->kind = wants == 1 ? v.buffer_kind : v.texture_kind;
@@ -369,6 +441,12 @@ void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t de
     }
     for (uint32_t i = 0; i < slot.increment; ++i)
         slot.guest[i] = 0;
+    // The view struct starts with the SRV desc: the same encoders as CreateShaderResourceView, at
+    // the address the builder passes (buffers through this slot too, boot s15).
+    if (rd->dimension == 1)
+        encode_buffer_bytes(kSrv, v, address, slot);
+    else if (rd->dimension == 3)
+        encode_srv_bytes(v, address, *rd, slot);
     CanonicalDescriptor* c = slot.canonical;
     *c = CanonicalDescriptor{};
     c->kind = DescriptorKind::srv_at_address;

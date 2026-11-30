@@ -12,6 +12,10 @@ foreach(np RANGE 1 8)
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rect_list.geom" VERBATIM)
     list(APPEND _gs_headers "${_d3_gen}/rect_list_geom_${np}.h")
 endforeach()
+# Every shared runtime header and every header of this module: the PE build is a custom command,
+# so header dependencies are listed, not scanned (a missing one left the DLL stale, 2026-11-30).
+file(GLOB _d3_headers CONFIGURE_DEPENDS "${HARNESS_RUNTIME_COMMON}/include/rt/*.hpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h")
 set(_d3_args
                     SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics_stream.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/presentation.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/bindings.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12_xs.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/fence.cpp"
@@ -31,7 +35,7 @@ set(_d3_args
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/command_signature.cpp"
                             "${HARNESS_RUNTIME_COMMON}/src/com.cpp"
                     INCLUDES "${HARNESS_RUNTIME_VK_INCLUDE}" "${CMAKE_BINARY_DIR}/runtime/d3d12_xs-gen"
-                    DEPENDS ${_gs_headers} "${HARNESS_RUNTIME_COMMON}/include/rt/spirv_stage.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_memory.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_graphics.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/dxgi_formats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/texture_layout.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
+                    DEPENDS ${_gs_headers} ${_d3_headers} "${HARNESS_RUNTIME_COMMON}/include/rt/spirv_stage.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_memory.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_graphics.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/dxgi_formats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/texture_layout.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
                     DEF "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_xs.def")
 harness_runtime_dll(d3d12_xs d3d12_xs ${_d3_args})
 # Negative control for the validation-layer test: records a barrier into a closed list.

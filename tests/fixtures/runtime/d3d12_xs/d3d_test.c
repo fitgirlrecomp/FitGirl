@@ -221,6 +221,29 @@ void start(void) {
             for (unsigned i = 0; i < 32; ++i)
                 zero &= views[6 * 32 + i] == 0 && views[5 * 32 + i] == 0 && views[7 * 32 + i] == 0xAB;
             pass &= ok("v18 SRV at address (slot 70): guest slot zero, neighbours unchanged", zero);
+            /* Slot 70 with a buffer desc (the builder passes those too): a structured SRV
+               (stride 64, 30 elements from element 1) gets its V#; with a 256-aligned 2D texture
+               desc, its T#. */
+            {
+                const unsigned long long al = ((unsigned long long)backing + 255) & ~255ull;
+                /* D3D12_RESOURCE_DESC: Dimension, Alignment, Width, Height | Depth << 32 | Mips << 48,
+                   Format | SampleCount << 32, Quality | Layout << 32, Flags. */
+                unsigned long long brd70[7] = {1, 0, sizeof backing, 1 | (1ull << 32) | (1ull << 48), 0 | (1ull << 32), 1ull << 32, 0};
+                unsigned sv[16] = {0, 1, 0x1688, 0, 1, 0, 30, 64, 0, 0, (unsigned)al, (unsigned)(al >> 32), 0, 0, 0, 0};
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[70])(dev, brd70, sv, at3 + 0 * 32);
+                const unsigned* w0 = (const unsigned*)(views + 0 * 32);
+                const unsigned long long b0 = al + 64;
+                pass &= ok("v18 slot 70 structured buffer: V#",
+                           w0[0] == (unsigned)b0 && w0[1] == ((unsigned)((b0 >> 32) & 0xffff) | (64u << 16)) &&
+                           w0[2] == 30 && w0[3] == 0x0002403cu);
+                unsigned long long trd[7] = {3, 0, 64, 64 | (1ull << 32) | (1ull << 48), 28 | (1ull << 32), 0, 0};
+                unsigned long long tvx[8] = {28 | (4ull << 32), 0x1688, 1ull << 32 /* MipLevels 1 */, 0, 0, al, 0, 3ull << 32};
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[70])(dev, trd, tvx, at3 + 2 * 32);
+                const unsigned* w2 = (const unsigned*)(views + 2 * 32);
+                pass &= ok("v18 slot 70 aligned Texture2D: T#",
+                           w2[0] == (unsigned)(al >> 8) && w2[1] == ((unsigned)((al >> 40) & 0xff) | (56u << 20) | (3u << 30)) &&
+                           w2[2] == ((63u >> 2) | (63u << 14) | (1u << 31)) && w2[3] == (0xfacu | (9u << 28)));
+            }
             /* Raw UAV of a placed buffer resource (the boot's first resource view). */
             res_desc brd = {1, 0, sizeof backing, 1, 1, 1, 0, 1, 0, 1, 0};
             object* buf = 0;
@@ -231,10 +254,27 @@ void start(void) {
                 for (unsigned i = 0; i < 32; ++i)
                     views[7 * 32 + i] = 0xAB;
                 ((void (*)(object*, const void*, const void*, const void*, unsigned long long))dev->vtable[19])(dev, buf, 0, raw, at3 + 7 * 32);
+                /* The slot holds the RDNA2 V# (table 44): base, stride 0, records in bytes, the
+                   title's word-3 template; the rest of the slot zero. */
+                const unsigned* vs = (const unsigned*)(views + 7 * 32);
+                const unsigned long long ba = (unsigned long long)backing;
+                int vsharp = vs[0] == (unsigned)ba && vs[1] == (unsigned)((ba >> 32) & 0xffff) &&
+                             vs[2] == sizeof backing && vs[3] == 0x0002403cu;
                 zero = 1;
+                for (unsigned i = 16; i < 32; ++i)
+                    zero &= views[7 * 32 + i] == 0;
                 for (unsigned i = 0; i < 32; ++i)
-                    zero &= views[7 * 32 + i] == 0 && views[6 * 32 + i] == 0;
-                pass &= ok("v18 raw buffer UAV: guest slot zero, neighbours unchanged", zero);
+                    zero &= views[6 * 32 + i] == 0;
+                pass &= ok("v18 raw buffer UAV: guest slot holds its V#, neighbours unchanged", vsharp && zero);
+                /* A typed buffer view (R32_UINT, no stride): stride 4, records in elements. */
+                unsigned typed[10] = {42, 1, 0, 0, sizeof backing / 4, 0, 0, 0, 0, 0};
+                for (unsigned i = 0; i < 32; ++i)
+                    views[1 * 32 + i] = 0xAB;
+                ((void (*)(object*, const void*, const void*, const void*, unsigned long long))dev->vtable[19])(dev, buf, 0, typed, at3 + 1 * 32);
+                const unsigned* ts = (const unsigned*)(views + 1 * 32);
+                pass &= ok("v18 typed buffer UAV: V# with the element stride",
+                           ts[0] == (unsigned)ba && ts[1] == ((unsigned)((ba >> 32) & 0xffff) | (4u << 16)) &&
+                           ts[2] == sizeof backing / 4 && ts[3] == 0x0002403cu);
                 pass &= ok("v18 placed buffer Release -> 0", ((refcount_fn)buf->vtable[2])(buf) == 0);
             }
             pass &= ok("v18 view heap Release -> 0", ((refcount_fn)heap3->vtable[2])(heap3) == 0);
@@ -272,19 +312,31 @@ void start(void) {
             unsigned char* p = (unsigned char*)((gpuva_fn)cr->vtable[11])(cr);
             p[0] = 1; p[262143] = 2; /* the whole bound is writable */
             pass &= ok("v20 committed memory is 64 KiB aligned and writable", ((unsigned long long)p & 0xffff) == 0 && p[262143] == 2);
-            /* Texture2D SRV of it (the boot's first texture view) into a title-memory heap. */
-            static unsigned char tv[32 * 2];
+            /* Texture2D SRV of it (the boot's first texture view) into a title-memory heap: the slot
+               holds the RDNA2 T# (table 45: address >> 8, 8_8_8_8 format 56, width / height - 1,
+               resource level, dst_sel XYZW, 2D type), as the console GPU reads it. An sRGB view
+               (outside the encoder) leaves zeros, a null T#. */
+            static unsigned char tv[32 * 3];
             for (unsigned i = 0; i < sizeof tv; ++i)
                 tv[i] = 0xAB;
-            unsigned th[8] = {0, 2, 1, 1, (unsigned)(unsigned long long)tv, (unsigned)((unsigned long long)tv >> 32), sizeof tv, 0};
+            unsigned th[8] = {0, 3, 1, 1, (unsigned)(unsigned long long)tv, (unsigned)((unsigned long long)tv >> 32), sizeof tv, 0};
             object* theap = 0;
             if (((heap_create_fn)dev->vtable[14])(dev, th, heap_iid, (void**)&theap) == 0 && theap) {
                 unsigned srv2d[10] = {28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
+                unsigned srgb[10] = {29, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0};
                 ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, srv2d, (unsigned long long)tv + 32);
-                int z = 1;
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[18])(dev, cr, srgb, (unsigned long long)tv + 64);
+                const unsigned long long va = (unsigned long long)p >> 8;
+                const unsigned want[8] = {(unsigned)va, (unsigned)((va >> 32) & 0xff) | (56u << 20) | (3u << 30),
+                                          (255u >> 2) | (255u << 14) | (1u << 31), 0xfacu | (9u << 28), 0, 0, 0, 0};
+                const unsigned* got = (const unsigned*)(tv + 32);
+                int words = 1, z = 1, kept = 1;
+                for (unsigned i = 0; i < 8; ++i)
+                    words &= got[i] == want[i];
                 for (unsigned i = 0; i < 32; ++i)
-                    z &= tv[32 + i] == 0 && tv[i] == 0xAB;
-                pass &= ok("v20 Texture2D SRV of the committed texture: slot written, neighbour kept", z);
+                    z &= tv[64 + i] == 0, kept &= tv[i] == 0xAB;
+                pass &= ok("v20 Texture2D SRV of the committed texture: slot holds its T#", words);
+                pass &= ok("v20 sRGB SRV (not encodable): null T#; neighbour slot kept", z && kept);
                 ((refcount_fn)theap->vtable[2])(theap);
             }
             /* RTV of it into a CPU RTV heap the layer allocates (type 2, increment 128). */

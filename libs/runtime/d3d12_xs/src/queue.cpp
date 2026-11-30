@@ -211,7 +211,8 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
         const auto* plane = reinterpret_cast<const uint64_t*>(entries[2]);
         if (plane != nullptr)
             resource_dump_ppm(reinterpret_cast<const void*>(plane[0]), "frame");
-        if (every != 0) {
+        if (every != 0 && n % every == 0) { // not at presents 1-3: the boot frames are near the
+                                            // title's watchdog (rdna_draw.cpp, target dumps)
             stats::print_summary(); // runs ended by a timeout never reach the detach summary
             rdna_trace_dump(plane != nullptr ? reinterpret_cast<const void*>(plane[0]) : nullptr);
         }

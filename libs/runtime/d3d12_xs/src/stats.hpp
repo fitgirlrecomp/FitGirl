@@ -49,6 +49,10 @@ enum Counter : unsigned {
     kGraphicsDrawsSkipped, // bridge draws refused before recording (the list stays valid)
     kRdnaIndexedRequested, // DrawIndexedInstanced on the RDNA path
     kRdnaIndexedRecorded,  // of those, recorded (also counted in rdna_draws_recorded)
+    kSrvEncoded,           // texture SRVs whose guest bytes are an RDNA2 T#
+    kSrvNotEncoded,        // texture SRVs left with zero bytes (outside the encoder's subset)
+    kVsharpEncoded,        // buffer SRVs / UAVs whose guest bytes are an RDNA2 V#
+    kVsharpNotEncoded,     // buffer views left with zero bytes (typed, or outside the encoder)
     kCount
 };
 
