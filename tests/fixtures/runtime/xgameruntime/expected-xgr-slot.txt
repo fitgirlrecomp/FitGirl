@@ -73,4 +73,7 @@ a3 no installed voice: callback not called observed=1 expected=1 ok
 a3 null callback is E_INVALIDARG observed=1 expected=1 ok
 a4 SetDefaultVoice on our synthesizer observed=1 expected=1 ok
 a4 SetDefaultVoice on a foreign handle is E_INVALIDARG observed=1 expected=1 ok
+a5 SSML stream: a 44-byte WAVE file with no samples observed=1 expected=1 ok
+a5 small buffer: E_NOT_SUFFICIENT_BUFFER observed=1 expected=1 ok
+a5 close the stream observed=1 expected=1 ok
 calling an unimplemented slot
