@@ -13,6 +13,7 @@
 // Slots 70, 75, 126 and 142 are called between those with arguments whose meaning is not
 // established: they are counted as unresolved operations (stats) and logged, never treated as
 // implemented.
+#include <rt/texture_swizzle.hpp>
 #include <rt/diag.hpp>
 #include <rt/rdna_draw_rules.hpp>
 
@@ -636,10 +637,28 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32
         stats::add(stats::kNullTextures);
         return nullptr;
     }
+    // A T# of a texture in the console's tiled layout (views.cpp: SW_MODE and MAX_MIP set,
+    // rt/texture_swizzle.hpp): the decoder takes linear T#s only, so it reads a copy with those
+    // fields cleared, and the texel copy detiles (graphics.cpp texture_image).
+    uint32_t t_sharp[8];
+    __builtin_memcpy(t_sharp, words.t, sizeof t_sharp);
+    const uint32_t sw_mode = (t_sharp[3] >> 20) & 0x1f, max_mip = (t_sharp[5] >> 4) & 0xf;
+    t_sharp[3] &= ~(0x1fu << 20);
+    t_sharp[5] &= ~(0xfu << 4);
     // A 3D pair takes the ABI 13 description (depth, view_type); the ABI 12 one refuses 3D T#s.
-    if (volume ? !describe_texture_view(words.t, &out.view, why, why_bytes)
-               : !describe_texture(words.t, &out.view, why, why_bytes))
+    if (volume ? !describe_texture_view(t_sharp, &out.view, why, why_bytes)
+               : !describe_texture(t_sharp, &out.view, why, why_bytes))
         return why[0] != 0 ? why : "T# refused";
+    if (sw_mode != 0) {
+        if (volume)
+            return "3D T# in a tiled layout";
+        if (sw_mode != rt::kSw4KbS && sw_mode != rt::kSw4KbD && sw_mode != rt::kSw64KbS && sw_mode != rt::kSw64KbD)
+            return "T# swizzle mode not modelled (rt/texture_swizzle.hpp: XOR-free 4 / 64 KiB modes)";
+        if (max_mip + 1 < out.view.levels)
+            return "tiled T#: MAX_MIP below LAST_LEVEL";
+        out.sw_mode = sw_mode;
+        out.tiled_mips = max_mip + 1;
+    }
     if (!volume) {
         out.view.depth = 1;
         out.view.view_type = arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
@@ -683,9 +702,15 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32
                 .kv("width", out.view.width).kv("height", out.view.height).kv("vk_format", out.view.format).emit();
     }
     // Guest memory holds the layer's linear layout (rt/texture_layout.hpp: what xg_xs writes), so
-    // the levels of a mipmapped texture are where that layout puts them.
+    // the levels of a mipmapped texture are where that layout puts them; or, for a tiled T#, the
+    // console's layout of the whole resource (every mip: the tail depends on the count).
     rt::TextureShape shape{};
-    const uint64_t bytes = guest_texture_shape(out.view, &shape) ? rt::layout_bytes(shape) : 0;
+    uint64_t bytes = guest_texture_shape(out.view, &shape) ? rt::layout_bytes(shape) : 0;
+    if (bytes != 0 && out.sw_mode != 0) {
+        shape.mip_levels = static_cast<uint16_t>(out.tiled_mips);
+        rt::TiledLayout tiled{};
+        bytes = rt::tiled_layout(shape, out.sw_mode, &tiled) ? rt::tiled_bytes(tiled) : 0;
+    }
     if (bytes == 0)
         return "no layout for this texture format";
     // Behind a GPU page mapping that is not one run of pool pages: gathered piece by piece (the

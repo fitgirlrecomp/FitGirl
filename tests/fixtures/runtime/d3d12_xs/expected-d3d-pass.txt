@@ -46,6 +46,7 @@ v18 null UAV: destination slot zero, neighbours unchanged observed=1 expected=1 
 v18 SRV at address (slot 70): guest slot zero, neighbours unchanged observed=1 expected=1 ok
 v18 slot 70 structured buffer: V# observed=1 expected=1 ok
 v18 slot 70 aligned Texture2D: T# observed=1 expected=1 ok
+v18 slot 70 Texture2D of a layout-0 resource: tiled T# (SW_64KB_D) observed=1 expected=1 ok
 v18 placed buffer for a UAV observed=1 expected=1 ok
 v18 raw buffer UAV: guest slot holds its V#, neighbours unchanged observed=1 expected=1 ok
 v18 typed buffer UAV: V# with the element stride observed=1 expected=1 ok
@@ -68,6 +69,8 @@ v20b Texture1DArray UAV (outside the encoder): null T# observed=1 expected=1 ok
 v20 SRV from mip 2: T# of the 16x16 texture at mip 2's offset, 2 levels observed=1 expected=1 ok
 v20 2DArray SRV from slice 2: T# at slice 2's offset, 2 layers, 7 levels observed=1 expected=1 ok
 v20 array SRV of part of the mip chain from slice 1: refused (null T#) observed=1 expected=1 ok
+v20 layout-0 texture: whole 2DArray SRV is a tiled T# (SW_64KB_D, MAX_MIP 6) observed=1 expected=1 ok
+v20 layout-0 texture: SRV from mip 2 refused (null T#) observed=1 expected=1 ok
 v20 RTV of the committed texture and a null RTV observed=1 expected=1 ok
 v20 committed resource Release -> 0 observed=1 expected=1 ok
 v21 serialize 1.1 root signature observed=1 expected=1 ok

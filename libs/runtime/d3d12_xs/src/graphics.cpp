@@ -3,6 +3,7 @@
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
 #include <rt/spirv_stage.hpp>
+#include <rt/texture_swizzle.hpp>
 
 #include "../include/xruntime_graphics.h"
 #include "objects.hpp"
@@ -34,6 +35,8 @@ struct Gpu {
     VkCommandPool commands;
     VkBuffer buffer; // image_kind: the staging buffer of gathered texels (texture_image)
     VkDeviceMemory staging_memory; // its memory
+    VkBuffer detiled; // image_kind: rows of detiled texels (texture_image, tiled T#s)
+    VkDeviceMemory detiled_memory; // its memory
     XrgPipelineDesc desc;
     XrgImageDesc image_desc;
     bool borrowed; // image: the VkImage and its memory belong to `root` (a title resource)
@@ -68,6 +71,10 @@ uint32_t release(Gpu* p) {
             b.destroy_buffer(b.device, p->buffer, nullptr);
         if (p->staging_memory)
             b.free_memory(b.device, p->staging_memory, nullptr);
+        if (p->detiled)
+            b.destroy_buffer(b.device, p->detiled, nullptr);
+        if (p->detiled_memory)
+            b.free_memory(b.device, p->detiled_memory, nullptr);
         if (p->memory && !p->borrowed)
             b.free_memory(b.device, p->memory, nullptr);
         if (p->root) {
@@ -1150,6 +1157,113 @@ static VkSampler sampler_for(const SamplerState& s) {
     return found;
 }
 
+// Detiling of textures in the console's tiled layout (rt/texture_swizzle.hpp; detile.comp, one
+// pipeline for the device, made on first use): guest memory -> rows of elements, by buffer device
+// address. The push constants are detile.comp's Params, 76 bytes at the offsets glslang assigns.
+#include "detile_comp.h"
+struct DetileParams {
+    uint64_t src, dst;
+    uint32_t width, height, dst_pitch, element_log2, log2_block, block_w_log2, block_h_log2, pitch_blocks, tail,
+        tail_x, tail_y;
+    uint32_t pattern[4];
+};
+static_assert(__builtin_offsetof(DetileParams, pattern) == 60);
+constexpr uint32_t kDetileParamBytes = 76;
+constinit void* g_detile_lock = nullptr;
+constinit VkPipeline g_detile = VK_NULL_HANDLE;
+constinit VkPipelineLayout g_detile_layout = VK_NULL_HANDLE;
+constinit bool g_detile_failed = false;
+
+bool detile_pipeline(VkPipeline* pipeline, VkPipelineLayout* layout) {
+    const auto& b = vkb::get();
+    AcquireSRWLockExclusive(&g_detile_lock);
+    if (g_detile == VK_NULL_HANDLE && !g_detile_failed) {
+        VkResult r = b.buffer_device_address ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, kDetileParamBytes};
+        if (r == VK_SUCCESS) {
+            VkPipelineLayoutCreateInfo li{};
+            li.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            li.pushConstantRangeCount = 1;
+            li.pPushConstantRanges = &range;
+            r = b.create_pipeline_layout(b.device, &li, nullptr, &g_detile_layout);
+        }
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (r == VK_SUCCESS) {
+            VkShaderModuleCreateInfo mi{};
+            mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            mi.codeSize = sizeof detile_comp;
+            mi.pCode = detile_comp;
+            r = b.create_shader_module(b.device, &mi, nullptr, &module);
+        }
+        if (r == VK_SUCCESS) {
+            VkComputePipelineCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            ci.stage.module = module;
+            ci.stage.pName = "main";
+            ci.layout = g_detile_layout;
+            r = b.create_compute_pipelines(b.device, VK_NULL_HANDLE, 1, &ci, nullptr, &g_detile);
+            b.destroy_shader_module(b.device, module, nullptr);
+        }
+        if (r != VK_SUCCESS) {
+            g_detile_failed = true;
+            rt::Line().str("d3d12_xs.dll: detile pipeline FAILED (tiled textures are refused)")
+                .kv("VkResult", static_cast<uint32_t>(r)).kv("bda", b.buffer_device_address).emit();
+        }
+    }
+    *pipeline = g_detile;
+    *layout = g_detile_layout;
+    ReleaseSRWLockExclusive(&g_detile_lock);
+    return *pipeline != VK_NULL_HANDLE;
+}
+
+// A buffer the detile pass reads or writes by device address, with its own memory.
+bool address_buffer(uint64_t bytes, VkBufferUsageFlags usage, VkBuffer* out, VkDeviceMemory* memory) {
+    const auto& b = vkb::get();
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = bytes;
+    bi.usage = usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (b.create_buffer(b.device, &bi, nullptr, out) != VK_SUCCESS) {
+        *out = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    b.buffer_memory_requirements(b.device, *out, &req);
+    VkMemoryAllocateFlagsInfo flags{};
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext = &flags;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits);
+    if (ai.memoryTypeIndex == ~0u || b.allocate_memory(b.device, &ai, nullptr, memory) != VK_SUCCESS) {
+        *memory = VK_NULL_HANDLE;
+        return false;
+    }
+    return b.bind_buffer_memory(b.device, *out, *memory, 0) == VK_SUCCESS;
+}
+
+uint64_t device_address(VkBuffer buffer) {
+    const auto& b = vkb::get();
+    VkBufferDeviceAddressInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    ai.buffer = buffer;
+    return b.buffer_device_address_of(b.device, &ai);
+}
+
+// Rows of detiled elements of one level: dwords per row (elements of under 4 bytes pack into
+// dwords; the padding is zero) and bytes, 16-byte aligned (a BC block), per level and layer.
+uint32_t detiled_pitch_dwords(const rt::TiledLayout& r, uint32_t level) {
+    return static_cast<uint32_t>((uint64_t{r.levels[level].width} << r.element_log2) + 3) / 4;
+}
+uint64_t detiled_level_bytes(const rt::TiledLayout& r, uint32_t level) {
+    return (uint64_t{detiled_pitch_dwords(r, level)} * 4 * r.levels[level].height + 15) & ~uint64_t{15};
+}
+
 // One texture of a draw, held by the recording. For guest texels: a new image filled by a copy
 // from the imported guest buffer, recorded here (before the render pass), so the data read is what
 // the memory holds when the list executes. For a render target resource: a view of its image
@@ -1253,7 +1367,13 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         VkBuffer source = reinterpret_cast<VkBuffer>(t.buffer);
         uint64_t base = t.offset;
         VkDeviceMemory staging_memory = VK_NULL_HANDLE;
-        if (t.gather_count != 0) {
+        if (t.gather_count != 0 && t.sw_mode != 0) {
+            // Read by the detile pass below: addressable.
+            const bool ok = address_buffer(t.gather_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                           &image->buffer, &image->staging_memory);
+            if (!ok)
+                return nullptr; // held by the recording: released with it
+        } else if (t.gather_count != 0) {
             VkBufferCreateInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
             bi.size = t.gather_bytes;
@@ -1276,6 +1396,8 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
                 return nullptr;
             }
             image->staging_memory = staging_memory;
+        }
+        if (t.gather_count != 0) {
             uint64_t dst = 0;
             for (uint32_t k = 0; k < t.gather_count; ++k) {
                 const VkBufferCopy piece{t.gather[k].offset, dst, t.gather[k].bytes};
@@ -1291,9 +1413,72 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
             source = image->buffer;
             base = 0;
         }
+        // Tiled texels (t.sw_mode, rt/texture_swizzle.hpp): every level of every layer is detiled by
+        // a compute pass into rows of elements in a second buffer (detiled_level_bytes apart, in
+        // layer-major order), which the copy below reads with the rows' pitch. The layout is the
+        // whole resource's (t.tiled_mips levels); the view copies its own levels.
+        rt::TiledLayout tiled{};
+        const bool detile = t.sw_mode != 0 && !t.null_texture;
+        if (detile) {
+            rt::TextureShape whole = shape;
+            whole.mip_levels = static_cast<uint16_t>(t.tiled_mips);
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            if (!rt::tiled_layout(whole, t.sw_mode, &tiled) || !detile_pipeline(&pipeline, &layout))
+                return nullptr;
+            uint64_t total = 0;
+            for (uint32_t level = 0; level < t.view.levels; ++level)
+                total += detiled_level_bytes(tiled, level);
+            total *= t.view.layers;
+            if (!address_buffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &image->detiled, &image->detiled_memory))
+                return nullptr;
+            const uint64_t from = device_address(source) + base, to = device_address(image->detiled);
+            if (from == 0 || to == 0)
+                return nullptr;
+            VkMemoryBarrier mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                   &mb, 0, nullptr, 0, nullptr);
+            b.cmd_bind_pipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            DetileParams p{};
+            p.element_log2 = tiled.element_log2;
+            p.log2_block = tiled.log2_block;
+            while ((1u << p.block_w_log2) < tiled.block_w)
+                ++p.block_w_log2;
+            while ((1u << p.block_h_log2) < tiled.block_h)
+                ++p.block_h_log2;
+            __builtin_memcpy(p.pattern, tiled.pattern, sizeof p.pattern);
+            uint64_t out = 0;
+            for (uint32_t layer = 0; layer < t.view.layers; ++layer)
+                for (uint32_t level = 0; level < t.view.levels; ++level) {
+                    const rt::TiledLevel& lv = tiled.levels[level];
+                    p.src = from + uint64_t{layer} * tiled.slice_bytes + lv.offset;
+                    p.dst = to + out;
+                    p.width = lv.width;
+                    p.height = lv.height;
+                    p.dst_pitch = detiled_pitch_dwords(tiled, level);
+                    p.pitch_blocks = lv.pitch_blocks;
+                    p.tail = lv.in_tail ? 1 : 0;
+                    p.tail_x = lv.tail_x;
+                    p.tail_y = lv.tail_y;
+                    b.cmd_push_constants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, kDetileParamBytes, &p);
+                    b.cmd_dispatch(cb, (p.dst_pitch + 63) / 64, p.height, 1);
+                    out += detiled_level_bytes(tiled, level);
+                }
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb,
+                                   0, nullptr, 0, nullptr);
+            source = image->detiled;
+            base = 0;
+            stats::add(stats::kTexturesDetiled);
+        }
         constexpr uint32_t kBatch = 64;
         VkBufferImageCopy copies[kBatch]{};
         uint32_t n = 0;
+        uint64_t detiled_at = 0;
         for (uint32_t layer = 0; layer < (t.null_texture ? 0u : t.view.layers); ++layer)
             for (uint32_t level = 0; level < t.view.levels; ++level) {
                 rt::SubresourceLayout at{};
@@ -1301,6 +1486,14 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
                     return nullptr;
                 const uint32_t w = t.view.width >> level, h = t.view.height >> level;
                 copies[n].bufferOffset = base + at.offset;
+                copies[n].bufferRowLength = 0;
+                if (detile) { // rows of the detiled level (detile above), in texels
+                    const uint32_t texels_per_element = shape.format != 0 ? rt::format_info(shape.format).block : 1;
+                    copies[n].bufferOffset = detiled_at;
+                    copies[n].bufferRowLength = ((detiled_pitch_dwords(tiled, level) * 4) >> tiled.element_log2) *
+                                                texels_per_element;
+                    detiled_at += detiled_level_bytes(tiled, level);
+                }
                 copies[n].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
                 // A 3D level's slices follow one another in the layout (at.depth of them).
                 copies[n].imageExtent = {w ? w : 1, h ? h : 1, volume ? at.depth : 1};

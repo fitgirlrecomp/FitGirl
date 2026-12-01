@@ -265,6 +265,9 @@ struct RdnaDraw {
         GatherRun* gather;
         uint32_t gather_count;
         uint64_t gather_bytes;
+        // The console's tiled layout (T# SW_MODE, rt/texture_swizzle.hpp), 0 when linear: the texel
+        // copy detiles (graphics.cpp). tiled_mips: the resource's mip count (T# MAX_MIP + 1).
+        uint32_t sw_mode, tiled_mips;
     } textures[kMaxTextures];
 };
 // Writes `count` textures into a draw's set, recording any texel copies into `cb`; every object

@@ -243,6 +243,23 @@ static void s_sharp(unsigned* s, unsigned linear) {
     s[2] = (linear << 20) | (linear << 22);
     s[3] = 0;
 }
+/* Byte offset of element (x, y) in a tiled block from its address-bit order ("x0y1...": one
+ * coordinate bit per address bit above the element's `elog2` byte bits). */
+static unsigned swz_offset_(const char* order, unsigned elog2, unsigned x, unsigned y) {
+    unsigned off = 0, b = elog2;
+    for (const char* o = order; o[0] && o[1]; o += 2, ++b)
+        off |= (((o[0] == 'x' ? x : y) >> (unsigned)(o[1] - '0')) & 1u) << b;
+    return off;
+}
+/* Probes `n` pixels, 16 at a time (XRuntimeProbeTexture's limit); 1 on success. */
+static int probe16_(probe_fn probe, void* res, const unsigned* xy, unsigned n, unsigned* px) {
+    for (unsigned i = 0; i < n; i += 16)
+        if (probe(res, xy + 2 * i, n - i < 16 ? n - i : 16, px + i)) return 0;
+    return 1;
+}
+static unsigned tiled_texel_(unsigned mip, unsigned x, unsigned y) {
+    return (x * 7 + 3 + mip * 100) % 256 | (((y * 7 + 5) % 256) << 8) | (((x * 3 + y * 5 + 60 * mip) % 256) << 16) | (255u << 24);
+}
 static unsigned texel_of(unsigned x, unsigned y) {
     return (40 * x + 30) | ((50 * y + 20) << 8) | ((10 * (x + 4 * y) + 5) << 16) | (255u << 24);
 }
@@ -997,8 +1014,8 @@ void start(void) {
         probe(rt, xy, 8, px);
         pass &= check("a descriptor emptied before submission samples zero", px[6] == 0, 1);
         index[1] = 0;
-        mj.late_texel = &table[0x100 / 4 + 3]; /* entry 0 made tiled (unsupported) after Close */
-        mj.late_value = table[0x100 / 4 + 3] | (9u << 20);
+        mj.late_texel = &table[0x100 / 4 + 3]; /* entry 0 made tiled in an XOR mode (unsupported) after Close */
+        mj.late_value = table[0x100 / 4 + 3] | (27u << 20); /* SW_64KB_R_X */
         pass &= check("descriptor made unsupported after Close: executes", run(&mj, multi), 1);
         pass &= check("an unusable late descriptor keeps the recorded one", multi_matches(probe, rt, images[0], 0, second), 1);
         t_sharp(table + 0x100 / 4, (unsigned long long)(mem + 0x3400), 4, 4, SEL_RGBA);
@@ -1055,6 +1072,88 @@ void start(void) {
         probe(rt, xy, 8, px);
         pass &= check("impossible mip range: draw refused", near_(px[6], 0xff00ff00), 1);
         t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
+    }
+
+    /* Textures in the console's tiled layout (rt/texture_swizzle.hpp, RAI-26): the title's packs
+     * hold XOR-free GFX10 swizzles and the T# says which (SW_MODE [120:116], the resource's mip
+     * count in MAX_MIP [167:164]); the draw path detiles them on the GPU (detile.comp). The texels
+     * are placed here from address-bit orders written out independently of the layer's tables
+     * (AMD addrlib's GFX10 patterns, 1 pipe):
+     *   SW_4KB_S, 4-byte elements:  x0 x1 y0 y1 y2 x2 y3 x3 y4 x4 above the byte bits (32x32 block);
+     *   SW_64KB_D, 1-byte elements: x0 x1 x2 y1 y0 y2 x3 y3 y4 x4 y5 x5 y6 x6 y7 x7 (256x256).
+     * A 32x32 RGBA8 texture with 6 mips in SW_4KB_S: mips 1-5 are in the tail block at offset 0
+     * (8 levels fit a 4 KiB tail, so mip 1 is its level m = 7: byte 0x800 of the tail, element
+     * coordinates (16, 0)), mip 0 is the block at 0x1000. The 16x16 rectangle
+     * samples at LOD 1: mip filter point reads mip 1 (texel = pixel - 8, the tail path), mip filter
+     * none reads mip 0 (texel = 2 (pixel - 8) + 1). A 64x64 R8 texture in SW_64KB_D (1-byte
+     * elements: the shader's packed path, and D's Y1-before-Y0 order). Every pixel of the
+     * rectangle is compared. Control: the same memory under a linear T# (SW_MODE 0) misses. */
+    {
+        unsigned char* tiled = VirtualAlloc(0, 0x20000, 0x3000, 4);
+        pass &= check("tiled texture memory", tiled != 0, 1);
+        if (!tiled) finish(0, 0);
+        static const char swz_4ks_4b[] = "x0x1y0y1y2x2y3x3y4x4";
+        static const char swz_64kd_1b[] = "x0x1x2y1y0y2x3y3y4x4y5x5y6x6y7x7";
+        #define SWZ_OFFSET(order, elog2, x, y) swz_offset_(order, elog2, x, y)
+        unsigned xy256[512], px256[256];
+        for (unsigned i = 0; i < 256; ++i) { xy256[2 * i] = 8 + i % 16; xy256[2 * i + 1] = 8 + i / 16; }
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x)
+                *(unsigned*)(tiled + 0x1000 + SWZ_OFFSET(swz_4ks_4b, 2, x, y)) = tiled_texel_(0, x, y);
+        for (unsigned y = 0; y < 16; ++y)
+            for (unsigned x = 0; x < 16; ++x)
+                *(unsigned*)(tiled + SWZ_OFFSET(swz_4ks_4b, 2, x + 16, y)) = tiled_texel_(1, x, y);
+        struct tiled_case { const char* name; unsigned sw, mip_filter, mip; } tcases[] = {
+            {"SW_4KB_S mip 0 (mip filter none): every pixel is its texel", 5, 0, 0},
+            {"SW_4KB_S mip 1 in the tail (mip filter point): every pixel is its texel", 5, 1, 1},
+            {"control: the same memory under a linear T# does not match", 0, 0, 0},
+        };
+        for (unsigned i = 0; i < 3; ++i) {
+            t_sharp(table + 8, (unsigned long long)tiled, 32, 32, SEL_RGBA);
+            table[8 + 3] |= (tcases[i].sw << 20) | (5u << 16); /* SW_MODE, LAST_LEVEL 5 */
+            table[8 + 5] = tcases[i].sw ? 5u << 4 : 0;          /* MAX_MIP: 6 mips */
+            s_sharp(table + 16, 0);
+            table[16 + 2] = tcases[i].mip_filter << 26;
+            job tj = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 0, 1}};
+            const int ran = run(&tj, tex) && probe16_(probe, rt, xy256, 256, px256);
+            unsigned bad = 0, first = 256;
+            for (unsigned k = 0; ran && k < 256; ++k) {
+                const unsigned x = xy256[2 * k] - 8, y = xy256[2 * k + 1] - 8;
+                float c[4];
+                channels(tcases[i].mip ? tiled_texel_(1, x, y) : tiled_texel_(0, 2 * x + 1, 2 * y + 1), c, 0);
+                if (!near_(px256[k], shade(c))) { ++bad; if (first == 256) first = k; }
+            }
+            if (ran && bad && tcases[i].sw) { put("tiled: "); put_int((long)bad); put(" pixels differ, first "); put_int((long)first); put(" got "); put_int((long)px256[first]); put("\n"); }
+            pass &= check(tcases[i].name, ran && (tcases[i].sw ? bad == 0 : bad > 128), 1);
+        }
+        /* R8, SW_64KB_D: dst_sel (X, 0, 0, 1), one level; the rectangle covers the 64x64 image 4
+         * texels per pixel: texel 4 (pixel - 8) + 2. */
+        for (unsigned y = 0; y < 64; ++y)
+            for (unsigned x = 0; x < 64; ++x)
+                tiled[0x10000 + SWZ_OFFSET(swz_64kd_1b, 0, x, y)] = (unsigned char)(x * 4 + y * 7 + 1);
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned sw = i == 0 ? 10 : 0;
+            t_sharp(table + 8, (unsigned long long)(tiled + 0x10000), 64, 64, 4u | (0u << 3) | (0u << 6) | (1u << 9));
+            table[8 + 1] = (table[8 + 1] & ~(0x1ffu << 20)) | (1u << 20); /* 8_UNORM */
+            table[8 + 3] |= sw << 20;
+            table[8 + 5] = 0; /* MAX_MIP 0: one level */
+            s_sharp(table + 16, 0);
+            job tj = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 0, 1}};
+            const int ran = run(&tj, tex) && probe16_(probe, rt, xy256, 256, px256);
+            unsigned bad = 0;
+            for (unsigned k = 0; ran && k < 256; ++k) {
+                const unsigned x = 4 * (xy256[2 * k] - 8) + 2, y = 4 * (xy256[2 * k + 1] - 8) + 2;
+                const float c[4] = {(float)(unsigned char)(x * 4 + y * 7 + 1) / 255.0f, 0, 0, 1};
+                bad += !near_(px256[k], shade(c));
+            }
+            pass &= check(i == 0 ? "SW_64KB_D R8 (1-byte elements): every pixel is its texel"
+                                 : "control: the R8 memory under a linear T# does not match",
+                          ran && (i == 0 ? bad == 0 : bad > 128), 1);
+        }
+        #undef SWZ_OFFSET
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        table[8 + 5] = 0;
         s_sharp(table + 16, 0);
     }
 
@@ -1486,7 +1585,7 @@ void start(void) {
 
     /* Refusals: the draw is dropped and the clear color stays. */
     job bad = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 1, 0, 1}};
-    table[8 + 3] |= 9u << 20; /* a tiled SW mode */
+    table[8 + 3] |= 27u << 20; /* a tiled SW mode not modelled (SW_64KB_R_X: pipe / bank XOR) */
     pass &= check("tiled T#: list executes", run(&bad, tex), 1);
     probe(rt, xy, 8, px);
     pass &= check("tiled T#: draw refused", near_(px[6], 0xff00ff00), 1);

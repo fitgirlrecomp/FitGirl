@@ -9,13 +9,15 @@
 // base address >> 8 [39:0], DATA_FORMAT [60:52], WIDTH - 1 [77:62], HEIGHT - 1 [93:78],
 // RESOURCE_LEVEL [95] (1 on gfx10+), DST_SEL_X..W [107:96], BASE_LEVEL [111:108], LAST_LEVEL
 // [115:112], SW_MODE [120:116] (0 linear), TYPE [127:124] (9 2D, 13 2D array), DEPTH [140:128]
-// (2D array: layers - 1), BASE_ARRAY [156:144]. Words 5-7 (metadata, compression) stay 0.
+// (2D array: layers - 1), BASE_ARRAY [156:144], MAX_MIP [167:164] (tiled views). Words 5-7 otherwise
+// (metadata, compression) stay 0.
 //
 // Supported: Texture2D / Texture2DArray views of 2D resources with one sample, most detailed mip 0
 // and first array slice 0, in the float-class formats of rdna_image_format (the decoder takes the
-// same set), with the layer's linear texture layout (SW mode 0:
-// what xg_xs reports to the title). Anything else returns false and the caller leaves the bytes
-// zero (a null T#), counted: never an approximate descriptor.
+// same set), with the layer's linear texture layout (SW mode 0: what xg_xs reports to the title)
+// or, for textures in the console's tiled layout, its swizzle mode (rt/texture_swizzle.hpp).
+// Anything else returns false and the caller leaves the bytes zero (a null T#), counted: never an
+// approximate descriptor.
 #pragma once
 
 #include <stdint.h>
@@ -182,6 +184,12 @@ struct TextureSrv {
     uint32_t layers; // 1 for a Texture2D view
     bool array;      // Texture2DArray view
     uint32_t mapping; // D3D12 Shader4ComponentMapping (0x1688: identity)
+    // The console's tiled layout (rt/texture_swizzle.hpp), or 0: the layer's linear layout. A
+    // tiled view starts at mip 0 / layer 0 of its resource, and MAX_MIP carries the resource's
+    // mip count, which places its levels (the tail depends on it): T# SW_MODE [120:116] and
+    // MAX_MIP [167:164] (gfx10-rsrc.json SQ_IMG_RSRC_WORD5 bits 4-7), as the console GPU reads.
+    uint32_t sw_mode = 0;
+    uint32_t resource_mips = 0; // tiled: the resource's mip count (>= levels, <= 16)
 };
 
 // Writes the T# of `v` into t[8]; false (t untouched) when the view is outside the subset above.
@@ -189,7 +197,8 @@ inline bool encode_texture_srv(const TextureSrv& v, uint32_t* t) {
     RdnaImageFormat f{};
     if ((v.address & 0xff) != 0 || (v.address >> 48) != 0 || !rdna_image_format(v.dxgi_format, &f) ||
         v.width == 0 || v.height == 0 || v.width > 0x10000 || v.height > 0x10000 || v.levels == 0 ||
-        v.levels > 16 || v.layers == 0 || v.layers > 0x2000 || (!v.array && v.layers != 1))
+        v.levels > 16 || v.layers == 0 || v.layers > 0x2000 || (!v.array && v.layers != 1) ||
+        v.sw_mode > 31 || (v.sw_mode != 0 && (v.resource_mips < v.levels || v.resource_mips > 16)))
         return false;
     uint32_t sel[4];
     for (unsigned i = 0; i < 4; ++i) {
@@ -211,10 +220,12 @@ inline bool encode_texture_srv(const TextureSrv& v, uint32_t* t) {
         put(d, 96 + 3 * i, 3, sel[i]);
     put(d, 108, 4, 0);            // BASE_LEVEL
     put(d, 112, 4, v.levels - 1); // LAST_LEVEL
-    put(d, 116, 5, 0);            // SW_MODE: linear
+    put(d, 116, 5, v.sw_mode);    // SW_MODE: 0 linear
     put(d, 124, 4, v.array ? 13 : 9);
     if (v.array)
         put(d, 128, 13, v.layers - 1); // DEPTH: the last layer
+    if (v.sw_mode != 0)
+        put(d, 164, 4, v.resource_mips - 1); // MAX_MIP
     for (unsigned i = 0; i < 8; ++i)
         t[i] = d[i];
     return true;

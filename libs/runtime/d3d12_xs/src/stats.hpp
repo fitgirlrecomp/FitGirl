@@ -53,6 +53,7 @@ enum Counter : unsigned {
     kSrvNotEncoded,        // texture SRVs left with zero bytes (outside the encoder's subset)
     kVsharpEncoded,        // buffer SRVs / UAVs whose guest bytes are an RDNA2 V#
     kVsharpNotEncoded,     // buffer views left with zero bytes (typed, or outside the encoder)
+    kTexturesDetiled,      // texture copies detiled from the console's tiled layout (graphics.cpp)
     kCount
 };
 

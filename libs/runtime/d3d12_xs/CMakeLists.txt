@@ -12,6 +12,13 @@ foreach(np RANGE 1 8)
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rect_list.geom" VERBATIM)
     list(APPEND _gs_headers "${_d3_gen}/rect_list_geom_${np}.h")
 endforeach()
+# The detile pass of textures in the console's tiled layout (graphics.cpp, rt/texture_swizzle.hpp).
+add_custom_command(OUTPUT "${_d3_gen}/detile_comp.h"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_d3_gen}"
+    COMMAND "${HARNESS_GLSLANG_RT}" -V --target-env vulkan1.3 --vn detile_comp
+            -o "${_d3_gen}/detile_comp.h" "${CMAKE_CURRENT_SOURCE_DIR}/detile.comp"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/detile.comp" VERBATIM)
+list(APPEND _gs_headers "${_d3_gen}/detile_comp.h")
 # Every shared runtime header and every header of this module: the PE build is a custom command,
 # so header dependencies are listed, not scanned (a missing one left the DLL stale, 2026-11-30).
 file(GLOB _d3_headers CONFIGURE_DEPENDS "${HARNESS_RUNTIME_COMMON}/include/rt/*.hpp"
