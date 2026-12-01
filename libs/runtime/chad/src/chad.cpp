@@ -10,8 +10,17 @@
 // dsp = a field of the title's audio object; the title requires exactly S_OK. The meaning of
 // `a` (an impulse-response length in seconds, per the reference study) is a hypothesis; it is
 // only recorded. The connection is a handle of ours; nothing is processed (no DSP here).
-// XDspActivate, XDspSubmitCommand, XDspDeactivate, XDspDisconnect: diagnostic stops until the
-// title's use of each is examined.
+// XDspActivate(void* dsp, const void* params, void* out_a, void* out_b) -> HRESULT: from the
+// title's wrapper exe+0x1411d4720 (boot a1 stop, after the legal terms): dsp is the connection
+// at manager + 0x488 + index * 0x4c8; params is a stream description built on the stack
+// (exe+0x14003b918: dword 1, a mode 0/2/8/10, 0x400, a channel count, a size / 4, a u64 address;
+// exe+0x1443b3932 passes a constant 16-byte form); out_a / out_b are two 8-byte fields of the
+// title's stream object (+0x68 / +0x70, or +0x30 / +0x38). The wrapper turns S_OK into a
+// sequential stream id and anything else into -1, and both callers then take their failure path
+// (stream not activated). Here: refused with E_FAIL, outputs untouched, since there is no DSP to
+// run a stream on; what the outputs hold on the console is unknown.
+// XDspSubmitCommand, XDspDeactivate, XDspDisconnect: diagnostic stops until the title's use of
+// each is examined (only reached after a successful activation).
 
 #include <stdint.h>
 
@@ -25,6 +34,7 @@ namespace {
 using HRESULT = int32_t;
 constexpr HRESULT kOk = 0;
 constexpr HRESULT kPointer = static_cast<HRESULT>(0x80004003);
+constexpr HRESULT kFail = static_cast<HRESULT>(0x80004005);
 constexpr HRESULT kInvalidArg = static_cast<HRESULT>(0x80070057);
 
 constexpr uint32_t kDspMagic = 0x50534458; // "XDSP"
@@ -71,9 +81,29 @@ HRESULT XDspConnectWithMaximumStreamLimit(void* base, uint32_t length, uint32_t 
     return kOk;
 }
 
+HRESULT XDspActivate(void* dsp, const uint32_t* params, void* out_a, void* out_b) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16)) {
+        Line ln;
+        ln.str("chad.dll: XDspActivate #").dec(n)
+            .kv("dsp", reinterpret_cast<uint64_t>(dsp))
+            .kv("known", dsp == &g_dsp && g_dsp.magic == kDspMagic)
+            .kv("out_a", reinterpret_cast<uint64_t>(out_a))
+            .kv("out_b", reinterpret_cast<uint64_t>(out_b))
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+        if (params != nullptr) {
+            ln.str(" params:");
+            for (unsigned i = 0; i < 7; ++i)
+                ln.str(" ").hex_digits(params[i], 8);
+        }
+        ln.str(" -> E_FAIL (no DSP: stream not activated)").emit();
+    }
+    return kFail;
+}
+
 } // extern "C"
 
-RT_STUB("chad.dll", XDspActivate)
 RT_STUB("chad.dll", XDspDeactivate)
 RT_STUB("chad.dll", XDspDisconnect)
 RT_STUB("chad.dll", XDspSubmitCommand)

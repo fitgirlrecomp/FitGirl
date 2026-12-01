@@ -50,6 +50,18 @@ void start(void) {
     pass &= ok("u3 XDspConnect with a null out pointer: E_POINTER", dsp_connect(dsp_memory, 0x60000, 30, 128, 1, 0) == (int)0x80004003);
     pass &= ok("u3 XDspConnect with no memory: E_INVALIDARG", dsp_connect(0, 0x60000, 30, 128, 1, &dsp) == (int)0x80070057);
     pass &= ok("u3 XDspConnect with the title's arguments: S_OK", dsp_connect(dsp_memory, 0x60000, 30, 128, 1, &dsp) == 0 && dsp);
+    {
+        /* u4: XDspActivate, as the title's wrapper exe+0x1411d4720 calls it: no DSP runs streams
+           here, so it fails (the title then treats the stream as not activated) and leaves both
+           outputs untouched. */
+        typedef int (*dsp_activate_fn)(void*, const unsigned*, void*, void*);
+        dsp_activate_fn activate = (dsp_activate_fn)GetProcAddress(chad, "XDspActivate");
+        unsigned params[8] = {1, 0, 0x400, 2, 0x100, 0, 0, 0};
+        unsigned long long out_a = 0x1111, out_b = 0x2222;
+        int hr = activate ? activate(dsp, params, &out_a, &out_b) : 0;
+        pass &= ok("u4 XDspActivate: fails (E_FAIL), outputs untouched",
+                   hr == (int)0x80004005 && out_a == 0x1111 && out_b == 0x2222);
+    }
 #ifdef AUDIO_PAST_REGION
     put("writing past the shared region\n");
     flush();

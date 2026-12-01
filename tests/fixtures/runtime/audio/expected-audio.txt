@@ -11,4 +11,5 @@ u4 queued commands are not executed: still no result observed=1 expected=1 ok
 u3 XDspConnect with a null out pointer: E_POINTER observed=1 expected=1 ok
 u3 XDspConnect with no memory: E_INVALIDARG observed=1 expected=1 ok
 u3 XDspConnect with the title's arguments: S_OK observed=1 expected=1 ok
+u4 XDspActivate: fails (E_FAIL), outputs untouched observed=1 expected=1 ok
 result PASS
