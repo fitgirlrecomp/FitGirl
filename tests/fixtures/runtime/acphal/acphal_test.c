@@ -68,10 +68,11 @@ void start(void) {
     pass &= ok("a3 SubmitCommand type 2 accepted (not executed)", ((submit_fn)acp->vtable[2])(acp, 2, 0xf0f0f0f0ull, 0xffffffffu, &mask, 0) == 0);
     const unsigned index = 3; /* the title's type 5: data = one context index (boot m1f) */
     pass &= ok("a4 SubmitCommand type 5 accepted (not executed)", ((submit_fn)acp->vtable[2])(acp, 5, 0xf6f6f6f6ull, 0xffffffffu, &index, 0) == 0);
+    pass &= ok("a4 SubmitCommand type 7 accepted (not executed)", ((submit_fn)acp->vtable[2])(acp, 7, index + 1, 0xffffffffu, &index, 0) == 0);
 #ifdef ACPHAL_UNEXAMINED_COMMAND
     put("submitting an unexamined command type\n");
     flush();
-    ((submit_fn)acp->vtable[2])(acp, 7, 1, 0, &mask, 0);
+    ((submit_fn)acp->vtable[2])(acp, 9, 1, 0, &mask, 0); /* 9: not examined (2, 5, 7 are) */
     finish(1, 0);
 #endif
     finish(1, pass);

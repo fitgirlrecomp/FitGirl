@@ -284,7 +284,11 @@ HRESULT acp_connect(rt::com::Object* self, uint32_t commands, uint32_t messages)
 // Type 5 (boot m1f, 380.7 s, 74 s after the legal terms): exe+0x1443a73e0(index) submits
 // (5, id 0xf6f6f6f6, frame 0xffffffff, data -> {index}, 0), then sets its own record
 // [0x149ae9938 + index * 0x20] + 0x10 = 2 and returns: nothing waits on the command there.
-constexpr uint32_t kAcceptedCommandTypes = 1u << 2 | 1u << 5;
+// Type 7 (boot a11, 453.6 s, 73 s after the legal terms): exe+0x1400925e0(index), on the path
+// that resets its own state to -1, submits (7, id index + 1, frame 0xffffffff, data -> {index},
+// 0), ignores the result and marks [0x149ae9938 + index * 0x20] + 0x10 = 0, + 0x18 = 1: as for
+// type 5, nothing waits on the command.
+constexpr uint32_t kAcceptedCommandTypes = 1u << 2 | 1u << 5 | 1u << 7;
 constinit uint64_t g_commands_not_executed = 0;
 
 HRESULT acp_submit(rt::com::Object* self, uint32_t type, uint64_t id, uint32_t frame,
