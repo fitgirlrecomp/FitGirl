@@ -27,3 +27,9 @@ EXPORTS
     GetTickCount64
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    SetEnvironmentVariableA
+    GetCurrentThreadId
+    CreateDirectoryW
+    AddVectoredExceptionHandler
+    GetEnvironmentVariableA
+    VirtualProtect

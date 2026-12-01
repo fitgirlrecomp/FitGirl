@@ -6,6 +6,8 @@
 #   run_compute_test.sh PREFIX COMPUTE_TEST.EXE SHADER.bin SCENARIO     (SCENARIO: prefix | va)
 # Exit: 0 both as expected, 1 otherwise, 77 no Wine / no device / blob missing.
 set -u
+# FitGirl GPU serialization: re-run this script under the shared exclusive GPU lock (no-op when held).
+[ -z "${FITGIRL_GPU_LOCK_HELD:-}" ] && [ -x "${FITGIRL_GPU_RUN:=/home/raineri/fitgirl-work/bin/gpu-run}" ] && exec "$FITGIRL_GPU_RUN" --label "$(basename "$0")" -- "$0" "$@"
 prefix=$1 exe=$2 blob=$3 scenario=$4
 [ -f "$blob" ] || { echo "SKIP: $blob missing"; exit 77; }
 if [ -n "${HARNESS_PE_WINE:-}" ]; then wine=$HARNESS_PE_WINE

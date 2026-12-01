@@ -5,6 +5,9 @@
 // they are hypotheses until each area's methods are confirmed at the title's call sites.
 //
 // Implemented:
+//   task queue and XAsync: xasync.cpp (dispatch modes, XAsync state machine).
+//   user       [7]  XUserAddAsync(options, XAsyncBlock*), [8] XUserAddResult(block, XUserHandle*):
+//                   confirmed at the call sites (boot s13); one local user, signed in, offline.
 //   task queue [12] XTaskQueueCreate: confirmed at the title's call site (its queue wrapper
 //                   keeps the work and completion modes and passes &handle as the third
 //                   argument). The queue cannot run anything yet: every other task-queue
@@ -61,11 +64,36 @@
 //                   comes in rdx and is returned. Layer-defined values: family "Xbox", form
 //                   "Xbox Series X" (the console profile this layer emulates), OS 10.0.25398.0
 //                   (the build the title passes to InitializeApiImplEx2).
+//   accessibility [9] XSpeechSynthesizerCreate(XSpeechSynthesizerHandle*): one out pointer to a
+//                   title global (confirmed at the call site, boot s12). This layer has no
+//                   speech engine: the synthesizer exists but has no voice, so narration is
+//                   silent (the other speech methods are diagnostic slots until called).
+//   accessibility [8] XSpeechSynthesizerEnumerateInstalledVoices(context, callback): a title
+//                   global and a title function (confirmed at the call site): no voice is
+//                   installed, so the callback is not called.
+//   task queue [25] XTaskQueueGetCurrentProcessTaskQueue(XTaskQueueHandle*) -> bool: one out
+//                   pointer, bool result (the title's thunk returns the byte; when it is false
+//                   and no queue was passed, its async code fails with E_NO_TASK_QUEUE
+//                   0x800701ab, the public XAsync contract). A process has a default queue
+//                   (public XTaskQueue.h: ThreadPool work and completion), created on first use;
+//                   each call returns a new reference to it. Like every queue here, it cannot
+//                   run work yet.
+//   task queue [14] XTaskQueueGetPort(queue, XTaskQueuePort, XTaskQueuePortHandle*): (queue, 0 =
+//                   Work, out pointer) at the call site (boot s12). Each queue owns a Work and a
+//                   Completion port object; the handle lives as long as its queue.
+//   task queue [13] XTaskQueueCreateComposite(workPort, completionPort, XTaskQueueHandle*): the
+//                   title passes one queue's Work port twice (boot s12). The composite has no
+//                   dispatch of its own: its work and completions go to those ports.
+//   task queue [17] XTaskQueueCloseHandle(queue): one argument, no result (call site, boot s12).
+//   task queue [15] XTaskQueueDuplicateHandle(queue, XTaskQueueHandle* duplicated): the queue the
+//                   title just created and an out pointer (confirmed at the call site, boot s12);
+//                   a new reference to the same queue.
 //   task queue [29] the runtime's debug check that the calling thread is not time-critical,
 //                   made at the start of every runtime API. There is nothing to check here,
 //                   so it does nothing (hypothesis from the reference study: no arguments,
 //                   and the title ignores the result).
 #include "providers.hpp"
+#include "xasync.hpp"
 
 #include <rt/com.hpp>
 #include <rt/guid.hpp>
@@ -116,6 +144,16 @@ constexpr Guid kHdr = guid("03f0fe74-fdd9-4e5c-b630-f9339c47acc5");
 constexpr Guid kHdrIid = guid("35f07670-706e-4bfb-9476-090798c5ebf3");
 // Asked for after the device is created (boot2-20261127T124701Z-cid1); provider == iid.
 constexpr Guid kAnalytics = guid("b884675d-b738-4a9c-815d-9a9a1e0c6c9b");
+// Accessibility (closed captions, high contrast, speech to text, speech synthesis): the area
+// name is a hypothesis from the reference study; asked for by the title after the HDR query
+// (boot s11). Every method is a diagnostic slot until the title's call sites confirm one.
+// Game saves (XGameSave.h by the reference study), asked for after the user (boot s13).
+constexpr Guid kGameSave = guid("704c3f58-e629-4cc2-b197-30511b996fe2");
+constexpr Guid kGameSaveIid = guid("1bfff3af-f14a-40a3-8e35-9ada906593f9");
+// The user provider's second interface (gamertags, by the reference study; asked for in boot s13).
+constexpr Guid kUserGamertagIid = guid("cef4fac0-7676-4a94-a119-4c43f9eb5b74");
+constexpr Guid kAccessibility = guid("3e241977-6237-41e9-8559-102c2d9983f1");
+constexpr Guid kAccessibilityIid = guid("d722b373-8c4d-4692-9e51-d6ad9b37aa7d");
 
 constinit void* g_vt_queue[kSlots] = {};
 constinit void* g_vt_networking[kSlots] = {};
@@ -126,6 +164,9 @@ constinit void* g_vt_package[kSlots] = {};
 constinit void* g_vt_storage[kSlots] = {};
 constinit void* g_vt_hdr[kSlots] = {};
 constinit void* g_vt_analytics[kSlots] = {};
+constinit void* g_vt_accessibility[kSlots] = {};
+constinit void* g_vt_gamesave[kSlots] = {};
+constinit void* g_vt_user_gamertag[kSlots] = {};
 
 constinit Object g_queue{g_vt_queue, "xgameruntime.dll", "task-queue", &kTaskQueue};
 constinit Object g_networking{g_vt_networking, "xgameruntime.dll", "networking", &kNetworkingIid};
@@ -136,6 +177,10 @@ constinit Object g_package{g_vt_package, "xgameruntime.dll", "package", &kPackag
 constinit Object g_analytics{g_vt_analytics, "xgameruntime.dll", "analytics", &kAnalytics};
 constinit Object g_hdr{g_vt_hdr, "xgameruntime.dll", "display-hdr", &kHdrIid};
 constinit Object g_storage{g_vt_storage, "xgameruntime.dll", "persistent-storage", &kStorageIid};
+constinit Object g_user_gamertag{g_vt_user_gamertag, "xgameruntime.dll", "user-gamertag", &kUserGamertagIid};
+constinit Object g_gamesave{g_vt_gamesave, "xgameruntime.dll", "game-save", &kGameSaveIid};
+constinit Object g_accessibility{g_vt_accessibility, "xgameruntime.dll", "accessibility",
+                                 &kAccessibilityIid};
 
 struct Entry {
     const Guid* provider;
@@ -152,50 +197,10 @@ constinit Entry g_entries[] = {
     {&kStorage, &kStorageIid, &g_storage},
     {&kHdr, &kHdrIid, &g_hdr},
     {&kAnalytics, &kAnalytics, &g_analytics},
+    {&kAccessibility, &kAccessibilityIid, &g_accessibility},
+    {&kGameSave, &kGameSaveIid, &g_gamesave},
+    {&kUser, &kUserGamertagIid, &g_user_gamertag},
 };
-
-// ---- Task queue ---------------------------------------------------------------------------
-
-// XTaskQueueDispatchMode (public GDK header XTaskQueue.h): Manual, ThreadPool,
-// SerializedThreadPool, Immediate.
-constexpr uint32_t kDispatchModes = 4;
-constexpr uint32_t kQueueMagic = 0x51554555; // "UEUQ"
-
-struct Queue {
-    uint32_t magic;
-    uint32_t work_mode;
-    uint32_t completion_mode;
-    uint32_t refs;
-};
-
-HRESULT queue_create(const Object* self, uint32_t work_mode, uint32_t completion_mode,
-                     Queue** out) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 12, "XTaskQueueCreate", &calls, __builtin_return_address(0), work_mode,
-             completion_mode, reinterpret_cast<uint64_t>(out));
-    if (out == nullptr)
-        return kPointer;
-    *out = nullptr;
-    if (work_mode >= kDispatchModes || completion_mode >= kDispatchModes)
-        return kInvalidArg;
-    auto* q = static_cast<Queue*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Queue)));
-    if (q == nullptr)
-        return kOutOfMemory;
-    *q = Queue{kQueueMagic, work_mode, completion_mode, 1};
-    *out = q;
-    rt::Line()
-        .str("xgameruntime: task-queue created")
-        .kv("handle", reinterpret_cast<uint64_t>(q))
-        .kv("work", work_mode)
-        .kv("completion", completion_mode)
-        .emit();
-    return kOk;
-}
-
-void check_thread(const Object* self) {
-    static constinit uint64_t calls = 0;
-    log_call(self, 29, "check-thread (no-op)", &calls, __builtin_return_address(0));
-}
 
 // ---- Networking ---------------------------------------------------------------------------
 
@@ -233,6 +238,213 @@ struct Registration {
 constexpr unsigned kMaxRegistrations = 64;
 constinit Registration g_user_changes[kMaxRegistrations] = {};
 constinit uint64_t g_next_token = 0;
+
+// XUserAddAsync(XUserAddOptions, XAsyncBlock*) [7] and XUserAddResult(XAsyncBlock*,
+// XUserHandle*) [8]: this layer has one local user, signed in and offline; adding the default
+// user (options 1 = AddDefaultUserSilently, 2 = AddDefaultUserAllowingUI, public XUser.h) gives
+// that user, without UI. The call completes inside Begin; the result is the handle.
+struct User {
+    uint32_t magic;
+    uint32_t refs;
+};
+constexpr uint32_t kUserMagic = 0x52535558; // "XUSR"
+constinit User g_local_user{kUserMagic, 1};
+
+HRESULT user_add_provider(uint32_t op, const AsyncProviderData* d) {
+    if (op == kOpBegin) {
+        async_complete(d->async, kOk, sizeof(User*));
+        return kOk;
+    }
+    if (op == kOpGetResult) {
+        __atomic_add_fetch(&g_local_user.refs, 1, __ATOMIC_RELAXED);
+        *static_cast<User**>(d->buffer) = &g_local_user;
+    }
+    return kOk;
+}
+
+HRESULT user_add_async(const Object* self, uint32_t options, AsyncBlock* block) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 7, "XUserAddAsync", &calls, __builtin_return_address(0), options,
+             reinterpret_cast<uint64_t>(block));
+    if (options != 1 && options != 2)
+        rt::stub("xgameruntime.dll", "XUserAddAsync (options not examined)",
+                 __builtin_return_address(0), options, reinterpret_cast<uint64_t>(block), 0, 0);
+    return async_begin(block, nullptr, reinterpret_cast<const void*>(&user_add_async),
+                       "XUserAddAsync", &user_add_provider);
+}
+
+HRESULT user_add_result(const Object* self, AsyncBlock* block, User** user) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 8, "XUserAddResult", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(block), reinterpret_cast<uint64_t>(user));
+    if (user == nullptr)
+        return kPointer;
+    *user = nullptr;
+    return async_get_result(block, reinterpret_cast<const void*>(&user_add_async), sizeof(User*),
+                            user, nullptr);
+}
+
+bool is_user(const User* u) {
+    return u != nullptr && u->magic == kUserMagic;
+}
+
+// [11] XUserGetId(XUserHandle, uint64_t* userId): (our handle, out pointer) at the call site (boot
+// s13). This machine has no Xbox account: the layer defines the local user's id, 0x0009000000000001
+// (the 0x0009 prefix of retail user ids, then 1), or XGR_USER_XUID (hex) when set. Stable across runs.
+uint64_t user_xuid() {
+    static constinit uint64_t xuid = 0;
+    if (xuid == 0) {
+        char v[24] = {};
+        const rt::DWORD n = GetEnvironmentVariableA("XGR_USER_XUID", v, sizeof v);
+        uint64_t x = 0;
+        bool ok = n > 0 && n <= 16;
+        for (rt::DWORD i = 0; ok && i < n; ++i) {
+            const char c = v[i];
+            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            ok = d >= 0;
+            x = x << 4 | static_cast<uint64_t>(d < 0 ? 0 : d);
+        }
+        xuid = ok && x != 0 ? x : 0x0009000000000001ull;
+    }
+    return xuid;
+}
+
+HRESULT user_get_id(const Object* self, const User* user, uint64_t* id) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 11, "XUserGetId", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(id));
+    if (id == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *id = user_xuid();
+    return kOk;
+}
+
+// [9] XUserGetLocalId(XUserHandle, XUserLocalId*): same shape at the call site (boot s13). The
+// local id is opaque to the title; the one local user is 1.
+constexpr uint64_t kLocalUserId = 1;
+HRESULT user_get_local_id(const Object* self, const User* user, uint64_t* id) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 9, "XUserGetLocalId", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(id));
+    if (id == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *id = kLocalUserId;
+    return kOk;
+}
+
+// [3] XUserDuplicateHandle(XUserHandle, XUserHandle*): (our handle, out pointer) at the call site
+// (boot s13). The one user object is static; references are counted for the log only.
+HRESULT user_duplicate(const Object* self, User* user, User** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 3, "XUserDuplicateHandle", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(out));
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    if (!is_user(user))
+        return kInvalidArg;
+    __atomic_add_fetch(&user->refs, 1, __ATOMIC_RELAXED);
+    *out = user;
+    return kOk;
+}
+
+// [4] XUserCloseHandle(XUserHandle): one argument (boot s13; r8 is not an argument). A handle
+// that is not ours stops with a diagnostic.
+void user_close(const Object* self, User* user) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 4, "XUserCloseHandle", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user));
+    if (!is_user(user))
+        rt::stub("xgameruntime.dll", "XUserCloseHandle (not a user handle)",
+                 __builtin_return_address(0), reinterpret_cast<uint64_t>(user), 0, 0, 0);
+    __atomic_sub_fetch(&user->refs, 1, __ATOMIC_RELAXED);
+}
+
+// user-gamertag [3] XUserGetGamertag(user, XUserGamertagComponent, size_t bufferSize, char* buffer,
+// size_t* bufferUsed): (our handle, 0 = Classic, 16, ...) at the call site (boot s13). The
+// gamertag is layer-defined: XGR_USER_GAMERTAG (printable ASCII, at most 15 characters) or
+// "Player". Every component (Classic, Modern, ModernSuffix, UniqueModern; public XUser.h) gives
+// it; the suffix is empty. bufferUsed counts the NUL.
+HRESULT user_get_gamertag(const Object* self, const User* user, uint32_t component, size_t size,
+                          char* buffer, size_t* used) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 3, "XUserGetGamertag", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), component, size);
+    if (!is_user(user) || component > 3)
+        return kInvalidArg;
+    char tag[16] = "Player";
+    char env[32] = {};
+    const rt::DWORD n = GetEnvironmentVariableA("XGR_USER_GAMERTAG", env, sizeof env);
+    bool ok = n > 0 && n <= 15;
+    for (rt::DWORD i = 0; ok && i < n; ++i)
+        ok = env[i] >= 0x20 && env[i] < 0x7f;
+    if (ok)
+        for (rt::DWORD i = 0; i <= n; ++i)
+            tag[i] = env[i];
+    if (component == 2)
+        tag[0] = 0;
+    size_t len = 0;
+    while (tag[len] != 0)
+        ++len;
+    if (used != nullptr)
+        *used = len + 1;
+    if (buffer == nullptr || size < len + 1)
+        return static_cast<HRESULT>(0x8007007A); // E_NOT_SUFFICIENT_BUFFER
+    for (size_t i = 0; i <= len; ++i)
+        buffer[i] = tag[i];
+    return kOk;
+}
+
+// [13] XUserGetIsGuest(user, bool*): (our handle, a byte pointer) at the call site (boot s13). The
+// local user is not a guest.
+HRESULT user_get_is_guest(const Object* self, const User* user, bool* guest) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 13, "XUserGetIsGuest", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(guest));
+    if (guest == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *guest = false;
+    return kOk;
+}
+
+// [19] XUserGetAgeGroup(user, XUserAgeGroup*): (our handle, out pointer) at the call site (boot
+// s13). Layer-defined: Adult (3; public XUser.h: Unknown 0, Child 1, Teen 2, Adult 3).
+HRESULT user_get_age_group(const Object* self, const User* user, uint32_t* group) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 19, "XUserGetAgeGroup", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(user), reinterpret_cast<uint64_t>(group));
+    if (group == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *group = 3;
+    return kOk;
+}
+
+// [20] XUserCheckPrivilege(user, XUserPrivilegeOptions, XUserPrivilege, bool* hasPrivilege,
+// XUserPrivilegeDenyReason* reason): (our handle, 0, 185 = CrossPlay, ...) at the call site (boot
+// s13). Layer decision: there is no account policy here, so every privilege is granted (reason
+// None); online features then fail where they really do, at the network (no connectivity).
+HRESULT user_check_privilege(const Object* self, const User* user, uint32_t options,
+                             uint32_t privilege, bool* has, uint32_t* reason) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 20, "XUserCheckPrivilege (granted: no account policy)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(user), options, privilege);
+    if (has == nullptr)
+        return kPointer;
+    if (!is_user(user))
+        return kInvalidArg;
+    *has = true;
+    if (reason != nullptr)
+        *reason = 0;
+    return kOk;
+}
 
 HRESULT user_register_change(const Object* self, void* queue, void* context, void* callback,
                              uint64_t* token) {
@@ -731,15 +943,154 @@ bool is_packaged(const Object* self) {
     return true;
 }
 
+// ---- Accessibility ------------------------------------------------------------------------
+
+constexpr uint32_t kSynthesizerMagic = 0x48545953; // "SYTH"
+struct Synthesizer {
+    uint32_t magic;
+    uint32_t refs;
+};
+
+HRESULT speech_create(const Object* self, Synthesizer** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 9, "XSpeechSynthesizerCreate (no voice installed: silent)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(out));
+    if (out == nullptr)
+        return kPointer;
+    auto* s = static_cast<Synthesizer*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Synthesizer)));
+    if (s == nullptr)
+        return kOutOfMemory;
+    *s = Synthesizer{kSynthesizerMagic, 1};
+    *out = s;
+    return kOk;
+}
+
+HRESULT speech_enumerate_voices(const Object* self, void* context, const void* callback) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 8, "XSpeechSynthesizerEnumerateInstalledVoices (none installed)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(context),
+             reinterpret_cast<uint64_t>(callback));
+    return callback == nullptr ? kInvalidArg : kOk;
+}
+
+// [11] XSpeechSynthesizerSetDefaultVoice(synthesizer): one argument at the call site (boot s14).
+// No voice is installed: the default stays "none" (speech from it would be silent).
+HRESULT speech_set_default_voice(const Object* self, Synthesizer* s) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 11, "XSpeechSynthesizerSetDefaultVoice (no voice installed)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(s));
+    return s != nullptr && s->magic == kSynthesizerMagic ? kOk : kInvalidArg;
+}
+
+// [21] XSpeechSynthesizerCreateStreamFromSsml(synthesizer, const char* ssml, stream*): (our
+// synthesizer, a text, an out pointer) at the call site (boot s14). No voice: the stream is a
+// valid WAVE file with no samples (16 kHz mono 16-bit PCM header, empty data chunk), so the
+// narration is silent. The text is logged (first 120 characters).
+constexpr uint32_t kStreamMagic = 0x4d525453; // "STRM"
+struct SpeechStream {
+    uint32_t magic;
+    uint32_t bytes;
+    uint8_t wave[44];
+};
+HRESULT speech_stream_from_ssml(const Object* self, Synthesizer* s, const char* ssml,
+                                SpeechStream** out) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 21, "XSpeechSynthesizerCreateStreamFromSsml (no voice: silent)", &calls,
+             __builtin_return_address(0), reinterpret_cast<uint64_t>(s),
+             reinterpret_cast<uint64_t>(ssml));
+    if (out == nullptr)
+        return kPointer;
+    *out = nullptr;
+    if (s == nullptr || s->magic != kSynthesizerMagic || ssml == nullptr)
+        return kInvalidArg;
+    char shown[121] = {};
+    for (uint32_t i = 0; i < 120 && ssml[i] != 0; ++i)
+        shown[i] = ssml[i] >= 0x20 && ssml[i] < 0x7f ? ssml[i] : '?';
+    rt::Line().str("xgameruntime: speech (silent): \"").str(shown).str("\"").emit();
+    auto* st = static_cast<SpeechStream*>(HeapAlloc(GetProcessHeap(), 0, sizeof(SpeechStream)));
+    if (st == nullptr)
+        return kOutOfMemory;
+    static constexpr uint8_t kWave[44] = {'R', 'I', 'F', 'F', 36, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
+                                          16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0,
+                                          2, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0};
+    st->magic = kStreamMagic;
+    st->bytes = sizeof kWave;
+    for (uint32_t i = 0; i < sizeof kWave; ++i)
+        st->wave[i] = kWave[i];
+    *out = st;
+    return kOk;
+}
+
+// [15] XSpeechSynthesizerGetStreamDataSize(stream, size_t*): (our stream, an out pointer) at the
+// call site (boot s14).
+HRESULT speech_stream_size(const Object* self, const SpeechStream* st, size_t* size) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 15, "XSpeechSynthesizerGetStreamDataSize", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(st), reinterpret_cast<uint64_t>(size));
+    if (size == nullptr)
+        return kPointer;
+    if (st == nullptr || st->magic != kStreamMagic)
+        return kInvalidArg;
+    *size = st->bytes;
+    return kOk;
+}
+
+// [16] XSpeechSynthesizerGetStreamData(stream, size_t size, void* buffer, size_t* used): (our
+// stream, 0x2c = the size [15] gave, a title buffer, ...) at the call site (boot s14).
+HRESULT speech_stream_data(const Object* self, const SpeechStream* st, size_t size, void* buffer,
+                           size_t* used) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 16, "XSpeechSynthesizerGetStreamData", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(st), size, reinterpret_cast<uint64_t>(buffer));
+    if (st == nullptr || st->magic != kStreamMagic)
+        return kInvalidArg;
+    if (buffer == nullptr || size < st->bytes)
+        return static_cast<HRESULT>(0x8007007A); // E_NOT_SUFFICIENT_BUFFER
+    for (uint32_t i = 0; i < st->bytes; ++i)
+        static_cast<uint8_t*>(buffer)[i] = st->wave[i];
+    if (used != nullptr)
+        *used = st->bytes;
+    return kOk;
+}
+
+// [14] XSpeechSynthesizerCloseStreamHandle(stream): one argument at the call site (boot s14).
+HRESULT speech_stream_close(const Object* self, SpeechStream* st) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 14, "XSpeechSynthesizerCloseStreamHandle", &calls, __builtin_return_address(0),
+             reinterpret_cast<uint64_t>(st));
+    if (st == nullptr || st->magic != kStreamMagic)
+        return kInvalidArg;
+    st->magic = 0;
+    HeapFree(GetProcessHeap(), 0, st);
+    return kOk;
+}
+
 } // namespace
+
+bool is_local_user(const void* user) {
+    return is_user(static_cast<const User*>(user));
+}
+uint64_t local_user_xuid() {
+    return user_xuid();
+}
 
 void setup_providers() {
     for (Entry& e : g_entries)
         init_vtable(e.object->vtable);
-    g_vt_queue[12] = reinterpret_cast<void*>(&queue_create);
-    g_vt_queue[29] = reinterpret_cast<void*>(&check_thread);
+    setup_task_queue(g_vt_queue);
+    setup_gamesave(g_vt_gamesave);
     g_vt_networking[15] = reinterpret_cast<void*>(&connectivity_hint);
     g_vt_user[33] = reinterpret_cast<void*>(&user_register_change);
+    g_vt_user[7] = reinterpret_cast<void*>(&user_add_async);
+    g_vt_user[8] = reinterpret_cast<void*>(&user_add_result);
+    g_vt_user[11] = reinterpret_cast<void*>(&user_get_id);
+    g_vt_user[9] = reinterpret_cast<void*>(&user_get_local_id);
+    g_vt_user[3] = reinterpret_cast<void*>(&user_duplicate);
+    g_vt_user[4] = reinterpret_cast<void*>(&user_close);
+    g_vt_user[13] = reinterpret_cast<void*>(&user_get_is_guest);
+    g_vt_user[19] = reinterpret_cast<void*>(&user_get_age_group);
+    g_vt_user[20] = reinterpret_cast<void*>(&user_check_privilege);
+    g_vt_user_gamertag[3] = reinterpret_cast<void*>(&user_get_gamertag);
     g_vt_title[3] = reinterpret_cast<void*>(&title_id);
     g_vt_system[3] = reinterpret_cast<void*>(&console_id);
     g_vt_analytics[3] = reinterpret_cast<void*>(&analytics_info);
@@ -755,17 +1106,26 @@ void setup_providers() {
     g_vt_storage[3] = reinterpret_cast<void*>(&storage_path_size);
     g_vt_storage[4] = reinterpret_cast<void*>(&storage_path);
     g_vt_hdr[4] = reinterpret_cast<void*>(&try_enable_hdr);
+    g_vt_accessibility[8] = reinterpret_cast<void*>(&speech_enumerate_voices);
+    g_vt_accessibility[9] = reinterpret_cast<void*>(&speech_create);
+    g_vt_accessibility[11] = reinterpret_cast<void*>(&speech_set_default_voice);
+    g_vt_accessibility[21] = reinterpret_cast<void*>(&speech_stream_from_ssml);
+    g_vt_accessibility[15] = reinterpret_cast<void*>(&speech_stream_size);
+    g_vt_accessibility[16] = reinterpret_cast<void*>(&speech_stream_data);
+    g_vt_accessibility[14] = reinterpret_cast<void*>(&speech_stream_close);
 }
 
+// A provider may serve several interfaces (user: the main one and the gamertag one).
 Lookup find_provider(const void* provider, const void* iid) {
+    const char* known = nullptr;
     for (const Entry& e : g_entries) {
         if (!same(provider, *e.provider))
             continue;
-        if (!same(iid, *e.iid))
-            return {true, nullptr, e.object->name};
-        return {true, e.object, e.object->name};
+        if (same(iid, *e.iid))
+            return {true, e.object, e.object->name};
+        known = e.object->name;
     }
-    return {false, nullptr, nullptr};
+    return {known != nullptr, nullptr, known};
 }
 
 } // namespace xgr

@@ -7,6 +7,8 @@
 # clean: the program must pass (exit 0) with zero messages. errors: at least one message must
 # appear (negative control). Exit 77 when the layer is not installed.
 set -u
+# FitGirl GPU serialization: re-run this script under the shared exclusive GPU lock (no-op when held).
+[ -z "${FITGIRL_GPU_LOCK_HELD:-}" ] && [ -x "${FITGIRL_GPU_RUN:=/home/raineri/fitgirl-work/bin/gpu-run}" ] && exec "$FITGIRL_GPU_RUN" --label "$(basename "$0")" -- "$0" "$@"
 prefix=$1 expect=$2 program=$3
 here=$(dirname "$0")
 [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json ] || { echo "SKIP: no validation layer"; exit 77; }

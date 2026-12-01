@@ -10,6 +10,14 @@
 set -u
 prefix=$1 expected_exit=$2 expected_out=$3 program=$4 expected_err=${5:-}
 
+# FitGirl GPU serialization: GPU-capable fixtures (d3d12_xs.dll beside the program, Vulkan fixtures,
+# HARNESS_GPU=1) run under the shared exclusive GPU lock; CPU-only fixtures stay unlocked.
+if [ -z "${FITGIRL_GPU_LOCK_HELD:-}" ] && [ -x "${FITGIRL_GPU_RUN:=/home/raineri/fitgirl-work/bin/gpu-run}" ]; then
+    case "$program" in *vulkan*) _gpu=1 ;; *) _gpu=${HARNESS_GPU:-} ;; esac
+    [ -e "$(dirname "$program")/d3d12_xs.dll" ] && _gpu=1
+    [ -z "$_gpu" ] || exec "$FITGIRL_GPU_RUN" --label "$(basename "$program")" -- "$0" "$@"
+fi
+
 if [ -n "${HARNESS_PE_WINE:-}" ]; then
     wine=$HARNESS_PE_WINE
     [ -x "$wine" ] || { echo "Invalid HARNESS_PE_WINE: $wine" >&2; exit 1; }

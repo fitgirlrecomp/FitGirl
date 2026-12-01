@@ -15,6 +15,8 @@ tag cancellation preserves other read and retains file observed=1 expected=1 ok
 zero staging excludes file queues observed=1 expected=1 ok
 63 entries below automatic submission threshold observed=1 expected=1 ok
 64th entry automatically submits both markers observed=1 expected=1 ok
+unmapped destination fails the request, no fault observed=1 expected=1 ok
+queue still works after it observed=1 expected=1 ok
 full queue holds producer observed=1 expected=1 ok
 submit wakes producer and marker completes observed=1 expected=1 ok
 close resolves unsubmitted marker observed=1 expected=1 ok

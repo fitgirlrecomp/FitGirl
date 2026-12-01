@@ -119,7 +119,28 @@ HRESULT heap_get_device(DescriptorHeap*, const void* riid, void** out) {
     return reinterpret_cast<QueryInterface>(d->vtable[0])(d, riid, out);
 }
 
-HeapDesc* heap_get_desc(HeapDesc* ret, DescriptorHeap* h) {
+// Slot 8, GetDesc: D3D12_DESCRIPTOR_HEAP_DESC by value. Which register holds the return buffer
+// is not yet confirmed at a title call site (the title calls ID3D12Resource::GetDesc with `this`
+// first and the device's by-value methods with the buffer first), so the heap is found by its
+// vtable and the order is logged once. It never writes into the heap object.
+HeapDesc* heap_get_desc(void* a, void* b) {
+    auto is_heap = [](const void* p) {
+        return p != nullptr && *static_cast<void* const*>(p) == static_cast<const void*>(g_vt_heap);
+    };
+    const bool this_first = is_heap(a);
+    if (!this_first && !is_heap(b))
+        rt::stub("d3d12_xs.dll", "ID3D12DescriptorHeap::GetDesc (no heap among the arguments)",
+                 __builtin_return_address(0), reinterpret_cast<uint64_t>(a),
+                 reinterpret_cast<uint64_t>(b), 0, 0);
+    auto* h = static_cast<DescriptorHeap*>(this_first ? a : b);
+    auto* ret = static_cast<HeapDesc*>(this_first ? b : a);
+    static constinit uint32_t logged = 0;
+    if (__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED) == 0)
+        Line()
+            .str("d3d12_xs.dll: ID3D12DescriptorHeap::GetDesc called with ")
+            .str(this_first ? "(this, return buffer)" : "(return buffer, this)")
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .emit();
     *ret = h->desc;
     return ret;
 }
@@ -149,6 +170,23 @@ bool heap_locate(uint64_t cpu_handle, HeapSlot* out) {
         const auto index = static_cast<uint32_t>(offset / h->increment);
         *out = HeapSlot{h->memory + offset, h->canonical + index, index, h->desc.type,
                         h->increment};
+        found = true;
+        break;
+    }
+    ReleaseSRWLockShared(&g_heaps_lock);
+    return found;
+}
+
+bool heap_read(uint64_t address, uint32_t* out) {
+    bool found = false;
+    AcquireSRWLockShared(&g_heaps_lock);
+    for (DescriptorHeap* h : g_heaps) {
+        if (h == nullptr)
+            continue;
+        const uint64_t base = reinterpret_cast<uint64_t>(h->memory);
+        if (address < base || address - base > h->bytes - 4 || h->bytes < 4 || (address & 3) != 0)
+            continue;
+        __builtin_memcpy(out, h->memory + (address - base), 4);
         found = true;
         break;
     }
@@ -277,6 +315,13 @@ bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flag
     *count = h->desc.count;
     *flags = h->desc.flags;
     return true;
+}
+
+uint64_t heap_base(const void* heap) {
+    const auto* h = static_cast<const DescriptorHeap*>(heap);
+    if (h == nullptr || h->header.magic != rt::com::kObjectMagic || h->header.vtable != g_vt_heap)
+        return 0;
+    return reinterpret_cast<uint64_t>(h->memory);
 }
 
 } // namespace d3d

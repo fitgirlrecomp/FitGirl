@@ -40,12 +40,27 @@ enum Counter : unsigned {
     kRdnaDrawsRefused,     // RDNA draws refused (reason logged)
     kFinalPipelines,       // console slot 55 final graphics pipelines (recorded, not executable)
     kClears,               // ClearRenderTargetView recorded (vkCmdClearColorImage)
+    kPresentsShown,        // render targets actually presented to a window swapchain
+    kDescriptorsUpdated,   // textured draws rewritten at submission (descriptors changed)
+    kDescriptorsStale,     // ... that changed but kept the recorded descriptors
     kPresents,             // queue slot 35 present requests (recorded; no display output yet)
     kFrameEventWaits,      // device slot 80 calls (frame event wait, ASSUMED)
+    kNullTextures,         // all-zero T#s bound as a texture that samples 0 (hypothesis)
+    kGraphicsDrawsSkipped, // bridge draws refused before recording (the list stays valid)
+    kRdnaIndexedRequested, // DrawIndexedInstanced on the RDNA path
+    kRdnaIndexedRecorded,  // of those, recorded (also counted in rdna_draws_recorded)
+    kSrvEncoded,           // texture SRVs whose guest bytes are an RDNA2 T#
+    kSrvNotEncoded,        // texture SRVs left with zero bytes (outside the encoder's subset)
+    kVsharpEncoded,        // buffer SRVs / UAVs whose guest bytes are an RDNA2 V#
+    kVsharpNotEncoded,     // buffer views left with zero bytes (typed, or outside the encoder)
     kCount
 };
 
 void add(Counter c, uint64_t n = 1);
+// RDNA draw refusals by reason (a string literal, compared by address): printed with the
+// counters, every reason with its count, so a run's refusals are known without the rate-limited
+// log lines. Reasons past the table's 48 entries are counted as "other".
+void note_refusal(const char* why);
 uint64_t get(Counter c);
 void print_summary();
 

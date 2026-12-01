@@ -3,6 +3,7 @@
 // independently of the CPU interpreter (interp.cpp), against which tests compare GPU results.
 #include "translate.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <map>
@@ -131,7 +132,7 @@ public:
     uint32_t id() { return next_++; }
     std::vector<uint32_t> head, decorations, globals, entry_vars, body;
 
-    uint32_t t_vec4f = 0, t_vec2f = 0; // created when used
+    uint32_t t_vec4f = 0, t_vec2f = 0, t_vec3f = 0; // created when used
     uint32_t t_void = 0, t_bool = 0, t_u32 = 0, t_f32 = 0, t_u64 = 0, t_uvec3 = 0, t_uvec4 = 0,
              glsl = 0;
     void init() {
@@ -204,9 +205,10 @@ private:
 
 // Compare kind (same encoding idea as the interpreter, independently written): relation, type.
 struct Cmp {
-    int rel;  // 0 lt 1 eq 2 le 3 gt 4 ne 5 ge
+    int rel;  // 0 lt 1 eq 2 le 3 gt 4 ne 5 ge; f32 only: 6 ordered, 7 unordered
     int type; // 0 u32 1 i32 2 f32
     bool x;
+    bool negated = false; // f32 nlt .. nge: !(ordered relation)
 };
 bool parse_cmp(std::string_view n, Cmp* c) {
     bool x = false;
@@ -218,6 +220,16 @@ bool parse_cmp(std::string_view n, Cmp* c) {
         return false;
     static constexpr std::string_view kRel[] = {"lt", "eq", "le", "gt", "ne", "ge"};
     static constexpr std::string_view kType[] = {"u32", "i32", "f32"};
+    static constexpr std::string_view kNeg[] = {"nlt", "neq", "nle", "ngt", "nlg", "nge"};
+    for (int r = 0; r < 6; ++r)
+        if (n == std::string(kNeg[r]) + "_f32") {
+            *c = {r, 2, x, true};
+            return true;
+        }
+    if (n == "o_f32" || n == "u_f32") {
+        *c = {n == "o_f32" ? 6 : 7, 2, x, false};
+        return true;
+    }
     for (int t = 0; t < 3; ++t)
         for (int r = 0; r < 6; ++r) {
             const std::string_view rel = (t == 2 && r == 4) ? std::string_view("lg") : kRel[r];
@@ -562,6 +574,12 @@ private:
     }
     std::expected<void, std::string> emit_export(const Inst& in);
     std::expected<void, std::string> emit_buffer(const Inst& in, std::string_view n);
+    std::expected<void, std::string> emit_buffer_format(const Inst& in, std::string_view n);
+    struct BufferAccess {
+        uint32_t at, out, d3; // u64 address, bool out of range, V# dword 3
+    };
+    BufferAccess buffer_access(const Inst& in, uint32_t payload);
+    uint32_t buf_table_ = 0; // format id -> packed {channels, bits, nfmt, valid} (emit_buffer_format)
     std::expected<void, std::string> emit_interp(const Inst& in, size_t index);
     std::expected<void, std::string> check_interpolation();
     uint32_t stage_var(uint32_t sc, uint32_t type, uint32_t location,
@@ -666,12 +684,92 @@ private:
         const uint32_t p = op1(m_.ptr(kSCPsb, t_u8()), OpConvertUToPtr, address);
         put(cur(), OpStore, {p, op1(t_u8(), OpUConvert, value), kAligned, 1});
     }
+    std::expected<void, std::string> emit_ds(const Inst& in, std::string_view n);
+    // Batch-1 scalar instructions: true when `n` was one of them (emitted).
+    std::expected<bool, std::string> emit_scalar_ext(const Inst& in, std::string_view n, uint32_t a, uint32_t b);
+    uint32_t u64_of(uint32_t lo, uint32_t hi) { return addr64(lo, hi); }
+    std::pair<uint32_t, uint32_t> split64(uint32_t v) {
+        return {op1(m_.t_u32, OpUConvert, v),
+                op1(m_.t_u32, OpUConvert, op2(m_.t_u64, OpShiftRightLogical, v, m_.u64(32)))};
+    }
+    // Class index of a float (V_CMP_CLASS bit numbers), from its bits.
+    uint32_t fp_class(uint32_t bits, unsigned exp_bits, unsigned man_bits) {
+        const uint32_t T = m_.t_u32, B = m_.t_bool;
+        const uint32_t sign = op2(B, OpINotEqual,
+                                  op2(T, OpBitwiseAnd, bits, m_.u32(1u << (exp_bits + man_bits))), m_.u32(0));
+        const uint32_t e = op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, bits, m_.u32(man_bits)),
+                               m_.u32((1u << exp_bits) - 1));
+        const uint32_t m = op2(T, OpBitwiseAnd, bits, m_.u32((1u << man_bits) - 1));
+        const uint32_t mzero = op2(B, OpIEqual, m, m_.u32(0));
+        auto pick = [&](uint32_t neg, uint32_t pos) { return select(T, sign, m_.u32(neg), m_.u32(pos)); };
+        const uint32_t quiet = op2(B, OpINotEqual, op2(T, OpBitwiseAnd, m, m_.u32(1u << (man_bits - 1))), m_.u32(0));
+        const uint32_t special = select(T, mzero, pick(2, 9), select(T, quiet, m_.u32(1), m_.u32(0)));
+        const uint32_t zero_den = select(T, mzero, pick(5, 6), pick(4, 7));
+        return select(T, op2(B, OpIEqual, e, m_.u32((1u << exp_bits) - 1)), special,
+                      select(T, op2(B, OpIEqual, e, m_.u32(0)), zero_den, pick(3, 8)));
+    }
+    // f16 bits (low half) -> f32 bits, exactly (denormals included; NaN payload kept).
+    uint32_t f16_to_f32(uint32_t h) {
+        const uint32_t T = m_.t_u32, B = m_.t_bool, F = m_.t_f32;
+        const uint32_t sign = op2(T, OpShiftLeftLogical, op2(T, OpBitwiseAnd, h, m_.u32(0x8000)), m_.u32(16));
+        const uint32_t e = op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, h, m_.u32(10)), m_.u32(31));
+        const uint32_t m = op2(T, OpBitwiseAnd, h, m_.u32(0x3ff));
+        const uint32_t normal = op2(T, OpBitwiseOr, op2(T, OpShiftLeftLogical, op2(T, OpIAdd, e, m_.u32(112)), m_.u32(23)),
+                                    op2(T, OpShiftLeftLogical, m, m_.u32(13)));
+        const uint32_t special = op2(T, OpBitwiseOr, m_.u32(0x7f800000), op2(T, OpShiftLeftLogical, m, m_.u32(13)));
+        // denormal: m * 2^-24, exact in f32
+        const uint32_t den = as_u(op2(F, OpFMul, op1(F, OpConvertUToF, m), m_.f32(0x33800000 /* 2^-24 */)));
+        uint32_t r = select(T, op2(B, OpIEqual, e, m_.u32(31)), special, normal);
+        r = select(T, op2(B, OpIEqual, e, m_.u32(0)), den, r);
+        return op2(T, OpBitwiseOr, sign, r);
+    }
+    uint32_t lds_ = 0, lds_dwords_ = 0;
+    // Pointer to LDS dword `index` (a u32 value).
+    uint32_t lds_ptr(uint32_t index) {
+        const uint32_t p = m_.id();
+        put(cur(), OpAccessChain, {m_.ptr(4 /* Workgroup */, m_.t_u32), p, lds_, index});
+        return p;
+    }
+    void barrier(uint32_t execution_scope) { // with acquire-release of every memory kind used
+        put(cur(), 224 /* OpControlBarrier */,
+            {m_.u32(execution_scope), m_.u32(execution_scope),
+             m_.u32(0x8 /* AcquireRelease */ | 0x40 /* Uniform */ | 0x100 /* Workgroup */ |
+                    0x800 /* Image */)});
+    }
+    // UNORM8 -> f32 exactly (the correctly rounded byte / 255, as the hardware's conversion): a
+    // constant table of the 256 values; a division on the GPU may be off by an ulp.
+    uint32_t unorm8_table_ = 0;
+    uint32_t unorm8(uint32_t byte) {
+        const uint32_t F = m_.t_f32;
+        if (unorm8_table_ == 0) {
+            const uint32_t arr = m_.id();
+            m_.put_global(OpTypeArray, arr, {F, m_.u32(256)});
+            std::vector<uint32_t> ops{arr, 0};
+            for (uint32_t i = 0; i < 256; ++i)
+                ops.push_back(m_.f32(std::bit_cast<uint32_t>(static_cast<float>(i) / 255.0f)));
+            const uint32_t init = m_.id();
+            ops[1] = init;
+            m_.globals.push_back((static_cast<uint32_t>(ops.size() + 1) << 16) | 44 /* OpConstantComposite */);
+            m_.globals.insert(m_.globals.end(), ops.begin(), ops.end());
+            const uint32_t pt = m_.ptr(6 /* Private */, arr); // before the variable's words
+            unorm8_table_ = m_.id();
+            m_.globals.push_back((5u << 16) | OpVariable);
+            m_.globals.insert(m_.globals.end(), {pt, unorm8_table_, 6u, init});
+            interface_.push_back(unorm8_table_);
+        }
+        const uint32_t p = m_.id();
+        put(cur(), OpAccessChain, {m_.ptr(6, F), p, unorm8_table_, byte});
+        return as_u(load(F, p));
+    }
     std::expected<void, std::string> emit_image(const Inst& in, std::string_view n);
     std::expected<void, std::string> emit_sample(const Inst& in, std::string_view n);
-    uint32_t t_image_ = 0, t_sampled_ = 0, image_var_ = 0, sampler_var_ = 0, t_sampler_ = 0;
+    uint32_t t_sampler_ = 0;
+    std::map<uint8_t, std::pair<uint32_t, uint32_t>> image_types_; // MIMG dim -> image, sampled image
+    uint32_t image_var_[kMaxTextureBindings] = {}, sampler_var_[kMaxTextureBindings] = {};
+    uint8_t image_dim_[kMaxTextureBindings] = {};
     uint32_t m31_(uint32_t v) { return op2(m_.t_u32, OpBitwiseAnd, v, m_.u32(31)); }
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
-        if (in.format != Format::vop3)
+        if (in.format != Format::vop3 && !in.sdwa)
             return x;
         if ((in.abs >> i) & 1)
             x = op2(m_.t_u32, OpBitwiseAnd, x, m_.u32(0x7fffffff));
@@ -679,8 +777,90 @@ private:
             x = op2(m_.t_u32, OpBitwiseXor, x, m_.u32(0x80000000));
         return x;
     }
+    // SDWA operand / destination selection (as the interpreter, interp.cpp sdwa_src / sdwa_dst).
+    uint32_t sdwa_src(const Inst& in, unsigned i, uint32_t x) {
+        if (!in.sdwa || in.sdwa_sel[i] >= 6)
+            return x;
+        const uint32_t T = m_.t_u32;
+        const unsigned sel = in.sdwa_sel[i];
+        const unsigned bits = sel < 4 ? 8 : 16, shift = sel < 4 ? 8 * sel : 16 * (sel - 4);
+        // extract with a left shift then a logical / arithmetic right shift
+        const uint32_t up = op2(T, OpShiftLeftLogical, x, m_.u32(32 - bits - shift));
+        return op2(T, in.sdwa_sext[i] ? OpShiftRightArithmetic : OpShiftRightLogical, up,
+                   m_.u32(32 - bits));
+    }
+    uint32_t sdwa_dst(const Inst& in, uint32_t old, uint32_t r) {
+        const uint32_t T = m_.t_u32, B = m_.t_bool;
+        const unsigned bits = in.dst_sel < 4 ? 8 : 16,
+                       shift = in.dst_sel < 4 ? 8 * in.dst_sel : 16 * (in.dst_sel - 4);
+        const uint32_t field = ((1u << bits) - 1) << shift;
+        const uint32_t v = op2(T, OpBitwiseAnd, op2(T, OpShiftLeftLogical, r, m_.u32(shift)), m_.u32(field));
+        if (in.dst_unused == 2)
+            return op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, old, m_.u32(~field)), v);
+        if (in.dst_unused == 1) {
+            const uint32_t negative = op2(B, OpINotEqual,
+                                          op2(T, OpBitwiseAnd, r, m_.u32(1u << (bits - 1))), m_.u32(0));
+            const uint32_t above = shift + bits >= 32 ? 0u : ~0u << (shift + bits);
+            return select(T, negative, op2(T, OpBitwiseOr, v, m_.u32(above)), v);
+        }
+        return v;
+    }
+    // AMD transcendental and fract results with their special values made explicit (Vulkan leaves
+    // log2 of x <= 0, division by 0 and the like undefined). Precision is the device's: these are
+    // approximate, unlike the rest of the VALU.
+    uint32_t transcendental(std::string_view n, uint32_t x) {
+        const uint32_t F = m_.t_f32, B = m_.t_bool, T = m_.t_u32;
+        auto c = [&](uint32_t bits) { return m_.f32(bits); };
+        const uint32_t ax = glsl(F, 4 /* FAbs */, {x});
+        const uint32_t is_nan = op1(B, 156 /* OpIsNan */, x);
+        const uint32_t is_inf = op2(B, OpFOrdEqual, ax, c(0x7f800000));
+        const uint32_t is_zero = op2(B, OpFOrdEqual, ax, c(0));
+        const uint32_t sign = op2(T, OpBitwiseAnd, as_u(x), m_.u32(0x80000000));
+        auto with_sign = [&](uint32_t magnitude_bits) {
+            return as_f(op2(T, OpBitwiseOr, sign, m_.u32(magnitude_bits)));
+        };
+        const uint32_t qnan = c(0x7fc00000);
+        uint32_t r;
+        if (n == "v_rcp_f32") {
+            // Vulkan's division is accurate for |y| in [2^-126, 2^126]: scale larger values.
+            const uint32_t big = op2(B, OpFOrdGreaterThan, ax, c(0x7e800000)); // 2^126
+            const uint32_t num = select(F, big, c(0x3e800000), c(0x3f800000)); // 0.25, 1
+            const uint32_t den = select(F, big, op2(F, OpFMul, x, c(0x3e800000)), x);
+            r = op2(F, OpFDiv, num, den);
+            r = select(F, is_inf, with_sign(0), r);
+            r = select(F, is_zero, with_sign(0x7f800000), r);
+        } else if (n == "v_sqrt_f32") {
+            r = glsl(F, 31 /* Sqrt */, {x});
+            r = select(F, op2(B, OpFOrdLessThan, x, c(0)), qnan, r);
+            r = select(F, op2(B, OpFOrdEqual, x, c(0x7f800000)), x, r);
+            r = select(F, is_zero, x, r); // keeps -0
+        } else if (n == "v_rsq_f32") {
+            r = glsl(F, 32 /* InverseSqrt */, {x});
+            r = select(F, op2(B, OpFOrdLessThan, x, c(0)), qnan, r);
+            r = select(F, op2(B, OpFOrdEqual, x, c(0x7f800000)), c(0), r);
+            r = select(F, is_zero, with_sign(0x7f800000), r); // 1 / sqrt(-0) = -inf
+        } else if (n == "v_exp_f32") {
+            r = glsl(F, 29 /* Exp2 */, {x});
+            r = select(F, op2(B, OpFOrdGreaterThanEqual, x, c(0x43000000)), c(0x7f800000), r); // 128
+            r = select(F, op2(B, OpFOrdEqual, x, c(0xff800000)), c(0), r);
+        } else if (n == "v_log_f32") {
+            r = glsl(F, 30 /* Log2 */, {x});
+            r = select(F, op2(B, OpFOrdLessThan, x, c(0)), qnan, r);
+            r = select(F, op2(B, OpFOrdEqual, x, c(0x7f800000)), x, r);
+            r = select(F, is_zero, c(0xff800000), r);
+        } else if (n == "v_fract_f32") {
+            r = glsl(F, kGlslFMin, {op2(F, OpFSub, x, glsl(F, 8 /* Floor */, {x})), c(0x3f7fffff)});
+            r = select(F, is_inf, qnan, r);
+        } else { // v_sin_f32 / v_cos_f32: the argument is in revolutions
+            const uint32_t t = op2(F, OpFSub, x, glsl(F, 2 /* RoundEven */, {x})); // [-0.5, 0.5]
+            const uint32_t a = op2(F, OpFMul, t, c(0x40c90fdb)); // 2 pi
+            r = glsl(F, n == "v_sin_f32" ? 13 /* Sin */ : 14 /* Cos */, {a});
+            r = select(F, is_inf, qnan, r);
+        }
+        return select(F, is_nan, qnan, r);
+    }
     uint32_t vop3_fdst(const Inst& in, uint32_t fx) { // float result -> float result
-        if (in.format != Format::vop3)
+        if (in.format != Format::vop3 && !in.sdwa)
             return fx;
         static constexpr uint32_t kMul[4] = {0, 0x40000000, 0x40800000, 0x3f000000};
         if (in.omod != 0)
@@ -725,14 +905,7 @@ private:
             const uint32_t index = load(m_.t_u32, local_index_);
             const uint32_t X = opt_.local_size[0], Y = opt_.local_size[1];
             for (half_ = 0; half_ < (w64_ ? 2u : 1u); ++half_) {
-                uint32_t t = index;
-                if (w64_)
-                    t = op2(m_.t_u32, OpIAdd,
-                            op2(m_.t_u32, OpIAdd,
-                                op2(m_.t_u32, OpIMul,
-                                    op2(m_.t_u32, 134 /* OpUDiv */, index, m_.u32(32)), m_.u32(64)),
-                                m_.u32(32 * half_)),
-                            op2(m_.t_u32, OpBitwiseAnd, index, m_.u32(31)));
+                const uint32_t t = thread_of(index, half_);
                 const uint32_t ids[3] = {
                     op2(m_.t_u32, 137 /* OpUMod */, t, m_.u32(X)),
                     op2(m_.t_u32, 137, op2(m_.t_u32, 134, t, m_.u32(X)), m_.u32(Y)),
@@ -742,14 +915,28 @@ private:
             }
             half_ = 0;
         }
-        if (stage_ == Stage::compute)
-            store(sgpr(op::kExecLo), m_.u32(0xffffffffu));
-        else if (stage_ == Stage::vertex) // the invocations present
+        if (stage_ == Stage::compute) {
+            // Lanes of threads that exist: the last wave of a workgroup whose size is not a
+            // multiple of the wave size is partial (the Vulkan workgroup is rounded up to whole
+            // waves; the extra invocations run with their EXEC bits clear).
+            const uint32_t index = load(m_.t_u32, local_index_);
+            const uint32_t threads = opt_.local_size[0] * opt_.local_size[1] * opt_.local_size[2];
+            for (unsigned h = 0; h < (w64_ ? 2u : 1u); ++h)
+                store(sgpr(static_cast<uint16_t>(op::kExecLo + h)),
+                      ballot(op2(m_.t_bool, OpULessThan, thread_of(index, h), m_.u32(threads))));
+            if (opt_.tg_size_sgpr >= 0) { // bits 11:6 wave index, 5:0 waves in the workgroup
+                const uint32_t waves = (threads + opt_.wave_size - 1) / opt_.wave_size;
+                const uint32_t wave = op2(m_.t_u32, 134 /* OpUDiv */, index, m_.u32(32));
+                store(sgpr(static_cast<uint16_t>(opt_.tg_size_sgpr)),
+                      op2(m_.t_u32, OpBitwiseOr, op2(m_.t_u32, OpShiftLeftLogical, wave, m_.u32(6)),
+                          m_.u32(waves)));
+            }
+        } else if (stage_ == Stage::vertex) // the invocations present
             store(sgpr(op::kExecLo), ballot(m_.boolean(true)));
         else // covered pixels; helper invocations join when the program sets WQM
             store(sgpr(op::kExecLo),
                   ballot(op1(m_.t_bool, OpLogicalNot, load(m_.t_bool, helper_))));
-        if (w64_)
+        if (w64_ && stage_ != Stage::compute)
             store(sgpr(op::kExecHi), m_.u32(half_absent_ ? 0 : 0xffffffffu));
         if (stage_ == Stage::fragment)
             store(kill_, m_.boolean(false));
@@ -800,8 +987,9 @@ private:
         }
         // Flattened: thread ids are computed from LocalInvocationIndex (wave64: half the threads).
         const uint32_t threads = opt_.local_size[0] * opt_.local_size[1] * opt_.local_size[2];
-        if (stage_ == Stage::compute)
-            put(w, OpExecutionMode, {fn, 17, w64_ ? threads / 2 : threads, 1, 1});
+        const uint32_t waves = (threads + opt_.wave_size - 1) / opt_.wave_size;
+        if (stage_ == Stage::compute) // one 32-wide subgroup per wave
+            put(w, OpExecutionMode, {fn, 17, waves * 32, 1, 1});
         if (stage_ == Stage::fragment) {
             put(w, OpExecutionMode, {fn, 7}); // OriginUpperLeft
             if (io_.depth)
@@ -819,7 +1007,21 @@ private:
         w[3] = m_.id(); // bound
         return w;
     }
+    // Logical thread index of half `h` of an invocation: wave32, its LocalInvocationIndex;
+    // wave64, (index / 32) * 64 + h * 32 + index % 32.
+    uint32_t thread_of(uint32_t index, unsigned h) {
+        if (!w64_)
+            return index;
+        return op2(m_.t_u32, OpIAdd,
+                   op2(m_.t_u32, OpIAdd,
+                       op2(m_.t_u32, OpIMul, op2(m_.t_u32, 134 /* OpUDiv */, index, m_.u32(32)),
+                           m_.u32(64)),
+                       m_.u32(32 * h)),
+                   op2(m_.t_u32, OpBitwiseAnd, index, m_.u32(31)));
+    }
     bool is_tgid(uint16_t code) const {
+        if (opt_.tg_size_sgpr >= 0 && code == opt_.tg_size_sgpr)
+            return true;
         for (int k = 0; k < 3; ++k)
             if (opt_.tgid_sgpr[k] == code)
                 return true;
@@ -843,9 +1045,11 @@ private:
     bool half_absent_ = false;
     uint32_t vertex_index_ = 0, helper_ = 0, kill_ = 0, position_ = 0, depth_ = 0;
     std::map<uint32_t, uint32_t> outputs_, inputs_; // location -> variable
+    uint32_t mixed_ = 0; // fragment: attributes read both flat and interpolated
     std::set<size_t> interp_p1_; // p1 instructions of accepted interpolation pairs
 public:
     StageInterface io_;
+    std::map<uint32_t, uint32_t> sample_sites_; // image_sample byte offset -> texture pair
 
 private:
     uint32_t local_id_ = 0, group_id_ = 0, lane_var_ = 0, push_ = 0, push_type_ = 0;
@@ -857,12 +1061,16 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
     (void)block;
     if (in.name == nullptr)
         return std::unexpected("unknown opcode");
-    if (in.dpp || in.sdwa)
+    if (in.dpp || (in.sdwa && in.format != Format::vop1 && in.format != Format::vop2))
         return std::unexpected(std::string("DPP / SDWA not supported: ") + in.name);
     const std::string_view n = in.name;
+    if (in.sdwa && (in.dst_unused == 3 || in.sdwa_sel[0] == 7 || in.sdwa_sel[1] == 7 ||
+                    in.dst_sel == 7 || n.find("_co") != std::string_view::npos ||
+                    n.find("lane") != std::string_view::npos || n == "v_cndmask_b32"))
+        return std::unexpected(std::string("SDWA form not supported: ") + in.name);
     static const std::set<std::string_view> kNops = {
         "s_setprio", "s_nop",           "s_waitcnt",  "s_inst_prefetch", "s_clause",
-        "v_nop",     "s_waitcnt_vscnt", "s_code_end", "s_dcache_inv"};
+        "v_nop",     "s_waitcnt_vscnt", "s_code_end", "s_dcache_inv", "s_waitcnt_depctr"};
     if (kNops.contains(n))
         return {};
     const uint32_t T = m_.t_u32, B = m_.t_bool;
@@ -913,6 +1121,38 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
         if (n == "s_movk_i32") {
             swrite(in.dst, m_.u32(static_cast<uint32_t>(in.simm16)));
             return {};
+        }
+        // D op simm16: sign-extended for _i32, zero-extended for _u32
+        const uint32_t k = m_.u32(n.ends_with("_u32") ? static_cast<uint32_t>(in.simm16) & 0xffff
+                                                      : static_cast<uint32_t>(in.simm16));
+        if (n == "s_mulk_i32") {
+            swrite(in.dst, op2(T, OpIMul, sread(in.dst), k));
+            return {};
+        }
+        if (n == "s_addk_i32") { // SCC: signed overflow
+            const uint32_t a = sread(in.dst), r = op2(T, OpIAdd, a, k);
+            swrite(in.dst, r);
+            const uint32_t sa = op2(T, OpShiftRightLogical, a, m_.u32(31)),
+                           sk = op2(T, OpShiftRightLogical, k, m_.u32(31)),
+                           sr = op2(T, OpShiftRightLogical, r, m_.u32(31));
+            store(scc_, op2(B, OpLogicalAnd, op2(B, OpIEqual, sa, sk), op2(B, OpINotEqual, sr, sa)));
+            return {};
+        }
+        if (n.starts_with("s_cmpk_") && n.size() == 13) {
+            const std::string_view rel = n.substr(7, 2);
+            const bool sgn = n.ends_with("i32");
+            static const std::map<std::string_view, std::pair<uint16_t, uint16_t>> kRel = {
+                {"eq", {OpIEqual, OpIEqual}},
+                {"lg", {OpINotEqual, OpINotEqual}},
+                {"gt", {OpUGreaterThan, OpSGreaterThan}},
+                {"ge", {OpUGreaterThanEqual, OpSGreaterThanEqual}},
+                {"lt", {OpULessThan, OpSLessThan}},
+                {"le", {OpULessThanEqual, OpSLessThanEqual}}};
+            const auto it = kRel.find(rel);
+            if (it != kRel.end()) {
+                store(scc_, op2(B, sgn ? it->second.second : it->second.first, sread(in.dst), k));
+                return {};
+            }
         }
         return std::unexpected(std::string("unsupported SOPK ") + in.name);
     }
@@ -1020,6 +1260,13 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
                 return {};
             }
         }
+        {
+            auto r = emit_scalar_ext(in, n, a, b);
+            if (!r)
+                return std::unexpected(r.error());
+            if (*r)
+                return {};
+        }
         if (n == "s_mov_b32") {
             swrite(in.dst, a);
             return {};
@@ -1036,6 +1283,10 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
                 const bool neg = in.src[0] >= 193 && in.src[0] <= 208;
                 swrite(static_cast<uint16_t>(in.dst + 1), m_.u32(neg ? 0xffffffffu : 0));
             }
+            return {};
+        }
+        if (n == "s_brev_b32") { // SCC unchanged
+            swrite(in.dst, op1(T, 204 /* OpBitReverse */, a));
             return {};
         }
         if (n == "s_not_b32") {
@@ -1207,6 +1458,24 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
         }
         return {};
     }
+    if (n == "s_barrier") {
+        if (stage_ != Stage::compute)
+            return std::unexpected("s_barrier outside a compute program");
+        barrier(2 /* Workgroup */);
+        return {};
+    }
+    if (in.format == Format::ds) {
+        for (half_ = 0; half_ < (w64_ ? 2u : 1u); ++half_) {
+            auto r = emit_ds(in, n);
+            if (!r) {
+                half_ = 0;
+                return r;
+            }
+        }
+        half_ = 0;
+        barrier(3 /* Subgroup */); // the wave's later LDS accesses see this one's
+        return {};
+    }
     if (w64_ &&
         (in.format == Format::global || in.format == Format::mimg || in.format == Format::mubuf ||
          in.format == Format::vop1 || in.format == Format::vop2 || in.format == Format::vopc ||
@@ -1261,12 +1530,16 @@ std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::str
     if (in.format == Format::mubuf &&
         (n.starts_with("buffer_load_dword") || n.starts_with("buffer_store_dword")))
         return emit_buffer(in, n);
+    if (in.format == Format::mubuf && (n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_")) &&
+        n.find("d16") == std::string_view::npos)
+        return emit_buffer_format(in, n);
     if (in.format == Format::mtbuf && n.starts_with("tbuffer_load_format_") &&
         n.find("d16") == std::string_view::npos)
         return emit_buffer(in, n);
     if (in.format == Format::mimg && (n == "image_load" || n == "image_store"))
         return emit_image(in, n);
-    if (in.format == Format::mimg && (n == "image_sample" || n == "image_sample_lz"))
+    if (in.format == Format::mimg &&
+        (n == "image_sample" || n == "image_sample_lz" || n == "image_sample_l"))
         return emit_sample(in, n);
     if (in.format == Format::vop1 || in.format == Format::vop2 || in.format == Format::vopc ||
         in.format == Format::vop3 || in.format == Format::vop3p)
@@ -1274,17 +1547,304 @@ std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::str
     return std::unexpected(std::string("unsupported instruction ") + in.name);
 }
 
-// image_load / image_store on linear (SW mode 0) 1D/2D images described by a T# in 8 SGPRs
-// (AMD RDNA2 ISA guide, table 45; formats of table 47: 1 8_UNORM, 20 32_UINT, 22 32_FLOAT,
-// 56 8_8_8_8_UNORM, 77 32_32_32_32_FLOAT). Texel address = base + (y * width + x) * bytes
-// (linear layout without a separate pitch: ASSUMED; the title's tiled layouts are not handled).
+// Batch-1 scalar instructions (title compute census), from the AMD RDNA2 ISA guide's
+// descriptions: s_mul_hi, s_lshlN_add (SCC carry), s_nor / s_nand / s_xnor (32 and 64 bits),
+// s_andn2_wrexec, s_bfm_b64, s_pack_*, s_ff1, 64-bit shifts, s_absdiff, s_bitcmp, s_bitset.
+std::expected<bool, std::string> Translator::emit_scalar_ext(const Inst& in, std::string_view n,
+                                                             uint32_t a, uint32_t b) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool, U64 = m_.t_u64;
+    auto nz = [&](uint32_t v) { return op2(B, OpINotEqual, v, m_.u32(0)); };
+    auto nz64 = [&](uint32_t v) { return op2(B, OpINotEqual, v, m_.u64(0)); };
+    if (n == "s_mul_hi_u32" || n == "s_mul_hi_i32") {
+        const uint16_t ext = n == "s_mul_hi_u32" ? OpUConvert : 114 /* OpSConvert */;
+        const uint32_t p = op2(U64, OpIMul, op1(U64, ext, a), op1(U64, ext, b));
+        swrite(in.dst, split64(p).second);
+        return true;
+    }
+    if (n.starts_with("s_lshl") && n.ends_with("_add_u32") && n.size() == 15) {
+        const uint32_t p = op2(U64, OpIAdd,
+                               op2(U64, OpShiftLeftLogical, op1(U64, OpUConvert, a), m_.u64(static_cast<uint64_t>(n[6] - '0'))),
+                               op1(U64, OpUConvert, b));
+        const auto [lo, hi] = split64(p);
+        swrite(in.dst, lo);
+        store(scc_, nz(hi));
+        return true;
+    }
+    if (n == "s_nor_b32" || n == "s_nand_b32" || n == "s_xnor_b32") {
+        const uint16_t o = n == "s_nor_b32" ? OpBitwiseOr : n == "s_nand_b32" ? OpBitwiseAnd : OpBitwiseXor;
+        const uint32_t r = op1(T, OpNot, op2(T, o, a, b));
+        swrite(in.dst, r);
+        store(scc_, nz(r));
+        return true;
+    }
+    auto write64 = [&](uint32_t v) {
+        const auto [lo, hi] = split64(v);
+        swrite(in.dst, lo);
+        swrite(static_cast<uint16_t>(in.dst + 1), hi);
+    };
+    if (n == "s_nor_b64" || n == "s_nand_b64" || n == "s_xnor_b64") {
+        const auto [xl, xh] = sread64(in.src[0]);
+        const auto [yl, yh] = sread64(in.src[1]);
+        const uint16_t o = n == "s_nor_b64" ? OpBitwiseOr : n == "s_nand_b64" ? OpBitwiseAnd : OpBitwiseXor;
+        const uint32_t r = op1(U64, OpNot, op2(U64, o, u64_of(xl, xh), u64_of(yl, yh)));
+        write64(r);
+        store(scc_, nz64(r));
+        return true;
+    }
+    if (n == "s_lshl_b64" || n == "s_lshr_b64" || n == "s_ashr_i64") {
+        const auto [xl, xh] = sread64(in.src[0]);
+        const uint32_t sh = op1(U64, OpUConvert, op2(T, OpBitwiseAnd, b, m_.u32(63)));
+        const uint16_t o = n == "s_lshl_b64" ? OpShiftLeftLogical : n == "s_lshr_b64" ? OpShiftRightLogical
+                                                                                    : OpShiftRightArithmetic;
+        const uint32_t r = op2(U64, o, u64_of(xl, xh), sh);
+        write64(r);
+        store(scc_, nz64(r));
+        return true;
+    }
+    if (n == "s_bfm_b64") { // ((1 << S0[5:0]) - 1) << S1[5:0]; SCC unchanged
+        const uint32_t w = op1(U64, OpUConvert, op2(T, OpBitwiseAnd, a, m_.u32(63)));
+        const uint32_t ones = op2(U64, OpISub, op2(U64, OpShiftLeftLogical, m_.u64(1), w), m_.u64(1));
+        write64(op2(U64, OpShiftLeftLogical, ones,
+                    op1(U64, OpUConvert, op2(T, OpBitwiseAnd, b, m_.u32(63)))));
+        return true;
+    }
+    if (n == "s_andn2_wrexec_b32" || n == "s_andn2_wrexec_b64") { // EXEC = S0 & ~EXEC; D = EXEC
+        const bool wide = n.ends_with("b64");
+        if (wide && !w64_)
+            return std::unexpected("s_andn2_wrexec_b64 in a wave32 program");
+        const uint32_t el = op2(T, OpBitwiseAnd, a, op1(T, OpNot, load(T, sgpr(op::kExecLo))));
+        uint32_t any = nz(el);
+        store(sgpr(op::kExecLo), el);
+        swrite(in.dst, el);
+        if (wide) {
+            const uint32_t xh = sread64(in.src[0]).second;
+            const uint32_t eh = op2(T, OpBitwiseAnd, xh, op1(T, OpNot, load(T, sgpr(op::kExecHi))));
+            store(sgpr(op::kExecHi), eh);
+            swrite(static_cast<uint16_t>(in.dst + 1), eh);
+            any = op2(B, OpLogicalOr, any, nz(eh));
+        }
+        store(scc_, any);
+        return true;
+    }
+    if (n == "s_pack_ll_b32_b16" || n == "s_pack_lh_b32_b16" || n == "s_pack_hh_b32_b16") {
+        const uint32_t lo = n == "s_pack_hh_b32_b16" ? op2(T, OpShiftRightLogical, a, m_.u32(16))
+                                                      : op2(T, OpBitwiseAnd, a, m_.u32(0xffff));
+        const uint32_t hi = n == "s_pack_ll_b32_b16" ? op2(T, OpShiftLeftLogical, b, m_.u32(16))
+                                                      : op2(T, OpBitwiseAnd, b, m_.u32(0xffff0000u));
+        swrite(in.dst, op2(T, OpBitwiseOr, lo, hi));
+        return true;
+    }
+    if (n == "s_ff1_i32_b32") { // FindILsb: -1 for 0; SCC unchanged
+        swrite(in.dst, glsl(T, kGlslFindLsb, {a}));
+        return true;
+    }
+    if (n == "s_ff1_i32_b64") {
+        const auto [xl, xh] = sread64(in.src[0]);
+        const uint32_t hi = select(T, nz(xh), op2(T, OpIAdd, glsl(T, kGlslFindLsb, {xh}), m_.u32(32)),
+                                   m_.u32(0xffffffffu));
+        swrite(in.dst, select(T, nz(xl), glsl(T, kGlslFindLsb, {xl}), hi));
+        return true;
+    }
+    if (n == "s_absdiff_i32") {
+        const uint32_t d = op2(T, OpISub, a, b);
+        const uint32_t r = select(T, op2(B, OpSLessThan, a, b), op2(T, OpISub, b, a), d);
+        swrite(in.dst, r);
+        store(scc_, nz(r));
+        return true;
+    }
+    if (n == "s_bitcmp0_b32" || n == "s_bitcmp1_b32") {
+        const uint32_t bit = op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, a, m31_(b)), m_.u32(1));
+        store(scc_, op2(B, OpIEqual, bit, m_.u32(n == "s_bitcmp1_b32" ? 1 : 0)));
+        return true;
+    }
+    if (n == "s_bitset0_b32" || n == "s_bitset1_b32") { // D[S0[4:0]] = 0 / 1
+        const uint32_t bit = op2(T, OpShiftLeftLogical, m_.u32(1), m31_(a));
+        const uint32_t old = sread(in.dst);
+        swrite(in.dst, n == "s_bitset1_b32" ? op2(T, OpBitwiseOr, old, bit)
+                                            : op2(T, OpBitwiseAnd, old, op1(T, OpNot, bit)));
+        return true;
+    }
+    return false;
+}
+
+// LDS (AMD RDNA2 ISA guide, chapter 11): address = VGPR addr + offset (offset1:offset0, 16 bits);
+// read2 / write2: offset0 / offset1 count elements (x 64 for st64). Dwords at or past lds_bytes
+// read 0 and drop writes (as the interpreter: hypothesis). Addresses are taken as aligned (dword
+// index = address >> 2; the interpreter refuses misaligned ones). Sub-dword writes are atomic
+// and / or on their dword, so lanes writing different bytes of one dword do not race; 32-bit
+// atomics are SPIR-V atomics (Workgroup scope, relaxed: the subgroup barrier after the
+// instruction orders them).
+std::expected<void, std::string> Translator::emit_ds(const Inst& in, std::string_view n) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool;
+    if (in.gds)
+        return std::unexpected("GDS not supported");
+    if (stage_ != Stage::compute)
+        return std::unexpected("LDS outside a compute program");
+    if (opt_.lds_bytes < 4)
+        return std::unexpected("LDS instruction with no LDS allocated (lds_bytes)");
+    if (lds_ == 0) {
+        lds_dwords_ = opt_.lds_bytes / 4;
+        const uint32_t arr = m_.id();
+        m_.put_global(OpTypeArray, arr, {T, m_.u32(lds_dwords_)});
+        lds_ = m_.global_var(4 /* Workgroup */, arr);
+        interface_.push_back(lds_);
+    }
+    const uint32_t offset = static_cast<uint32_t>(in.mem_offset) & 0xffff;
+    const uint16_t vdst = static_cast<uint16_t>(in.dst - op::kVgpr), d0 = in.vdata, d1 = in.src[1];
+    const uint32_t scope = m_.u32(2 /* Workgroup */), relaxed = m_.u32(0);
+    auto inside = [&](uint32_t index) { return op2(B, OpULessThan, index, m_.u32(lds_dwords_)); };
+    auto read_dword = [&](uint32_t index) { // 0 out of range
+        store(tmp_, m_.u32(0));
+        if_then(inside(index), [&] { store(tmp_, load(T, lds_ptr(index))); });
+        return load(T, tmp_);
+    };
+    auto write_dword = [&](uint32_t index, uint32_t value) {
+        if_then(inside(index), [&] { store(lds_ptr(index), value); });
+    };
+    auto atomic = [&](uint16_t opcode, uint32_t index, uint32_t value) {
+        const uint32_t r = m_.id();
+        put(cur(), opcode, {T, r, lds_ptr(index), scope, relaxed, value});
+        return r;
+    };
+    const uint32_t base = load(T, vgpr(in.vaddr));
+    const uint32_t active = exec_bit();
+    if (n.starts_with("ds_read2") || n.starts_with("ds_write2")) {
+        const bool rd = n.starts_with("ds_read2"), b64 = n.ends_with("b64");
+        if (!b64 && !n.ends_with("b32"))
+            return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+        const uint32_t size = b64 ? 8 : 4, scale = size * (n.find("st64") != n.npos ? 64 : 1);
+        const uint32_t offs[2] = {(offset & 0xff) * scale, (offset >> 8) * scale};
+        std::vector<std::pair<uint16_t, uint32_t>> results; // (VGPR, value) after the reads
+        if_then(active, [&] {
+            for (unsigned k = 0; k < 2; ++k) {
+                const uint32_t index = op2(T, OpShiftRightLogical,
+                                           op2(T, OpIAdd, base, m_.u32(offs[k])), m_.u32(2));
+                for (unsigned i = 0; i < size / 4; ++i) {
+                    const uint32_t at = op2(T, OpIAdd, index, m_.u32(i));
+                    if (rd)
+                        store(vgpr(static_cast<uint16_t>(vdst + k * (size / 4) + i)), read_dword(at));
+                    else
+                        write_dword(at, load(T, vgpr(static_cast<uint16_t>((k ? d1 : d0) + i))));
+                }
+            }
+        });
+        return {};
+    }
+    const uint32_t a = op2(T, OpIAdd, base, m_.u32(offset));
+    const uint32_t index = op2(T, OpShiftRightLogical, a, m_.u32(2));
+    if (n.starts_with("ds_read_")) {
+        const std::string_view t = n.substr(8);
+        if (t == "b32" || t == "b64" || t == "b96" || t == "b128") {
+            const unsigned count = t == "b32" ? 1 : t == "b64" ? 2 : t == "b96" ? 3 : 4;
+            if_then(active, [&] {
+                for (unsigned i = 0; i < count; ++i)
+                    store(vgpr(static_cast<uint16_t>(vdst + i)),
+                          read_dword(op2(T, OpIAdd, index, m_.u32(i))));
+            });
+            return {};
+        }
+        static const std::set<std::string_view> kSub = {
+            "u8", "i8", "u16", "i16", "u8_d16", "u8_d16_hi", "i8_d16", "i8_d16_hi", "u16_d16", "u16_d16_hi"};
+        if (!kSub.contains(t))
+            return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+        const bool byte = t.starts_with("u8") || t.starts_with("i8"), sign = t.starts_with("i");
+        const unsigned bits = byte ? 8 : 16;
+        if_then(active, [&] {
+            const uint32_t shift = op2(T, OpShiftLeftLogical,
+                                       op2(T, OpBitwiseAnd, a, m_.u32(byte ? 3 : 2)), m_.u32(3));
+            const uint32_t word = read_dword(index);
+            // field at `shift`: shift it to the top, then down with or without the sign
+            const uint32_t up = op2(T, OpShiftLeftLogical, word,
+                                    op2(T, OpISub, m_.u32(32 - bits), shift));
+            uint32_t v = op2(T, sign ? OpShiftRightArithmetic : OpShiftRightLogical, up,
+                             m_.u32(32 - bits));
+            const uint32_t old = load(T, vgpr(vdst));
+            if (t.ends_with("_d16_hi"))
+                v = op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, old, m_.u32(0xffff)),
+                        op2(T, OpShiftLeftLogical, v, m_.u32(16)));
+            else if (t.ends_with("_d16"))
+                v = op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, old, m_.u32(0xffff0000u)),
+                        op2(T, OpBitwiseAnd, v, m_.u32(0xffff)));
+            store(vgpr(vdst), v);
+        });
+        return {};
+    }
+    if (n.starts_with("ds_write_")) {
+        const std::string_view t = n.substr(9);
+        if (t == "b32" || t == "b64" || t == "b96" || t == "b128") {
+            const unsigned count = t == "b32" ? 1 : t == "b64" ? 2 : t == "b96" ? 3 : 4;
+            if_then(active, [&] {
+                for (unsigned i = 0; i < count; ++i)
+                    write_dword(op2(T, OpIAdd, index, m_.u32(i)),
+                                load(T, vgpr(static_cast<uint16_t>(d0 + i))));
+            });
+            return {};
+        }
+        if (t != "b8" && t != "b16" && t != "b8_d16_hi" && t != "b16_d16_hi")
+            return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+        const bool byte = t.starts_with("b8");
+        const uint32_t field = byte ? 0xffu : 0xffffu;
+        if_then(active, [&] {
+            uint32_t data = load(T, vgpr(d0));
+            if (t.ends_with("_d16_hi"))
+                data = op2(T, OpShiftRightLogical, data, m_.u32(16));
+            data = op2(T, OpBitwiseAnd, data, m_.u32(field));
+            const uint32_t shift = op2(T, OpShiftLeftLogical,
+                                       op2(T, OpBitwiseAnd, a, m_.u32(byte ? 3 : 2)), m_.u32(3));
+            const uint32_t mask = op2(T, OpShiftLeftLogical, m_.u32(field), shift);
+            if_then(inside(index), [&] {
+                atomic(240 /* OpAtomicAnd */, index, op1(T, OpNot, mask));
+                atomic(241 /* OpAtomicOr */, index, op2(T, OpShiftLeftLogical, data, shift));
+            });
+        });
+        return {};
+    }
+    // 32-bit atomics
+    static const std::map<std::string_view, uint16_t> kAtomic = {
+        {"add", 234}, {"sub", 235}, {"min_i32", 236}, {"min_u32", 237}, {"max_i32", 238},
+        {"max_u32", 239}, {"and", 240}, {"or", 241}, {"xor", 242}, {"wrxchg", 229}, {"cmpst", 230}};
+    std::string_view op = n.substr(3);
+    const bool rtn = op.find("_rtn_") != op.npos;
+    std::string key(op.substr(0, op.find('_')));
+    if (key == "min" || key == "max")
+        key += n.ends_with("i32") ? "_i32" : "_u32";
+    const auto it = kAtomic.find(key);
+    if (it == kAtomic.end() || !(n.ends_with("_u32") || n.ends_with("_i32") || n.ends_with("_b32")))
+        return std::unexpected(std::string("unsupported LDS instruction ") + in.name);
+    if_then(active, [&] {
+        store(tmp_, m_.u32(0));
+        if_then(inside(index), [&] {
+            const uint32_t x = load(T, vgpr(d0));
+            uint32_t r;
+            if (it->second == 230) { // cmpst: DATA0 compare value, DATA1 new value
+                r = m_.id();
+                put(cur(), 230, {T, r, lds_ptr(index), scope, relaxed, relaxed, load(T, vgpr(d1)), x});
+            } else {
+                r = atomic(it->second, index, x);
+            }
+            store(tmp_, r);
+        });
+        if (rtn)
+            store(vgpr(vdst), load(T, tmp_));
+    });
+    return {};
+}
+
+// image_load / image_store on linear (SW mode 0) 1D/2D/3D/2D array images described by a T# in 8
+// SGPRs (AMD RDNA2 ISA guide, table 45; formats of table 47: 1 8_UNORM, 20 32_UINT, 22 32_FLOAT,
+// 56 8_8_8_8_UNORM, 71 16_16_16_16_FLOAT (stores rounded to nearest even, as the interpreter),
+// 77 32_32_32_32_FLOAT). Texel address = base + ((z * height + y) * width + x)
+// * bytes, z the 3D slice / array layer (third address VGPR, below T# DEPTH + 1); linear layout
+// without separate row / slice pitches: ASSUMED; the title's tiled layouts are not handled.
+// Level 0 only (image_load_mip is not supported).
 // Loads: 4 channels (missing ones 0, 0, 0, 1), dst_sel, one VGPR per dmask bit; out of bounds,
 // a tiled layout or another format read 0. Stores: one VGPR per dmask bit; dropped out of bounds
 // or for an unsupported layout / format.
 std::expected<void, std::string> Translator::emit_image(const Inst& in, std::string_view n) {
     const uint32_t T = m_.t_u32, B = m_.t_bool, F = m_.t_f32;
-    if (in.dim > 1)
+    if (in.dim > 2 && in.dim != 5)
         return std::unexpected("image dimension not supported: " + std::to_string(in.dim));
+    const bool layered = in.dim == 2 || in.dim == 5; // z: 3D slice or 2D array layer
     for (auto& c : ch_)
         if (c == 0)
             c = var(T);
@@ -1306,14 +1866,22 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     const uint32_t height = op2(T, OpIAdd, bitsf(d[2], 14, 16), m_.u32(1));
     const uint32_t linear = op2(B, OpIEqual, bitsf(d[3], 20, 5), m_.u32(0));
     const uint32_t x = load(T, vgpr(in.vaddr));
-    const uint32_t y = in.dim == 1 ? load(T, vgpr(static_cast<uint16_t>(in.vaddr + 1))) : m_.u32(0);
-    const uint32_t inside =
+    const uint32_t y = in.dim != 0 ? load(T, vgpr(mimg_address(in, 1))) : m_.u32(0);
+    const uint32_t z = layered ? load(T, vgpr(mimg_address(in, 2))) : m_.u32(0);
+    uint32_t inside =
         op2(B, OpLogicalAnd, op2(B, OpULessThan, x, width), op2(B, OpULessThan, y, height));
-    const uint32_t texel = op2(T, OpIAdd, op2(T, OpIMul, y, width), x);
+    if (layered) { // T# DEPTH (word 4 bits 12:0) + 1 slices / layers
+        const uint32_t depth = op2(T, OpIAdd,
+                                   bitsf(load(T, sgpr(static_cast<uint16_t>(r + 4))), 0, 13), m_.u32(1));
+        inside = op2(B, OpLogicalAnd, inside, op2(B, OpULessThan, z, depth));
+    }
+    const uint32_t texel =
+        op2(T, OpIAdd, op2(T, OpIMul, op2(T, OpIAdd, op2(T, OpIMul, z, height), y), width), x);
     auto is = [&](uint32_t f) {
         return op2(B, OpIEqual, format, m_.u32(f));
     };
-    const uint32_t bpp = select(T, is(1), m_.u32(1), select(T, is(77), m_.u32(16), m_.u32(4)));
+    const uint32_t bpp = select(T, is(1), m_.u32(1),
+                                select(T, is(77), m_.u32(16), select(T, is(71), m_.u32(8), m_.u32(4))));
     const uint32_t at =
         op2(m_.t_u64, OpIAdd, base, op1(m_.t_u64, OpUConvert, op2(T, OpIMul, texel, bpp)));
     const uint32_t ok = op2(B, OpLogicalAnd, op2(B, OpLogicalAnd, exec_bit(), inside), linear);
@@ -1326,10 +1894,7 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     if (n == "image_load") {
         for (unsigned k = 0; k < 4; ++k)
             store(ch_[k], m_.u32(0));
-        auto unorm = [&](uint32_t byte) {
-            return as_u(op2(F, OpFDiv, op1(F, OpConvertUToF, byte),
-                            m_.f32(0x437f0000 /* 255 */)));
-        };
+        auto unorm = [&](uint32_t byte) { return unorm8(byte); };
         if_then(op2(B, OpLogicalAnd, ok, is(1)), [&] {
             store(ch_[0], unorm(mem_load8(at)));
             store(ch_[3], m_.u32(0x3f800000));
@@ -1341,6 +1906,13 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
         if_then(op2(B, OpLogicalAnd, ok, op2(B, OpLogicalOr, is(20), is(22))), [&] {
             store(ch_[0], mem_load(at));
             store(ch_[3], select(T, is(20), m_.u32(1), m_.u32(0x3f800000)));
+        });
+        if_then(op2(B, OpLogicalAnd, ok, is(71)), [&] {
+            for (unsigned w = 0; w < 2; ++w) {
+                const uint32_t pair = mem_load(word_at(w));
+                store(ch_[2 * w], f16_to_f32(op2(T, OpBitwiseAnd, pair, m_.u32(0xffff))));
+                store(ch_[2 * w + 1], f16_to_f32(op2(T, OpShiftRightLogical, pair, m_.u32(16))));
+            }
         });
         if_then(op2(B, OpLogicalAnd, ok, is(77)), [&] {
             for (unsigned k = 0; k < 4; ++k)
@@ -1388,6 +1960,11 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     });
     if_then(op2(B, OpLogicalAnd, ok, op2(B, OpLogicalOr, is(20), is(22))),
             [&] { mem_store(at, chans[0]); });
+    if_then(op2(B, OpLogicalAnd, ok, is(71)), [&] {
+        for (unsigned w = 0; w < 2; ++w)
+            mem_store(word_at(w), op2(T, OpBitwiseOr, f16_rne(as_f(chans[2 * w])),
+                                      op2(T, OpShiftLeftLogical, f16_rne(as_f(chans[2 * w + 1])), m_.u32(16))));
+    });
     if_then(op2(B, OpLogicalAnd, ok, is(77)), [&] {
         for (unsigned k = 0; k < 4; ++k)
             mem_store(word_at(k), chans[k]);
@@ -1395,7 +1972,8 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     return {};
 }
 
-// image_sample / image_sample_lz, 2D, through the texture binding pair (set 0 binding 0 sampled
+// image_sample / image_sample_lz / image_sample_l (explicit LOD after the coordinates), 2D, 3D and
+// 2D array (TextureBinding::dim), through the texture binding pair (set 0 binding 0 sampled
 // image, binding 1 sampler; StageInterface::textures says which T# / S# the runtime binds,
 // translate_stage checks that there is one pair). The sample is taken in every invocation,
 // helpers included and regardless of EXEC: implicit derivatives come from the quad's coordinate
@@ -1404,48 +1982,86 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
 // Only the result is written by EXEC. Implicit LOD in pixel shaders only.
 std::expected<void, std::string> Translator::emit_sample(const Inst& in, std::string_view n) {
     const uint32_t F = m_.t_f32;
-    const bool lz = n == "image_sample_lz";
-    if (in.dim != 1)
-        return std::unexpected(std::string(n) + ": only 2D (dim " + std::to_string(in.dim) + ")");
-    if (!lz && stage_ != Stage::fragment)
+    const bool lz = n == "image_sample_lz", explicit_lod = n == "image_sample_l";
+    // MIMG dim -> SPIR-V Dim, arrayed, coordinate count
+    struct DimInfo {
+        uint32_t dim, arrayed, coords;
+    };
+    DimInfo d{};
+    switch (in.dim) {
+    case 1:
+        d = {1 /* 2D */, 0, 2};
+        break;
+    case 2:
+        d = {2 /* 3D */, 0, 3};
+        break;
+    case 5:
+        d = {1 /* 2D */, 1, 3};
+        break;
+    default:
+        return std::unexpected(std::string(n) + ": only 2D, 3D and 2D array (dim " +
+                               std::to_string(in.dim) + ")");
+    }
+    if (!lz && !explicit_lod && stage_ != Stage::fragment)
         return std::unexpected("image_sample (implicit LOD) outside a pixel shader");
     if (in.dmask == 0)
         return std::unexpected(std::string(n) + " with dmask 0");
-    if (image_var_ == 0) {
+    const auto site = sample_sites_.find(in.offset);
+    if (site == sample_sites_.end() || site->second >= kMaxTextureBindings)
+        return std::unexpected(std::string(n) + " without a texture binding");
+    const uint32_t pair = site->second;
+    if (t_sampler_ == 0) {
         if (m_.t_vec4f == 0) {
             m_.t_vec4f = m_.id();
             m_.put_global(OpTypeVector, m_.t_vec4f, {F, 4});
         }
-        if (m_.t_vec2f == 0) {
-            m_.t_vec2f = m_.id();
-            m_.put_global(OpTypeVector, m_.t_vec2f, {F, 2});
-        }
-        t_image_ = m_.id();
-        m_.put_global(25 /* OpTypeImage */, t_image_, {F, 1 /* 2D */, 0, 0, 0, 1 /* sampled */, 0});
         t_sampler_ = m_.id();
         m_.put_global(26 /* OpTypeSampler */, t_sampler_, {});
-        t_sampled_ = m_.id();
-        m_.put_global(27 /* OpTypeSampledImage */, t_sampled_, {t_image_});
-        image_var_ = m_.global_var(0 /* UniformConstant */, t_image_);
-        sampler_var_ = m_.global_var(0, t_sampler_);
-        put(m_.decorations, OpDecorate, {image_var_, 34 /* DescriptorSet */, 0});
-        put(m_.decorations, OpDecorate, {image_var_, 33 /* Binding */, 0});
-        put(m_.decorations, OpDecorate, {sampler_var_, 34, 0});
-        put(m_.decorations, OpDecorate, {sampler_var_, 33, 1});
-        interface_.push_back(image_var_);
-        interface_.push_back(sampler_var_);
     }
-    const uint32_t img = load(t_image_, image_var_), smp = load(t_sampler_, sampler_var_);
+    uint32_t& vec = d.coords == 2 ? m_.t_vec2f : m_.t_vec3f;
+    if (vec == 0) {
+        vec = m_.id();
+        m_.put_global(OpTypeVector, vec, {F, d.coords});
+    }
+    auto& types = image_types_[in.dim]; // {image, sampled image}
+    if (types.first == 0) {
+        types.first = m_.id();
+        m_.put_global(25 /* OpTypeImage */, types.first, {F, d.dim, 0, d.arrayed, 0, 1 /* sampled */, 0});
+        types.second = m_.id();
+        m_.put_global(27 /* OpTypeSampledImage */, types.second, {types.first});
+    }
+    if (image_var_[pair] != 0 && image_dim_[pair] != in.dim)
+        return std::unexpected(std::string(n) + ": one texture pair sampled with two dims");
+    if (image_var_[pair] == 0) {
+        image_var_[pair] = m_.global_var(0 /* UniformConstant */, types.first);
+        image_dim_[pair] = in.dim;
+        sampler_var_[pair] = m_.global_var(0, t_sampler_);
+        put(m_.decorations, OpDecorate, {image_var_[pair], 34 /* DescriptorSet */, 0});
+        put(m_.decorations, OpDecorate, {image_var_[pair], 33 /* Binding */, 2 * pair});
+        put(m_.decorations, OpDecorate, {sampler_var_[pair], 34, 0});
+        put(m_.decorations, OpDecorate, {sampler_var_[pair], 33, 2 * pair + 1});
+        interface_.push_back(image_var_[pair]);
+        interface_.push_back(sampler_var_[pair]);
+    }
+    const uint32_t img = load(types.first, image_var_[pair]), smp = load(t_sampler_, sampler_var_[pair]);
     const uint32_t si = m_.id();
-    put(cur(), 86 /* OpSampledImage */, {t_sampled_, si, img, smp});
+    put(cur(), 86 /* OpSampledImage */, {types.second, si, img, smp});
+    // 2D array: the slice is the third address VGPR, a float; Vulkan and D3D both take the layer
+    // as clamp(round to nearest even(slice), 0, layers - 1). 3D: s, t, r normalized.
+    // image_sample_l: the LOD follows the coordinates.
     const uint32_t coord = m_.id();
-    put(cur(), 80 /* OpCompositeConstruct */,
-        {m_.t_vec2f, coord, as_f(load(m_.t_u32, vgpr(in.vaddr))),
-         as_f(load(m_.t_u32, vgpr(static_cast<uint16_t>(in.vaddr + 1))))});
+    auto address = [&](unsigned k) {
+        return as_f(load(m_.t_u32, vgpr(mimg_address(in, k))));
+    };
+    std::vector<uint32_t> cc{vec, coord};
+    for (unsigned k = 0; k < d.coords; ++k)
+        cc.push_back(address(k));
+    cur().push_back((static_cast<uint32_t>(cc.size() + 1) << 16) | 80 /* OpCompositeConstruct */);
+    cur().insert(cur().end(), cc.begin(), cc.end());
     const uint32_t texel = m_.id();
-    if (lz)
+    if (lz || explicit_lod)
         put(cur(), 88 /* OpImageSampleExplicitLod */,
-            {m_.t_vec4f, texel, si, coord, 2 /* Lod */, m_.f32(0)});
+            {m_.t_vec4f, texel, si, coord, 2 /* Lod */, lz ? m_.f32(0) : address(d.coords)});
     else
         put(cur(), 87 /* OpImageSampleImplicitLod */, {m_.t_vec4f, texel, si, coord});
     const uint32_t active = exec_bit();
@@ -1480,19 +2096,10 @@ const BufFormat* buf_format(unsigned id) {
 }
 } // namespace
 
-std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::string_view n) {
+// The address of a MUBUF / MTBUF access and whether it is out of range (V#: AMD RDNA2 ISA guide,
+// table 37; OOB_SELECT, table 35); `payload` the element bytes (u32 value id).
+Translator::BufferAccess Translator::buffer_access(const Inst& in, uint32_t payload) {
     const uint32_t T = m_.t_u32, B = m_.t_bool, U64 = m_.t_u64;
-    const bool typed = in.format == Format::mtbuf;
-    const bool st = !typed && n.starts_with("buffer_store");
-    const std::string_view suffix = typed ? std::string_view() : n.substr(st ? 18 : 17);
-    const unsigned count =
-        typed ? (n.ends_with("xyzw") ? 4u : n.ends_with("xyz") ? 3u : n.ends_with("xy") ? 2u : 1u)
-              : (suffix.empty() ? 1 : static_cast<unsigned>(suffix[1] - '0'));
-    const BufFormat* fmt = typed ? buf_format(in.dim) : nullptr;
-    if (typed && fmt == nullptr)
-        return std::unexpected("tbuffer_load with an unsupported BUF_FMT id " +
-                               std::to_string(in.dim));
-    const unsigned payload = typed ? fmt->channels * (fmt->bits / 8) : 4 * count;
     const uint16_t r = static_cast<uint16_t>(in.srsrc * 4);
     const uint32_t d0 = load(T, sgpr(r)), d1 = load(T, sgpr(static_cast<uint16_t>(r + 1))),
                    records = load(T, sgpr(static_cast<uint16_t>(r + 2))),
@@ -1515,7 +2122,7 @@ std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::st
     const uint32_t idx_out = op2(B, OpUGreaterThanEqual, index, records);
     const uint32_t raw3 =
         select(B, op2(B, OpINotEqual, stride, m_.u32(0)), idx_out,
-               op2(B, OpUGreaterThan, op2(T, OpIAdd, offset, m_.u32(payload)), records));
+               op2(B, OpUGreaterThan, op2(T, OpIAdd, offset, payload), records));
     uint32_t out = select(
         B, is(0), op2(B, OpLogicalOr, idx_out, op2(B, OpUGreaterThanEqual, offset, stride)),
         select(B, is(1), idx_out, select(B, is(2), op2(B, OpIEqual, records, m_.u32(0)), raw3)));
@@ -1525,6 +2132,150 @@ std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::st
             op2(U64, OpIAdd,
                 op2(U64, OpIMul, op1(U64, OpUConvert, index), op1(U64, OpUConvert, stride)),
                 op1(U64, OpUConvert, offset)));
+    return {at, out, d3};
+}
+
+// buffer_load_format_* / buffer_store_format_*: the element format is the V#'s (dword 3 bits
+// 18:12, gfx10 FORMAT), known only when the program runs. A constant table gives each format id
+// its channels, bits and numeric format (buf_formats.inc; other ids: loads read 0, stores write
+// nothing); components are decoded as the typed load does (interp.cpp tbuffer_load), the
+// conversion picked at run time. Stores: 32-bit components as they are, 16_FLOAT to nearest
+// even, 8 / 16-bit UNORM clamped and rounded half up (as the interpreter); other formats write
+// nothing (the interpreter refuses them).
+std::expected<void, std::string> Translator::emit_buffer_format(const Inst& in, std::string_view n) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool, U64 = m_.t_u64, F = m_.t_f32;
+    const bool st = n.starts_with("buffer_store");
+    const unsigned count = n.ends_with("xyzw") ? 4u : n.ends_with("xyz") ? 3u : n.ends_with("xy") ? 2u : 1u;
+    if (buf_table_ == 0) { // 128 entries: channels | bits << 4 | nfmt << 12 | 1 << 16 (valid)
+        const uint32_t arr = m_.id();
+        m_.put_global(OpTypeArray, arr, {T, m_.u32(128)});
+        std::vector<uint32_t> ops{arr, 0};
+        for (uint32_t id = 0; id < 128; ++id) {
+            const BufFormat* f = buf_format(id);
+            ops.push_back(m_.u32(f ? f->channels | (uint32_t{f->bits} << 4) | (uint32_t{f->nfmt} << 12) | (1u << 16) : 0));
+        }
+        const uint32_t init = m_.id();
+        ops[1] = init;
+        m_.globals.push_back((static_cast<uint32_t>(ops.size() + 1) << 16) | 44 /* OpConstantComposite */);
+        m_.globals.insert(m_.globals.end(), ops.begin(), ops.end());
+        const uint32_t pt = m_.ptr(6 /* Private */, arr);
+        buf_table_ = m_.id();
+        m_.globals.push_back((5u << 16) | OpVariable);
+        m_.globals.insert(m_.globals.end(), {pt, buf_table_, 6u, init});
+        interface_.push_back(buf_table_);
+    }
+    auto field = [&](uint32_t v, unsigned lo, unsigned bits) {
+        return op2(T, OpBitwiseAnd, op2(T, OpShiftRightLogical, v, m_.u32(lo)), m_.u32((1u << bits) - 1));
+    };
+    // The V#'s format first (dword 3 of the descriptor).
+    const uint32_t d3v = load(T, sgpr(static_cast<uint16_t>(in.srsrc * 4 + 3)));
+    const uint32_t fmt_id = field(d3v, 12, 7);
+    const uint32_t pe = m_.id();
+    put(cur(), OpAccessChain, {m_.ptr(6, T), pe, buf_table_, fmt_id});
+    const uint32_t info = load(T, pe);
+    const uint32_t valid = op2(B, OpINotEqual, field(info, 16, 1), m_.u32(0));
+    const uint32_t channels = field(info, 0, 4), bits = field(info, 4, 8), nfmt = field(info, 12, 3);
+    const uint32_t width = op2(T, OpShiftRightLogical, bits, m_.u32(3));
+    const auto [at, out, d3] = buffer_access(in, op2(T, OpIMul, channels, width));
+    (void)d3;
+    const uint32_t active = exec_bit();
+    auto is_nfmt = [&](uint32_t v) { return op2(B, OpIEqual, nfmt, m_.u32(v)); };
+    const uint32_t integer = op2(B, OpLogicalOr, is_nfmt(4), is_nfmt(5));
+    if (st) {
+        const uint32_t storable = op2(B, OpLogicalOr, op2(B, OpIEqual, bits, m_.u32(32)),
+                                      op2(B, OpLogicalOr, op2(B, OpLogicalAnd, op2(B, OpIEqual, bits, m_.u32(16)), is_nfmt(6)),
+                                          is_nfmt(0)));
+        const uint32_t go = op2(B, OpLogicalAnd, op2(B, OpLogicalAnd, active, op1(B, OpLogicalNot, out)),
+                                op2(B, OpLogicalAnd, valid, storable));
+        if_then(go, [&] {
+            for (unsigned k = 0; k < count; ++k) {
+                if_then(op2(B, OpULessThan, m_.u32(k), channels), [&] {
+                    const uint32_t x = load(T, vgpr(static_cast<uint16_t>(in.vdata + k)));
+                    // UNORM: clamp(x, 0, 1) * max rounded half up (NMin / NMax: NaN -> 0)
+                    const uint32_t maxv = op1(F, OpConvertUToF,
+                                              op2(T, OpISub, op2(T, OpShiftLeftLogical, m_.u32(1), op2(T, OpBitwiseAnd, bits, m_.u32(31))), m_.u32(1)));
+                    const uint32_t cl = glsl(F, kGlslFMin, {glsl(F, kGlslFMax, {as_f(x), m_.f32(0)}), m_.f32(0x3f800000)});
+                    const uint32_t un = op1(T, OpConvertFToU,
+                                            glsl(F, 8 /* Floor */, {op2(F, OpFAdd, op2(F, OpFMul, cl, maxv), m_.f32(0x3f000000))}));
+                    const uint32_t raw = select(T, is_nfmt(0), un,
+                                                select(T, op2(B, OpIEqual, bits, m_.u32(16)), f16_rne(as_f(x)), x));
+                    const uint32_t base = op2(U64, OpIAdd, at, op1(U64, OpUConvert, op2(T, OpIMul, m_.u32(k), width)));
+                    for (unsigned b = 0; b < 4; ++b)
+                        if_then(op2(B, OpULessThan, m_.u32(b), width), [&] {
+                            mem_store8(op2(U64, OpIAdd, base, m_.u64(b)), op2(T, OpShiftRightLogical, raw, m_.u32(8 * b)));
+                        });
+                });
+            }
+        });
+        return {};
+    }
+    for (unsigned k = 0; k < count; ++k) // out of range / unknown format: 0
+        vwrite(static_cast<uint16_t>(in.vdata + k), m_.u32(0), active);
+    if_then(op2(B, OpLogicalAnd, op2(B, OpLogicalAnd, active, op1(B, OpLogicalNot, out)), valid), [&] {
+        uint32_t comp[4];
+        for (unsigned k = 0; k < 4; ++k) {
+            store(tmp_, k == 3 ? select(T, integer, m_.u32(1), m_.u32(0x3f800000)) : m_.u32(0));
+            if_then(op2(B, OpULessThan, m_.u32(k), channels), [&] {
+                // little-endian bytes of the component (any alignment)
+                store(tmp_, m_.u32(0));
+                const uint32_t base = op2(U64, OpIAdd, at, op1(U64, OpUConvert, op2(T, OpIMul, m_.u32(k), width)));
+                for (unsigned b = 0; b < 4; ++b)
+                    if_then(op2(B, OpULessThan, m_.u32(b), width), [&] {
+                        const uint32_t byte = mem_load8(op2(U64, OpIAdd, base, m_.u64(b)));
+                        store(tmp_, op2(T, OpBitwiseOr, load(T, tmp_), op2(T, OpShiftLeftLogical, byte, m_.u32(8 * b))));
+                    });
+                const uint32_t x = load(T, tmp_);
+                const uint32_t up = op2(T, OpISub, m_.u32(32), bits); // 0 for 32-bit components
+                const uint32_t sx = op2(T, OpShiftRightArithmetic, op2(T, OpShiftLeftLogical, x, up), up);
+                // x * (1 / (2^bits - 1)) with the reciprocal rounded to f32 (as the typed load)
+                auto recip = [&](bool sgn) {
+                    const float r8 = static_cast<float>(1.0 / (sgn ? 127.0 : 255.0)),
+                                r16 = static_cast<float>(1.0 / (sgn ? 32767.0 : 65535.0));
+                    return select(F, op2(B, OpIEqual, bits, m_.u32(8)), m_.f32(std::bit_cast<uint32_t>(r8)),
+                                  m_.f32(std::bit_cast<uint32_t>(r16)));
+                };
+                const uint32_t unorm = as_u(op2(F, OpFMul, op1(F, OpConvertUToF, x), recip(false)));
+                const uint32_t snorm = as_u(glsl(F, kGlslFMax, {op2(F, OpFMul, op1(F, OpConvertSToF, sx), recip(true)),
+                                                                m_.f32(0xbf800000)}));
+                const uint32_t fl = select(T, op2(B, OpIEqual, bits, m_.u32(16)), f16_to_f32(x), x);
+                uint32_t v = fl; // 6 FLOAT
+                v = select(T, is_nfmt(5), sx, v);
+                v = select(T, is_nfmt(4), x, v);
+                v = select(T, is_nfmt(3), as_u(op1(F, OpConvertSToF, sx)), v);
+                v = select(T, is_nfmt(2), as_u(op1(F, OpConvertUToF, x)), v);
+                v = select(T, is_nfmt(1), snorm, v);
+                v = select(T, is_nfmt(0), unorm, v);
+                store(tmp_, v);
+            });
+            comp[k] = load(T, tmp_);
+        }
+        // dst_sel (V# dword 3 bits 11:0): 0 -> 0, 1 -> 1, 4..7 -> X..W
+        const uint32_t one = select(T, integer, m_.u32(1), m_.u32(0x3f800000));
+        for (unsigned k = 0; k < count; ++k) {
+            const uint32_t sel = field(d3v, 3 * k, 3);
+            uint32_t r = select(T, op2(B, OpIEqual, sel, m_.u32(1)), one, m_.u32(0));
+            for (unsigned c = 0; c < 4; ++c)
+                r = select(T, op2(B, OpIEqual, sel, m_.u32(4 + c)), comp[c], r);
+            store(vgpr(static_cast<uint16_t>(in.vdata + k)), r);
+        }
+    });
+    return {};
+}
+
+std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::string_view n) {
+    const uint32_t T = m_.t_u32, B = m_.t_bool, U64 = m_.t_u64;
+    const bool typed = in.format == Format::mtbuf;
+    const bool st = !typed && n.starts_with("buffer_store");
+    const std::string_view suffix = typed ? std::string_view() : n.substr(st ? 18 : 17);
+    const unsigned count =
+        typed ? (n.ends_with("xyzw") ? 4u : n.ends_with("xyz") ? 3u : n.ends_with("xy") ? 2u : 1u)
+              : (suffix.empty() ? 1 : static_cast<unsigned>(suffix[1] - '0'));
+    const BufFormat* fmt = typed ? buf_format(in.dim) : nullptr;
+    if (typed && fmt == nullptr)
+        return std::unexpected("tbuffer_load with an unsupported BUF_FMT id " +
+                               std::to_string(in.dim));
+    const unsigned payload = typed ? fmt->channels * (fmt->bits / 8) : 4 * count;
+    const auto [at, out, d3] = buffer_access(in, m_.u32(payload));
     const uint32_t active = exec_bit();
     if (!st)
         for (unsigned k = 0; k < count; ++k) // out of range: 0 (written below only when inside)
@@ -1633,8 +2384,15 @@ std::expected<void, std::string> Translator::emit_buffer(const Inst& in, std::st
 std::expected<void, std::string> Translator::check_interpolation() {
     auto uses = [](const Inst& in, uint16_t vgpr) {
         const uint16_t code = static_cast<uint16_t>(256 + vgpr);
+        // v_interp_mov's VSRC field selects P10 / P20 / P0 (0..2): it is no VGPR. It was read as
+        // one, so a flat read between a p1 and its p2 refused valid programs (the title's
+        // f39fabe063eda276, boot s14: p1 v2; v_interp_mov v3, p0, ...; p2 v2).
+        if (in.format == Format::vintrp && in.opcode == 2)
+            return in.dst == code;
         return in.src[0] == code || in.src[1] == code || in.src[2] == code || in.dst == code ||
-               (in.format != Format::vintrp && (in.vaddr == vgpr || in.vdata == vgpr));
+               (in.format != Format::vintrp && (in.vaddr == vgpr || in.vdata == vgpr)) ||
+               (in.format == Format::mimg && in.nsa_dwords != 0 &&
+                std::find(in.nsa, in.nsa + 4 * in.nsa_dwords, vgpr) != in.nsa + 4 * in.nsa_dwords);
     };
     for (size_t i = 0; i < prog_.size(); ++i) {
         const Inst& p1 = prog_[i];
@@ -1665,6 +2423,14 @@ std::expected<void, std::string> Translator::check_interpolation() {
                                    std::to_string(p1.offset) + ")");
         interp_p1_.insert(i);
     }
+    // Attributes read both flat (v_interp_mov P0) and interpolated (p2): flat reads go to a copy.
+    uint32_t smooth = 0, flat = 0;
+    for (const Inst& in : prog_)
+        if (in.format == Format::vintrp && in.opcode != 0)
+            (in.opcode == 2 ? flat : smooth) |= 1u << ((static_cast<uint32_t>(in.simm16) >> 2) & 31);
+    mixed_ = smooth & flat;
+    if ((mixed_ & ~0xffffu) != 0)
+        return std::unexpected("attribute 16 or above read both flat and interpolated");
     return {};
 }
 
@@ -1682,18 +2448,19 @@ std::expected<void, std::string> Translator::emit_interp(const Inst& in, size_t 
     }
     if (mov && ((in.src[0] - 256) & 3) != 2)
         return std::unexpected("v_interp_mov_f32 of P10 / P20 not supported (only P0: flat)");
-    uint32_t& bit = mov ? io_.flat : io_.smooth;
-    if (((mov ? io_.smooth : io_.flat) >> attr) & 1)
-        return std::unexpected("attribute " + std::to_string(attr) +
-                               " read both flat and interpolated");
-    bit |= 1u << attr;
+    // A flat read of an attribute also read interpolated uses its copy at location 16 + attr.
+    const bool copy = mov && ((mixed_ >> attr) & 1);
+    const uint32_t loc = copy ? 16 + attr : attr;
+    (mov ? io_.flat : io_.smooth) |= 1u << loc;
+    if (copy)
+        io_.flat_copies |= 1u << attr;
     if (m_.t_vec4f == 0) {
         m_.t_vec4f = m_.id();
         m_.put_global(OpTypeVector, m_.t_vec4f, {F, 4});
     }
-    auto& v = inputs_[attr];
+    auto& v = inputs_[loc];
     if (v == 0)
-        v = stage_var(1 /* Input */, m_.t_vec4f, attr, mov);
+        v = stage_var(1 /* Input */, m_.t_vec4f, loc, mov);
     const uint32_t p = m_.id();
     put(cur(), OpAccessChain, {m_.ptr(1, F), p, v, m_.u32(chan)});
     vwrite(static_cast<uint16_t>(in.dst - 256), as_u(load(F, p)), exec_bit());
@@ -1766,6 +2533,13 @@ std::expected<void, std::string> Translator::emit_export(const Inst& in) {
                 v = stage_var(3, m_.t_vec4f, loc, false);
             io_.params |= 1u << loc;
             write_vec4(v);
+            if (loc < 16 && ((opt_.param_copies >> loc) & 1)) {
+                auto& c = outputs_[16 + loc];
+                if (c == 0)
+                    c = stage_var(3, m_.t_vec4f, 16 + loc, false);
+                io_.params |= 1u << (16 + loc);
+                write_vec4(c);
+            }
             return {};
         }
         return std::unexpected("vertex export target " + std::to_string(target) + " not supported");
@@ -1891,6 +2665,44 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         swrite(static_cast<uint16_t>(in.dst - op::kVgpr), r);
         return {};
     }
+    if (n == "v_cmp_class_f32" || n == "v_cmp_class_f16" || n == "v_cmpx_class_f32" ||
+        n == "v_cmpx_class_f16") { // bit class(S0) of S1 (f16: the low half of S0)
+        const bool h = n.ends_with("f16");
+        uint32_t x = vread(in.src[0]);
+        if (in.format == Format::vop3) { // abs / neg act on the sign bit
+            const uint32_t sb = m_.u32(h ? 0x8000u : 0x80000000u);
+            if (in.abs & 1)
+                x = op2(T, OpBitwiseAnd, x, op1(T, OpNot, sb));
+            if (in.neg & 1)
+                x = op2(T, OpBitwiseXor, x, sb);
+        }
+        const uint32_t cls = h ? fp_class(op2(T, OpBitwiseAnd, x, m_.u32(0xffff)), 5, 10) : fp_class(x, 8, 23);
+        const uint32_t c = bit_of(vread(in.src[1]), cls);
+        const uint32_t mask = ballot(op2(B, OpLogicalAnd, c, exec_bit()));
+        if (n.starts_with("v_cmpx"))
+            store(sgpr(mask_half(op::kExecLo)), mask);
+        else
+            mask_write(in.format == Format::vop3 ? in.dst : op::kVccLo, mask);
+        return {};
+    }
+    if (n == "v_writelane_b32") { // VGPR[lane S1] = S0, whatever EXEC
+        if (in.dst < op::kVgpr)
+            return std::unexpected("v_writelane_b32 destination");
+        const uint32_t sel = op2(T, OpBitwiseAnd, sread(in.src[1]), m_.u32(w64_ ? 63 : 31));
+        const uint32_t me = op2(T, OpIAdd, lane(), m_.u32(32 * half_));
+        const uint32_t v = vgpr(static_cast<uint16_t>(in.dst - op::kVgpr));
+        store(v, select(T, op2(B, OpIEqual, me, sel), sread(in.src[0]), load(T, v)));
+        return {};
+    }
+    if (n == "v_swap_b32") { // vdst <-> src0 (VGPRs), active lanes
+        if (in.dst < op::kVgpr || in.src[0] < op::kVgpr || in.sdwa)
+            return std::unexpected("v_swap_b32 operands");
+        const uint16_t a = static_cast<uint16_t>(in.dst - op::kVgpr), b = static_cast<uint16_t>(in.src[0] - op::kVgpr);
+        const uint32_t va = load(T, vgpr(a)), vb = load(T, vgpr(b)), act = exec_bit();
+        vwrite(a, vb, act);
+        vwrite(b, va, act);
+        return {};
+    }
     Cmp cmp{};
     if (parse_cmp(n, &cmp)) {
         const uint32_t a = vop3_fsrc(in, 0, vread(in.src[0])),
@@ -1902,8 +2714,18 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         static constexpr uint16_t kF[6] = {OpFOrdLessThan,      OpFOrdEqual,
                                            OpFOrdLessThanEqual, OpFOrdGreaterThan,
                                            OpFOrdNotEqual,      OpFOrdGreaterThanEqual};
-        const uint32_t c = cmp.type == 2 ? op2(B, kF[cmp.rel], as_f(a), as_f(b))
-                                         : op2(B, (cmp.type == 0 ? kU : kS)[cmp.rel], a, b);
+        uint32_t c;
+        if (cmp.type == 2 && cmp.rel >= 6) {
+            const uint32_t na = op1(B, 156 /* OpIsNan */, as_f(a)),
+                           nb = op1(B, 156 /* OpIsNan */, as_f(b));
+            const uint32_t any = op2(B, OpLogicalOr, na, nb);
+            c = cmp.rel == 7 ? any : op1(B, OpLogicalNot, any);
+        } else {
+            c = cmp.type == 2 ? op2(B, kF[cmp.rel], as_f(a), as_f(b))
+                              : op2(B, (cmp.type == 0 ? kU : kS)[cmp.rel], a, b);
+            if (cmp.negated)
+                c = op1(B, OpLogicalNot, c);
+        }
         const uint32_t mask = ballot(op2(B, OpLogicalAnd, c, exec_bit()));
         if (cmp.x)
             store(sgpr(mask_half(op::kExecLo)), mask); // (half-absent: EXEC_HI stays 0)
@@ -1932,8 +2754,33 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
     if (in.dst < op::kVgpr)
         return std::unexpected(std::string("VALU destination is not a VGPR: ") + in.name);
     const uint16_t vd = static_cast<uint16_t>(in.dst - op::kVgpr);
-    const uint32_t x = vread(in.src[0]);
-    const uint32_t y = in.format == Format::vop1 ? 0 : vread(in.src[1]);
+    if (n == "v_lshrrev_b64" || n == "v_lshlrev_b64") { // D.u64 = S1.u64 >> (S0 & 63) (lshl: <<)
+        const uint32_t U64 = m_.t_u64;
+        uint32_t lo, hi;
+        if (in.src[1] >= op::kVgpr) {
+            lo = vread(in.src[1]);
+            hi = vread(static_cast<uint16_t>(in.src[1] + 1));
+        } else if (in.src[1] < 106) {
+            lo = sread(in.src[1]);
+            hi = sread(static_cast<uint16_t>(in.src[1] + 1));
+        } else if (in.src[1] >= 240 && in.src[1] <= 248) {
+            return std::unexpected("v_lshrrev_b64 with a 64-bit float inline constant");
+        } else if (in.src[1] == op::kLiteral) { // 32-bit literal, zero-extended (llvm-mc encodes
+            lo = m_.u32(in.literal);            // 0xffffffff as a literal, -1 inline)
+            hi = m_.u32(0);
+        } else { // inline integer: sign-extended
+            lo = sread(in.src[1]);
+            hi = op2(T, OpShiftRightArithmetic, lo, m_.u32(31));
+        }
+        const uint32_t v = op2(U64, n == "v_lshlrev_b64" ? OpShiftLeftLogical : OpShiftRightLogical, addr64(lo, hi),
+                               op1(U64, OpUConvert, op2(T, OpBitwiseAnd, vread(in.src[0]), m_.u32(63))));
+        vwrite(vd, op1(T, OpUConvert, v), active);
+        vwrite(static_cast<uint16_t>(vd + 1),
+               op1(T, OpUConvert, op2(U64, OpShiftRightLogical, v, m_.u64(32))), active);
+        return {};
+    }
+    const uint32_t x = sdwa_src(in, 0, vread(in.src[0]));
+    const uint32_t y = in.format == Format::vop1 ? 0 : sdwa_src(in, 1, vread(in.src[1]));
     const uint32_t z = in.format == Format::vop3 || in.format == Format::vop3p ? vread(in.src[2]) : 0;
     if (in.format == Format::vop3p) {
         if (n != "v_fma_mix_f32" && n != "v_fma_mixlo_f16" && n != "v_fma_mixhi_f16")
@@ -2032,6 +2879,27 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         r = fres(glsl(F, kGlslFma, {fx(), fy(), as_f(load(T, vgpr(vd)))}));
     else if (n == "v_fma_f32")
         r = fres(glsl(F, kGlslFma, {fx(), fy(), fz()}));
+    else if (n == "v_fmamk_f32") // D = S0 * K + S1
+        r = fres(glsl(F, kGlslFma, {fx(), m_.f32(in.literal), fy()}));
+    else if (n == "v_fmaak_f32") // D = S0 * S1 + K
+        r = fres(glsl(F, kGlslFma, {fx(), fy(), m_.f32(in.literal)}));
+    else if (n == "v_rcp_f32" || n == "v_sqrt_f32" || n == "v_rsq_f32" || n == "v_exp_f32" || n == "v_log_f32" ||
+             n == "v_fract_f32" || n == "v_sin_f32" || n == "v_cos_f32")
+        r = fres(transcendental(n, fx()));
+    else if (n == "v_max3_f32")
+        r = fres(glsl(F, kGlslFMax, {glsl(F, kGlslFMax, {fx(), fy()}), fz()}));
+    else if (n == "v_min3_f32")
+        r = fres(glsl(F, kGlslFMin, {glsl(F, kGlslFMin, {fx(), fy()}), fz()}));
+    else if (n == "v_med3_f32")
+        r = fres(glsl(F, kGlslFMax, {glsl(F, kGlslFMin, {fx(), fy()}),
+                                     glsl(F, kGlslFMin, {glsl(F, kGlslFMax, {fx(), fy()}), fz()})}));
+    else if (n == "v_bfi_b32")
+        r = op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, x, y), op2(T, OpBitwiseAnd, op1(T, OpNot, x), z));
+    else if (n.starts_with("v_cvt_f32_ubyte") && n.size() == 16 && n[15] >= '0' && n[15] <= '3')
+        r = fres(op1(F, OpConvertUToF,
+                     op2(T, OpBitwiseAnd,
+                         op2(T, OpShiftRightLogical, x, m_.u32(8u * static_cast<uint32_t>(n[15] - '0'))),
+                         m_.u32(0xff))));
     else if (n == "v_lshl_add_u32")
         r = op2(T, OpIAdd, op2(T, OpShiftLeftLogical, x, m31(y)), z);
     else if (n == "v_add3_u32")
@@ -2049,13 +2917,255 @@ std::expected<void, std::string> Translator::emit_valu(const Inst& in, std::stri
         r = op2(T, OpBitwiseOr, op2(T, OpBitwiseAnd, x, y), z);
     else if (n == "v_lshl_or_b32")
         r = op2(T, OpBitwiseOr, op2(T, OpShiftLeftLogical, x, m31(y)), z);
-    else
+    else if (n == "v_mul_hi_u32" || n == "v_mul_hi_i32") {
+        const uint16_t ext = n == "v_mul_hi_u32" ? OpUConvert : 114 /* OpSConvert */;
+        r = split64(op2(m_.t_u64, OpIMul, op1(m_.t_u64, ext, x), op1(m_.t_u64, ext, y))).second;
+    } else if (n == "v_mad_u32_u16") { // op_sel bits 0 / 1: the high half of S0 / S1
+        auto half16 = [&](uint32_t v, unsigned k) {
+            return (in.opsel >> k) & 1 ? op2(T, OpShiftRightLogical, v, m_.u32(16))
+                                       : op2(T, OpBitwiseAnd, v, m_.u32(0xffff));
+        };
+        r = op2(T, OpIAdd, op2(T, OpIMul, half16(x, 0), half16(y, 1)), z);
+    } else if (n == "v_add_lshl_u32")
+        r = op2(T, OpShiftLeftLogical, op2(T, OpIAdd, x, y), m31(z));
+    else if (n == "v_or3_b32")
+        r = op2(T, OpBitwiseOr, op2(T, OpBitwiseOr, x, y), z);
+    else if (n == "v_xor3_b32")
+        r = op2(T, OpBitwiseXor, op2(T, OpBitwiseXor, x, y), z);
+    else if (n == "v_med3_i32" || n == "v_med3_u32" || n == "v_max3_i32" || n == "v_max3_u32" ||
+             n == "v_min3_i32" || n == "v_min3_u32") {
+        const bool sgn = n.ends_with("i32");
+        auto mn = [&](uint32_t a, uint32_t b) {
+            return select(T, op2(B, sgn ? OpSLessThan : OpULessThan, a, b), a, b);
+        };
+        auto mx = [&](uint32_t a, uint32_t b) {
+            return select(T, op2(B, sgn ? OpSGreaterThan : OpUGreaterThan, a, b), a, b);
+        };
+        r = n.starts_with("v_med3") ? mx(mn(x, y), mn(mx(x, y), z))
+            : n.starts_with("v_max3") ? mx(mx(x, y), z)
+                                      : mn(mn(x, y), z);
+    } else if (n == "v_trunc_f32" || n == "v_ceil_f32" || n == "v_floor_f32" || n == "v_rndne_f32")
+        r = fres(glsl(F, n == "v_trunc_f32" ? 3 : n == "v_ceil_f32" ? 9 : n == "v_floor_f32" ? 8 : 2 /* RoundEven */,
+                      {fx()}));
+    else if (n == "v_ffbl_b32")
+        r = glsl(T, kGlslFindLsb, {x}); // -1 for 0
+    else if (n == "v_ffbh_u32") // leading zeros: 31 - FindUMsb; -1 for 0
+        r = select(T, op2(B, OpIEqual, x, m_.u32(0)), m_.u32(0xffffffffu),
+                   op2(T, OpISub, m_.u32(31), glsl(T, 75 /* FindUMsb */, {x})));
+    else if (n == "v_ffbh_i32") // bits equal to the sign after it: 30 - FindSMsb; -1 for 0 / -1
+        r = select(T, op2(B, OpLogicalOr, op2(B, OpIEqual, x, m_.u32(0)), op2(B, OpIEqual, x, m_.u32(~0u))),
+                   m_.u32(0xffffffffu), op2(T, OpISub, m_.u32(30), glsl(T, 74 /* FindSMsb */, {x})));
+    else if (n == "v_cvt_f32_f16") { // VOP3 op_sel bit 0: the high half; abs / neg on the f16
+        uint32_t h = in.format == Format::vop3 && (in.opsel & 1) ? op2(T, OpShiftRightLogical, x, m_.u32(16)) : x;
+        if (in.format == Format::vop3) {
+            if (in.abs & 1)
+                h = op2(T, OpBitwiseAnd, h, m_.u32(~0x8000u));
+            if (in.neg & 1)
+                h = op2(T, OpBitwiseXor, h, m_.u32(0x8000));
+        }
+        r = fres(as_f(f16_to_f32(op2(T, OpBitwiseAnd, h, m_.u32(0xffff)))));
+    } else if (n == "v_mul_legacy_f32") { // DX9: 0 times anything (inf, NaN) is +0
+        const uint32_t a = fx(), b = fy();
+        const uint32_t zero = op2(B, OpLogicalOr, op2(B, OpFOrdEqual, a, m_.f32(0)), op2(B, OpFOrdEqual, b, m_.f32(0)));
+        r = fres(select(F, zero, m_.f32(0), op2(F, OpFMul, a, b)));
+    } else if (n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32") {
+        // bits of S0 below this lane: lo covers lanes 0..31 of the thread mask, hi 32..63
+        const uint32_t me = op2(T, OpIAdd, lane(), m_.u32(32 * half_));
+        const bool lo = n == "v_mbcnt_lo_u32_b32";
+        const uint32_t pos = lo ? me : op2(T, OpISub, me, m_.u32(32)); // bit position in the half
+        const uint32_t below = op2(T, OpISub, op2(T, OpShiftLeftLogical, m_.u32(1), m31(pos)), m_.u32(1));
+        // lo: lanes >= 32 count all 32 bits; hi: lanes < 32 count none (lane 32: none)
+        const uint32_t full = lo ? op2(B, OpUGreaterThanEqual, me, m_.u32(32)) : m_.boolean(false);
+        const uint32_t none = lo ? m_.boolean(false) : op2(B, OpULessThan, me, m_.u32(32));
+        const uint32_t mask = select(T, full, m_.u32(~0u), select(T, none, m_.u32(0), below));
+        r = op2(T, OpIAdd, op1(T, 205 /* OpBitCount */, op2(T, OpBitwiseAnd, x, mask)), y);
+    } else
         return std::unexpected(std::string("not supported by the translator: ") + in.name);
+    if (in.sdwa && in.dst_sel < 6)
+        r = sdwa_dst(in, load(T, vgpr(vd)), r);
     vwrite(vd, r, active);
     return {};
 }
 
 } // namespace
+
+namespace {
+unsigned sgpr_width(const char* name) {
+    if (name == nullptr)
+        return 1;
+    const std::string_view n(name);
+    if (n.find("x16") != n.npos)
+        return 16;
+    if (n.find("x8") != n.npos)
+        return 8;
+    if (n.find("x4") != n.npos)
+        return 4;
+    if (n.find("x2") != n.npos || n.find("64") != n.npos)
+        return 2;
+    return 1;
+}
+bool is_branch(const Inst& in) {
+    return in.format == Format::sopp && in.name != nullptr &&
+           (std::string_view(in.name).find("branch") != std::string_view::npos ||
+            std::string_view(in.name).find("setpc") != std::string_view::npos);
+}
+} // namespace
+
+uint32_t user_sgpr_reads(std::span<const Inst> program) {
+    constexpr uint16_t kM0 = 124;
+    auto is_mov = [](const Inst& in) {
+        return in.format == Format::sop1 && in.name != nullptr && std::string_view(in.name) == "s_mov_b32";
+    };
+    // Instructions whose SGPR read only feeds M0: "s_mov_b32 m0, sA", and "s_mov_b32 sA, sB"
+    // when sA is read nowhere else than by such a move.
+    std::vector<bool> m0_feed(program.size(), false);
+    for (size_t i = 0; i < program.size(); ++i) {
+        const Inst& in = program[i];
+        if (!is_mov(in) || in.dst != kM0 || in.src[0] >= 32)
+            continue;
+        m0_feed[i] = true;
+        const uint16_t a = in.src[0];
+        // The copy "s_mov_b32 sA, sB" before it, in straight-line code: its value must reach no
+        // other reader before sA is written again (a later read of a new sA value is not one).
+        auto writes = [](const Inst& in, uint16_t r) {
+            if (in.format == Format::smem)
+                return r >= in.sdata && r < in.sdata + sgpr_width(in.name);
+            return in.format != Format::sopc && in.format != Format::sopp && in.dst == r;
+        };
+        auto reads = [](const Inst& in, uint16_t r) {
+            if (in.format == Format::smem)
+                return r == in.sbase || r == in.sbase + 1 || in.soffset == r;
+            if (in.format == Format::vintrp || in.format == Format::exp || in.format == Format::sopp)
+                return false;
+            return in.src[0] == r || in.src[1] == r || in.src[2] == r;
+        };
+        for (size_t k = i; k-- > 0;) {
+            const Inst& p = program[k];
+            if (is_branch(p))
+                break;
+            if (!(is_mov(p) && p.dst == a)) {
+                if (writes(p, a))
+                    break;
+                continue;
+            }
+            bool other_reader = false, reached = false;
+            for (size_t j = k + 1; j < program.size() && !other_reader; ++j) {
+                if (j == i) {
+                    reached = true;
+                    break;
+                }
+                if (reads(program[j], a))
+                    other_reader = true;
+                else if (writes(program[j], a))
+                    break;
+            }
+            if (reached && !other_reader && p.src[0] < 32)
+                m0_feed[k] = true;
+            break;
+        }
+    }
+    // Basic blocks: a write also shields the reads after it in its own block (a block starts at a
+    // branch target and after a branch), e.g. a T# loaded into user-SGPR numbers and sampled in the
+    // same block after an earlier branch (the title's PS a2f907d8: s[8:15]). Without static targets
+    // (s_setpc / s_swappc / s_cbranch_join) only the straight-line prefix shields.
+    std::vector<uint32_t> starts;
+    bool indirect = false;
+    for (const Inst& in : program) {
+        if (in.name == nullptr)
+            continue;
+        const std::string_view n = in.name;
+        if (n.starts_with("s_setpc") || n.starts_with("s_swappc") || n == "s_cbranch_join")
+            indirect = true;
+        if (in.format == Format::sopp && (n == "s_branch" || n.starts_with("s_cbranch_"))) {
+            starts.push_back(static_cast<uint32_t>(static_cast<int64_t>(in.offset) + 4 + int64_t{in.simm16} * 4));
+            starts.push_back(in.offset + in.dwords * 4u);
+        }
+    }
+    std::sort(starts.begin(), starts.end());
+    uint32_t written = 0, local = 0, read = 0;
+    bool straight = true;
+    auto rd = [&](unsigned reg, unsigned n) {
+        for (unsigned k = 0; k < n; ++k)
+            if (reg + k < 32 && ((written | local) >> (reg + k) & 1) == 0)
+                read |= 1u << (reg + k);
+    };
+    auto wr = [&](unsigned reg, unsigned n) {
+        for (unsigned k = 0; k < n; ++k)
+            if (reg + k < 32) {
+                if (straight)
+                    written |= 1u << (reg + k);
+                if (!indirect)
+                    local |= 1u << (reg + k);
+            }
+    };
+    for (size_t i = 0; i < program.size(); ++i) {
+        const Inst& in = program[i];
+        if (in.name != nullptr && std::string_view(in.name) == "s_code_end")
+            break;
+        if (std::binary_search(starts.begin(), starts.end(), in.offset))
+            local = 0;
+        const unsigned w = sgpr_width(in.name);
+        switch (in.format) {
+        case Format::smem:
+            rd(in.sbase, 2);
+            if (in.soffset < 32)
+                rd(in.soffset, 1);
+            wr(in.sdata, w);
+            break;
+        case Format::mubuf:
+        case Format::mtbuf:
+            rd(in.srsrc * 4u, 4);
+            if (in.soffset < 32)
+                rd(in.soffset, 1);
+            break;
+        case Format::mimg:
+            rd(in.srsrc * 4u, 8);
+            // The S# only for sampling / gathers: image_load / image_store / image_atomic_* have
+            // no sampler (their SSAMP field is 0, which would read as s[0:3]).
+            if (in.name != nullptr && (std::string_view(in.name).find("sample") != std::string_view::npos ||
+                                       std::string_view(in.name).find("gather") != std::string_view::npos))
+                rd(in.ssamp * 4u, 4);
+            break;
+        case Format::ds: // LDS: VGPR addresses and data (M0 is not tracked); no SGPR operand
+            break;
+        case Format::global:
+        case Format::flat:
+        case Format::scratch:
+            if (in.saddr < 32)
+                rd(in.saddr, 2);
+            break;
+        case Format::vintrp:
+        case Format::exp:
+        case Format::sopp:
+            break;
+        case Format::sop1:
+        case Format::sop2:
+        case Format::sopc:
+        case Format::sopk:
+            if (!m0_feed[i])
+                for (unsigned s = 0; s < (in.format == Format::sop1 ? 1u : 2u); ++s)
+                    if (in.src[s] < 32)
+                        rd(in.src[s], w);
+            if (in.format != Format::sopc && in.dst < 32)
+                wr(in.dst, w);
+            break;
+        default: // VOP*: scalar operands are one dword (64-bit VALU operands two)
+            // Unused source fields decode as 0, the code of s0: in src1 / src2 it is not counted
+            // (LIMITATION: a real s0 read there is missed; src0 is always a real operand).
+            for (unsigned s = 0; s < 3; ++s)
+                if (in.src[s] < 32 && (in.src[s] != 0 || s == 0))
+                    rd(in.src[s], w == 2 ? 2 : 1);
+            if (in.sdst < 32)
+                wr(in.sdst, 2);
+            if (in.dst < 32)
+                wr(in.dst, 1);
+            break;
+        }
+        if (is_branch(in))
+            straight = false;
+    }
+    return read;
+}
 
 std::expected<void, std::string> check_partial_wave64(std::span<const Inst> program) {
     for (const Inst& in : program) {
@@ -2078,6 +3188,20 @@ std::expected<void, std::string> check_partial_wave64(std::span<const Inst> prog
     return {};
 }
 
+namespace {
+std::expected<void, std::string> check_compute(const ComputeOptions& o) {
+    const uint64_t threads = uint64_t{o.local_size[0]} * o.local_size[1] * o.local_size[2];
+    if (threads == 0 || threads > 1024)
+        return std::unexpected("workgroup size must be 1 .. 1024 threads");
+    if (o.tg_size_sgpr > 103 || o.tg_size_sgpr < -1)
+        return std::unexpected("thread-group information SGPR out of range");
+    if (o.lds_bytes > kMaxLdsBytes)
+        return std::unexpected("LDS size " + std::to_string(o.lds_bytes) + " bytes: at most " +
+                               std::to_string(kMaxLdsBytes));
+    return {};
+}
+} // namespace
+
 std::expected<StageResult, std::string> translate_stage(std::span<const Inst> program,
                                                         const ComputeOptions& options) {
     for (size_t i = 0; i < program.size(); ++i)
@@ -2088,11 +3212,9 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
     if (options.wave_size != 32 && options.wave_size != 64)
         return std::unexpected("wave size must be 32 or 64");
     if (options.stage == Stage::compute) {
-        const uint32_t threads =
-            options.local_size[0] * options.local_size[1] * options.local_size[2];
-        if (threads == 0 || threads % options.wave_size != 0)
-            return std::unexpected(
-                "workgroup size must be a multiple of the wave size (whole waves)");
+        auto c = check_compute(options);
+        if (!c)
+            return std::unexpected(c.error());
     } else if (options.wave_size == 64) {
         auto c = check_partial_wave64(program);
         if (!c)
@@ -2103,20 +3225,20 @@ std::expected<StageResult, std::string> translate_stage(std::span<const Inst> pr
     auto textures = find_texture_bindings(program, options.user_sgprs);
     if (!textures)
         return std::unexpected(textures.error());
-    if (textures->size() > 1)
-        return std::unexpected(std::to_string(textures->size()) +
-                               " sampled textures: one (T#, S#) binding pair supported");
     Translator t(program, options);
+    for (const auto& [offset, index] : textures->sites)
+        t.sample_sites_[offset] = index;
     auto words = t.run();
     if (!words)
         return std::unexpected(words.error());
-    t.io_.textures = std::move(*textures);
+    t.io_.textures = std::move(textures->bindings);
+    t.io_.nodes = std::move(textures->nodes);
+    t.io_.user_sgpr_reads = user_sgpr_reads(program);
     return StageResult{std::move(*words), t.io_};
 }
 
 std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
                                                                     const ComputeOptions& options) {
-    const uint32_t threads = options.local_size[0] * options.local_size[1] * options.local_size[2];
     // The program ends at its first s_code_end: the title's programs are followed by s_code_end
     // padding and then data that is not code (observed on its compute and graphics programs).
     for (size_t i = 0; i < program.size(); ++i)
@@ -2126,8 +3248,8 @@ std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<co
         }
     if (options.wave_size != 32 && options.wave_size != 64)
         return std::unexpected("wave size must be 32 or 64");
-    if (threads == 0 || threads % options.wave_size != 0)
-        return std::unexpected("workgroup size must be a multiple of the wave size (whole waves)");
+    if (auto c = check_compute(options); !c)
+        return std::unexpected(c.error());
     if (options.user_sgprs > 104)
         return std::unexpected("too many user SGPRs");
     return Translator(program, options).run();

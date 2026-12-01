@@ -36,6 +36,9 @@ endforeach()
 add_custom_target(runtime_import_libs
                   DEPENDS "${HARNESS_RUNTIME_IMPORT}/kernel32.lib" "${HARNESS_RUNTIME_IMPORT}/kernelbase.lib")
 
+# Shared runtime headers: every PE module depends on all of them (the custom command does not scan
+# includes; a hand-listed set missed one and left a DLL stale, 2026-11-30).
+file(GLOB HARNESS_RUNTIME_COMMON_HEADERS CONFIGURE_DEPENDS "${HARNESS_RUNTIME_COMMON}/include/rt/*.hpp")
 function(harness_runtime_dll stem variant)
     cmake_parse_arguments(R "" "DEF" "SOURCES;DEFINES;INCLUDES;DEPENDS" ${ARGN})
     set(out "${CMAKE_BINARY_DIR}/runtime/${variant}")
@@ -53,7 +56,7 @@ function(harness_runtime_dll stem variant)
                 ${sources} ${libs} "-Wl,/def:${R_DEF}" -Wl,/entry:_DllMainCRTStartup
                 "-Wl,/implib:${out}/${stem}.lib"
         DEPENDS ${sources} "${R_DEF}" ${libs} ${R_DEPENDS}
-                "${HARNESS_RUNTIME_COMMON}/include/rt/diag.hpp"
+                ${HARNESS_RUNTIME_COMMON_HEADERS}
         COMMENT "Runtime module ${variant}/${stem}.dll"
         VERBATIM)
 endfunction()
@@ -75,3 +78,6 @@ add_subdirectory(gameinput)
 add_subdirectory(xcrdapi)
 add_subdirectory(d3d12_xs)
 add_subdirectory(xg)
+add_subdirectory(acphal)
+add_subdirectory(xapu)
+add_subdirectory(chad)

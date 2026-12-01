@@ -33,6 +33,12 @@ struct Memory {
     std::function<void(unsigned lane, unsigned target, const uint32_t v[4], unsigned enable,
                        bool compr, bool done, bool vm, bool exec)>
         exports;
+    // Compute: the workgroup's LDS (`lds_bytes` bytes, zero-initialised by the caller). ds_*
+    // accesses at or past lds_bytes read 0 and drop writes (per dword; HYPOTHESIS from the AMD
+    // ISA guide's LDS range checking, not verified on hardware); misaligned accesses stop the
+    // run (not modelled). Null: ds_* stops the run.
+    uint8_t* lds = nullptr;
+    uint32_t lds_bytes = 0;
 };
 
 struct Wave {
@@ -52,6 +58,9 @@ struct Wave {
             s[code + 1] = static_cast<uint32_t>(m >> 32);
     }
     uint64_t exec() const { return mask(op::kExecLo); }
+    // Workgroup runs (run_workgroup): the instruction to resume at, and whether s_endpgm ran.
+    size_t pc = 0;
+    bool done = false;
 };
 
 struct RunError {
@@ -60,10 +69,20 @@ struct RunError {
 };
 struct RunStats {
     uint64_t executed = 0;
+    bool barrier = false; // stopped at s_barrier (run_workgroup only)
 };
 
 // Runs `program` from its first instruction until s_endpgm. At most `limit` instructions.
+// s_barrier is a no-op here (a lone wave).
 std::expected<RunStats, RunError> run(std::span<const Inst> program, Wave& wave,
                                       const Memory& memory, uint64_t limit = 1u << 24);
+
+// Runs the waves of one workgroup, which share memory.lds: each wave runs until s_barrier or
+// s_endpgm, in wave order; when every wave that has not ended waits at a barrier, they all
+// continue (a wave that ended no longer counts, as on the hardware). Waves start at their `pc`
+// (0 for a fresh Wave). Between barriers waves run one after another, so results that depend on
+// the interleaving of waves (races) are not modelled. `limit` counts instructions of all waves.
+std::expected<RunStats, RunError> run_workgroup(std::span<const Inst> program, std::span<Wave> waves,
+                                                const Memory& memory, uint64_t limit = 1u << 26);
 
 } // namespace shader::rdna

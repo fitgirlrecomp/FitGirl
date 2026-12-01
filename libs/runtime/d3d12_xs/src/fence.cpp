@@ -258,6 +258,18 @@ VkSemaphore fence_semaphore(void* fence) {
     return f->semaphore;
 }
 
+// The fence's value is already guaranteed to reach `value`: a submitted GPU Signal or the current
+// counter (CPU Signal included) is at least that high. A GPU Wait for anything else waits for a
+// signal that has not been submitted yet.
+bool fence_value_promised(void* object, uint64_t value, uint64_t* gpu, uint64_t* now) {
+    auto* f = static_cast<Fence*>(object);
+    AcquireSRWLockExclusive(&f->tracking_lock);
+    *gpu = f->gpu_value;
+    ReleaseSRWLockExclusive(&f->tracking_lock);
+    *now = __atomic_load_n(&f->mirror, __ATOMIC_ACQUIRE);
+    return value <= *gpu || value <= *now;
+}
+
 void fence_track_submission(void* object, uint64_t value, uint64_t serial) {
     auto* f = static_cast<Fence*>(object);
     AcquireSRWLockExclusive(&f->tracking_lock);

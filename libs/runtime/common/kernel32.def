@@ -32,6 +32,8 @@ EXPORTS
     SetEvent
     WaitForSingleObject
     QueryPerformanceCounter
+    GetModuleHandleExA
+    GetModuleFileNameA
     QueryPerformanceFrequency
     DuplicateHandle
     GetCurrentProcess
@@ -52,3 +54,12 @@ EXPORTS
     RtlLookupFunctionEntry
     RtlVirtualUnwind
     GetModuleHandleExW
+    TlsAlloc
+    TlsGetValue
+    TlsSetValue
+    CreateDirectoryW
+    GetFileAttributesW
+    GetEnvironmentVariableW
+    VirtualProtect
+    DeleteFileW
+    MoveFileExW

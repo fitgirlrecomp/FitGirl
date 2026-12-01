@@ -23,6 +23,18 @@ __declspec(dllimport) void* CreateThread(void*, size_t, rt::DWORD (*)(void*), vo
 __declspec(dllimport) rt::DWORD WaitForSingleObject(void*, rt::DWORD);
 __declspec(dllimport) rt::BOOL CloseHandle(void*);
 __declspec(dllimport) rt::DWORD GetLastError();
+__declspec(dllimport) int QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) void Sleep(rt::DWORD);
+__declspec(dllimport) int QueryPerformanceFrequency(int64_t*);
+struct XcrdMemInfo {
+    void* base;
+    void* allocation_base;
+    rt::DWORD allocation_protect;
+    uint16_t partition;
+    size_t region_size;
+    rt::DWORD state, protect, type;
+};
+__declspec(dllimport) size_t VirtualQuery(const void*, XcrdMemInfo*, size_t);
 }
 
 namespace ds {
@@ -110,7 +122,27 @@ struct Command {
     bool canceled;
     bool file_io;
     HRESULT validation;
+    int64_t enqueued; // QPC ticks
 };
+
+// True when [p, p + bytes) is committed and writable now. A request whose destination is not
+// (the title evicted or never mapped those pages) fails with ERROR_INVALID_ADDRESS instead of
+// faulting the worker: the console's DMA would fault the request, not the process (ASSUMED).
+bool writable(const void* p, uint64_t bytes) {
+    const auto* cur = static_cast<const uint8_t*>(p);
+    const auto* end = cur + bytes;
+    while (cur < end) {
+        XcrdMemInfo m{};
+        if (VirtualQuery(cur, &m, sizeof m) == 0 || m.state != 0x1000 /* MEM_COMMIT */)
+            return false;
+        const rt::DWORD prot = m.protect & 0xff;
+        if ((m.protect & 0x100) != 0 || !(prot == 0x04 || prot == 0x08 || prot == 0x40 || prot == 0x80))
+            return false;
+        cur = static_cast<const uint8_t*>(m.base) + m.region_size;
+    }
+    return true;
+}
+constexpr HRESULT kInvalidAddress = static_cast<HRESULT>(0x800701E7); // ERROR_INVALID_ADDRESS
 
 struct Queue {
     Object header;
@@ -127,11 +159,175 @@ struct Queue {
     unsigned submitted; // prefix of ring that the worker may take
     bool active;
     bool closing;
+    // Reads handed to the pool and not finished yet; the error of the earliest failed one (by
+    // queue order) since the last status marker (err_seq ~0: none).
+    unsigned inflight;
+    HRESULT err;
+    uint64_t err_seq;
+    uint64_t next_seq;
 };
 
+// Request latency per queue (diagnostic, always on): every 256 executed requests a line with the
+// mean and worst queue wait (enqueue -> start) and execution time. Boot s16-black: three reads
+// started 219 ms after they were enqueued, after the title had evicted their destination pages.
+struct Latency {
+    uint64_t n, bytes;
+    int64_t wait, exec, worst_wait, worst_exec;
+};
+void note_latency(const void* q, int64_t enq, int64_t t0, int64_t t1, uint64_t bytes) {
+    static constinit int64_t freq = 0;
+    if (freq == 0)
+        QueryPerformanceFrequency(&freq);
+    static constinit Latency l{};
+    static constinit void* lock = nullptr;
+    AcquireSRWLockExclusive(&lock);
+    const int64_t w = t0 - enq, e = t1 - t0;
+    ++l.n;
+    l.bytes += bytes;
+    l.wait += w;
+    l.exec += e;
+    l.worst_wait = w > l.worst_wait ? w : l.worst_wait;
+    l.worst_exec = e > l.worst_exec ? e : l.worst_exec;
+    if (l.n == 256) {
+        auto us = [&](int64_t t) { return static_cast<uint64_t>(t * 1000000 / freq); };
+        rt::Line().str("XCRDAPI.dll: last 256 requests").kv("queue", reinterpret_cast<uint64_t>(q))
+            .kv("bytes", l.bytes).kv("mean_wait_us", us(l.wait / 256)).kv("worst_wait_us", us(l.worst_wait))
+            .kv("mean_exec_us", us(l.exec / 256)).kv("worst_exec_us", us(l.worst_exec)).emit();
+        l = Latency{};
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+// Runs one read (destination check, execute, latency, failure log); returns its result.
+HRESULT run_read(const Queue* q, const Command& c) {
+    HRESULT hr = c.validation;
+    // xmem may be re-placing the destination's pages this instant (its remap window): look again
+    // for up to ~20 ms before calling the destination unmapped.
+    // A physical-page destination is not an address range: xmem checks its page numbers.
+    const bool pages = (c.read.options & kDestinationPages) != 0;
+    bool dest_ok = pages || c.read.destination == nullptr || writable(c.read.destination, c.read.destination_size);
+    for (unsigned i = 0; hr == kOk && !dest_ok && i < 20; ++i) {
+        Sleep(1);
+        dest_ok = writable(c.read.destination, c.read.destination_size);
+    }
+    if (hr == kOk && !dest_ok) {
+        hr = kInvalidAddress;
+        static constinit int64_t freq = 0;
+        if (freq == 0)
+            QueryPerformanceFrequency(&freq);
+        int64_t now = 0;
+        QueryPerformanceCounter(&now);
+        rt::Line()
+            .str("XCRDAPI.dll: request destination not mapped: request failed (not executed)")
+            .kv("destination", reinterpret_cast<uint64_t>(c.read.destination))
+            .kv("bytes", c.read.destination_size)
+            .kv("page_offset", c.read.destination_page_offset)
+            .kv("tag", c.read.tag)
+            .kv("options", c.read.options)
+            .kv("age_ms", static_cast<uint64_t>((now - c.enqueued) * 1000 / freq))
+            .emit();
+    } else if (hr == kOk) {
+        int64_t t0 = 0, t1 = 0;
+        QueryPerformanceCounter(&t0);
+        hr = execute(c.read, q->memory_source);
+        QueryPerformanceCounter(&t1);
+        note_latency(q, c.enqueued, t0, t1, c.read.destination_size);
+    }
+    if (trace_hit(c.read))
+        trace_request("done", c.read, q, hr);
+    if (hr != kOk) {
+        static constinit uint64_t failures = 0;
+        if (rt::should_log(rt::bump(&failures), 32))
+            rt::Line()
+                .str("XCRDAPI.dll: request failed")
+                .kv("hr", static_cast<uint32_t>(hr))
+                .kv("source_size", c.read.source_size)
+                .kv("destination_size", c.read.destination_size)
+                .kv("options", c.read.options)
+                .kv(q->memory_source ? "source" : "file", reinterpret_cast<uint64_t>(c.read.source))
+                .kv("offset", c.read.offset)
+                .kv("destination", reinterpret_cast<uint64_t>(c.read.destination))
+                .emit();
+    }
+    return hr;
+}
+
+void command_cleanup(Command& c) {
+    if (c.file_io)
+        end_file_io(c.file);
+    if (c.file)
+        file_release(c.file);
+}
+
+// Shared read pool: queues execute their reads on kPoolThreads threads, so one queue's burst is
+// not one request at a time (boot s16-drain: 2.3 s queue waits, then reads into pages the title
+// had already evicted). Reads may finish out of order (DirectStorage allows it); a status marker
+// still waits for every read enqueued before it and reports the earliest failure among them.
+constexpr unsigned kPoolThreads = 4;
+constexpr unsigned kPoolJobs = 256;
+struct Job {
+    Queue* q;
+    Command c;
+    uint64_t seq;
+};
+struct Pool {
+    void* lock;
+    void* changed;
+    Job ring[kPoolJobs];
+    unsigned head, count;
+    bool started;
+};
+constinit Pool g_pool{};
+
+void finish_read(Queue* q, uint64_t seq, HRESULT hr) {
+    AcquireSRWLockExclusive(&q->lock);
+    if (hr != kOk && seq < q->err_seq) {
+        q->err = hr;
+        q->err_seq = seq;
+    }
+    --q->inflight;
+    WakeAllConditionVariable(&q->changed);
+    ReleaseSRWLockExclusive(&q->lock);
+}
+
+rt::DWORD pool_thread(void*) {
+    for (;;) {
+        AcquireSRWLockExclusive(&g_pool.lock);
+        while (g_pool.count == 0)
+            SleepConditionVariableSRW(&g_pool.changed, &g_pool.lock, kInfinite, 0);
+        Job j = g_pool.ring[g_pool.head];
+        g_pool.head = (g_pool.head + 1) % kPoolJobs;
+        --g_pool.count;
+        WakeAllConditionVariable(&g_pool.changed);
+        ReleaseSRWLockExclusive(&g_pool.lock);
+        const HRESULT hr = run_read(j.q, j.c);
+        command_cleanup(j.c);
+        finish_read(j.q, j.seq, hr);
+    }
+}
+
+void pool_submit(const Job& j) {
+    AcquireSRWLockExclusive(&g_pool.lock);
+    if (!g_pool.started) {
+        g_pool.started = true;
+        for (unsigned i = 0; i < kPoolThreads; ++i) {
+            void* t = CreateThread(nullptr, 0, pool_thread, nullptr, 0, nullptr);
+            if (t)
+                CloseHandle(t);
+        }
+    }
+    while (g_pool.count == kPoolJobs)
+        SleepConditionVariableSRW(&g_pool.changed, &g_pool.lock, kInfinite, 0);
+    g_pool.ring[(g_pool.head + g_pool.count) % kPoolJobs] = j;
+    ++g_pool.count;
+    WakeAllConditionVariable(&g_pool.changed);
+    ReleaseSRWLockExclusive(&g_pool.lock);
+}
+
+// The queue's dispatcher: takes commands in order, hands reads to the pool, and completes a
+// status marker once every read before it has finished.
 rt::DWORD worker(void* arg) {
     auto* q = static_cast<Queue*>(arg);
-    HRESULT first_error = kOk;
     AcquireSRWLockExclusive(&q->lock);
     for (;;) {
         while (!q->submitted && !q->closing)
@@ -145,38 +341,30 @@ rt::DWORD worker(void* arg) {
         if (q->submitted)
             --q->submitted;
         q->active = true;
-        ReleaseSRWLockExclusive(&q->lock);
-
         if (c.status) {
-            __atomic_store_n(c.status->entries + c.index, discard ? kAborted : first_error,
-                             __ATOMIC_RELEASE);
-            first_error = kOk;
+            while (q->inflight)
+                SleepConditionVariableSRW(&q->changed, &q->lock, kInfinite, 0);
+            const HRESULT result = discard ? kAborted : (q->err_seq != ~uint64_t{0} ? q->err : kOk);
+            q->err = kOk;
+            q->err_seq = ~uint64_t{0};
+            ReleaseSRWLockExclusive(&q->lock);
+            __atomic_store_n(c.status->entries + c.index, result, __ATOMIC_RELEASE);
             release_status(c.status);
         } else if (!c.canceled && !discard) {
-            HRESULT hr = c.validation == kOk ? execute(c.read, q->memory_source) : c.validation;
-            if (hr != kOk && first_error == kOk) {
-                first_error = hr;
-                rt::Line()
-                    .str("XCRDAPI.dll: request failed")
-                    .kv("hr", static_cast<uint32_t>(hr))
-                    .kv("source_size", c.read.source_size)
-                    .kv("destination_size", c.read.destination_size)
-                    .kv("options", c.read.options)
-                    .kv(q->memory_source ? "source" : "file",
-                        reinterpret_cast<uint64_t>(c.read.source))
-                    .kv("offset", c.read.offset)
-                    .kv("destination", reinterpret_cast<uint64_t>(c.read.destination))
-                    .emit();
-            }
+            const uint64_t seq = q->next_seq++;
+            ++q->inflight;
+            ReleaseSRWLockExclusive(&q->lock);
+            pool_submit(Job{q, c, seq}); // the pool cleans the command up
+        } else {
+            ReleaseSRWLockExclusive(&q->lock);
+            command_cleanup(c);
         }
-        if (c.file_io)
-            end_file_io(c.file);
-        if (c.file)
-            file_release(c.file);
         AcquireSRWLockExclusive(&q->lock);
         q->active = false;
         WakeAllConditionVariable(&q->changed);
     }
+    while (q->inflight) // the pool still holds reads of this queue
+        SleepConditionVariableSRW(&q->changed, &q->lock, kInfinite, 0);
     ReleaseSRWLockExclusive(&q->lock);
     return 0;
 }
@@ -221,10 +409,26 @@ void enqueue(Queue* q, Command c) {
 
 void enqueue_read(Queue* q, const Request* r) {
     Command c{};
+    QueryPerformanceCounter(&c.enqueued);
     if (!r) {
         c.validation = kInvalidArg;
     } else {
         c.read = *r;
+        // Diagnostic: destination_page_offset is only understood for physical-page destinations
+        // (kDestinationPages); log the first other requests that carry one, and every power of two
+        // after.
+        if (r->destination_page_offset != 0 && !(r->options & kDestinationPages)) {
+            static constinit uint64_t with_offset = 0;
+            const uint64_t k = rt::bump(&with_offset);
+            if (rt::should_log(k, 16))
+                rt::Line().str("XCRDAPI.dll: request with destination_page_offset").kv("n", k)
+                    .kv("page_offset", r->destination_page_offset)
+                    .kv("destination", reinterpret_cast<uint64_t>(r->destination))
+                    .kv("destination_size", r->destination_size).kv("options", r->options)
+                    .kv("offset", r->offset).kv("source_size", r->source_size).emit();
+        }
+        if (trace_hit(c.read))
+            trace_request("enqueue", c.read, q, kOk);
         if (!q->memory_source && !(r->options & kMemory) && r->source) {
             auto* file = static_cast<File*>(r->source);
             if (file->header.vtable == g_vt_file) {
@@ -259,12 +463,20 @@ void submit(Queue* q) {
 
 void cancel(Queue* q, uint64_t mask, uint64_t value) {
     AcquireSRWLockExclusive(&q->lock);
+    unsigned marked = 0;
     for (unsigned n = 0; n < q->count; ++n) {
         auto& c = q->ring[(q->head + n) % q->capacity];
-        if (!c.status && (c.read.tag & mask) == value)
+        if (!c.status && (c.read.tag & mask) == value && !c.canceled) {
             c.canceled = true;
+            ++marked;
+        }
     }
+    const bool running = q->active;
     ReleaseSRWLockExclusive(&q->lock);
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 16))
+        rt::Line().str("XCRDAPI.dll: CancelRequestsWithTag").kv("mask", mask).kv("value", value)
+            .kv("marked", marked).kv("one_running", running ? 1 : 0).emit();
 }
 
 void close_queue(Queue* q) {
@@ -339,6 +551,7 @@ HRESULT create(const Desc* d, uint64_t options, const void* iid, void** out) {
         HeapFree(GetProcessHeap(), 0, q);
         return kInvalidArg;
     }
+    q->err_seq = ~uint64_t{0};
     q->thread = CreateThread(nullptr, 0, worker, q, 0, nullptr);
     if (!q->thread) {
         HRESULT hr = from_win32(GetLastError());

@@ -21,6 +21,7 @@
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
+#include <shader/rdna_compute_regs.hpp>
 
 #include "objects.hpp"
 #include "stats.hpp"
@@ -88,23 +89,36 @@ struct XshRdnaOptions {
     uint32_t local_size[3];
     uint32_t local_id_vgprs;
     uint32_t va_table_spec_id;
+    uint32_t param_copies; // xshader ABI 12
+    int32_t tg_size_sgpr;  // xshader ABI 13, compute: SGPR of the thread-group word (-1: none)
+    uint32_t lds_bytes;    // xshader ABI 13, compute: LDS of a workgroup
 };
-struct XshRdnaSource {
-    uint32_t kind, sgpr, offset;
-    int32_t index_sgpr;
-    uint32_t index_shift, dwords;
-    uint32_t literal[8];
+static_assert(sizeof(XshRdnaOptions) == 72); // tests/contract/xsh_abi/xsh_abi.golden
+// Options of this size (ABI 12) keep the result's textures in TextureRef's layout and refuse
+// pairs sampled as 3D: the graphics stages pass it. The compute stage passes ABI 13 (LDS, TG word)
+// and gets XshRdnaTexture13 entries.
+constexpr uint32_t kXshRdnaOptionsSize12 = 64;
+struct XshRdnaTexture13 {
+    TextureRef ref;
+    uint32_t dim; // MIMG dim: 1 2D, 2 3D, 5 2D array
 };
-struct XshRdnaTexture {
-    XshRdnaSource image, sampler;
-};
+static_assert(sizeof(TextureRef) == 52 && sizeof(XshRdnaTexture13) == 56);
 struct XshRdnaResult {
     XshResult base;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words,
         texture_count;
-    const XshRdnaTexture* textures;
+    const TextureRef* textures;
+    uint32_t node_count;
+    const ExprNode* nodes;
+    uint32_t user_sgpr_reads; // xshader ABI 11
+    uint32_t flat_copies;     // xshader ABI 12
 };
 struct Xshader {
+    uint32_t (*evaluate)(const ExprNode*, uint32_t, const int32_t*, uint32_t, const uint32_t*,
+                         uint32_t, ReadDwordFn, void*, uint32_t*);
+    uint32_t (*describe_texture)(const uint32_t*, TextureView*, char*, size_t);
+    uint32_t (*describe_texture_sized)(const uint32_t*, TextureView*, size_t, char*, size_t); // ABI 13
+    uint32_t (*describe_sampler)(const uint32_t*, SamplerState*, char*, size_t);
     XshRdnaResult* (*translate_rdna)(const void*, uint64_t, const XshRdnaOptions*);
     void (*release_rdna)(XshRdnaResult*);
     uint32_t (*abi_version)();
@@ -134,6 +148,14 @@ const Xshader* xshader() {
                     GetProcAddress(dll, "xsh_translate_with"));
         }
         if (dll != nullptr) {
+            api.evaluate =
+                reinterpret_cast<decltype(api.evaluate)>(GetProcAddress(dll, "xsh_rdna_evaluate"));
+            api.describe_texture = reinterpret_cast<decltype(api.describe_texture)>(
+                GetProcAddress(dll, "xsh_describe_texture"));
+            api.describe_texture_sized = reinterpret_cast<decltype(api.describe_texture_sized)>(
+                GetProcAddress(dll, "xsh_describe_texture_sized"));
+            api.describe_sampler = reinterpret_cast<decltype(api.describe_sampler)>(
+                GetProcAddress(dll, "xsh_describe_sampler"));
             api.translate_rdna = reinterpret_cast<XshRdnaResult* (*)(
                 const void*, uint64_t, const XshRdnaOptions*)>(
                 GetProcAddress(dll, "xsh_translate_rdna"));
@@ -145,8 +167,8 @@ const Xshader* xshader() {
         state = ok ? 1 : 2;
         Line()
             .str("d3d12_xs.dll: shader translator ")
-            .str(ok ? (api.abi_version() >= 5 && api.translate_rdna != nullptr
-                          ? "xshader.dll (ABI 5, RDNA2 stages available) loaded"
+            .str(ok ? (api.abi_version() >= 12 && api.translate_rdna != nullptr
+                          ? "xshader.dll (ABI 9, RDNA2 stages available) loaded"
                           : "xshader.dll (ABI 2) loaded")
                     : "unavailable (xshader.dll missing or ABI < 2): shaders not translated")
             .emit();
@@ -311,7 +333,13 @@ uint64_t fnv1a64(const uint8_t* p, uint64_t n) {
 // Writes the bytecode to $D3D12XS_SHADER_DUMP/cs-<hash>.bin unless it is there already.
 void dump_shader(const char* kind, const uint8_t* code, uint64_t bytes, uint64_t hash) {
     char dir[260];
-    const rt::DWORD n = GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir);
+    // Image readbacks (frame / target PPMs) and traced draws' code also go to D3D12XS_IMAGE_DUMP, so they can be written
+    // without dumping every shader (which slows the boot and changes what the title does).
+    const bool image = (kind[0] == 'f' && kind[1] == 'r') ||
+                       (kind[0] == 't' && (kind[1] == 'a' || kind[1] == 'r' || kind[1] == 'x'));
+    rt::DWORD n = image ? GetEnvironmentVariableA("D3D12XS_IMAGE_DUMP", dir, sizeof dir) : 0;
+    if (n == 0)
+        n = GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir);
     if (n == 0 || n >= sizeof dir - 32 || bytes > 0xffffffffull)
         return;
     wchar_t path[300];
@@ -560,7 +588,12 @@ struct RdnaStage {
     uint32_t* words;
     uint64_t word_count;
     uint32_t stage, params, position, smooth, flat, colors, depth, kills, push_words;
+    uint32_t user_sgpr_reads, flat_copies;
     uint32_t texture_count;
+    TextureRef textures[kMaxTextures];
+    uint32_t texture_dims[kMaxTextures]; // MIMG dim per pair: 1 2D, 2 3D, 5 2D array
+    ExprNode* nodes; // HeapAlloc'd
+    uint32_t node_count;
 };
 constexpr uint32_t kIsaBlobs = 2 + 2 * kIsaMaxStages; // a, b, then {code, meta} per stage
 struct IsaPipeline {
@@ -575,6 +608,11 @@ struct IsaPipeline {
     // RDNA2 stage translation, on demand (rdna_stage): 0 not tried, 1 translated, 2 failed.
     RdnaStage stage[kIsaMaxStages];
     void* gpu_cache[2]; // executable VkPipelines when the title binds this pipeline directly
+    // Compute (D3D12XS_RDNA_COMPUTE=1): the VkPipeline of the translated stage, built at the
+    // first Dispatch (isa_compute_prepare). State 0 not tried, 1 built, 2 refused (`refusal`).
+    uint8_t compute_state;
+    VkPipeline compute_vk;
+    const char* compute_refusal;
 };
 uint32_t isa_pipeline_add_ref(IsaPipeline* p) {
     return __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
@@ -585,11 +623,18 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
         for (uint32_t i = 0; i < kIsaBlobs; ++i)
             if (p->blob[i] != nullptr)
                 HeapFree(GetProcessHeap(), 0, p->blob[i]);
-        for (auto& s : p->stage)
+        for (auto& s : p->stage) {
             if (s.words != nullptr)
                 HeapFree(GetProcessHeap(), 0, s.words);
+            if (s.nodes != nullptr)
+                HeapFree(GetProcessHeap(), 0, s.nodes);
+        }
         graphics_release_pipeline(p->gpu_cache[0]);
         graphics_release_pipeline(p->gpu_cache[1]);
+        if (p->compute_vk != VK_NULL_HANDLE) {
+            const auto& b = vkb::get();
+            b.destroy_pipeline(b.device, p->compute_vk, nullptr);
+        }
         if (p->root_signature) {
             auto* root = static_cast<Object*>(p->root_signature);
             using Release = uint32_t (*)(Object*);
@@ -601,12 +646,55 @@ uint32_t isa_pipeline_release(IsaPipeline* p) {
 }
 } // namespace
 
-// Translates stage `k` of a graphics pipeline (once; the result stays in the pipeline). Stage 0
-// is the pixel shader and stage 1 the vertex shader in every pipeline observed (2 stages). The
-// push block layout is the title's ABI as the VS/PS GPU test decodes it from its code: VS user
-// SGPRs s0..s9 at push word 0, PS s0..s12 at word 16; the user SGPR count of a given pipeline
-// is not read from its metadata yet (13 covers both), and wave64 is assumed (observed for every
-// PS; the VS size is undetermined). `message` receives the translator's text on failure.
+void copy_message(char* message, uint32_t message_bytes, const char* text) {
+    if (message_bytes == 0)
+        return;
+    uint32_t i = 0;
+    for (; text != nullptr && text[i] != 0 && i + 1 < message_bytes; ++i)
+        message[i] = text[i];
+    message[i] = 0;
+}
+
+// The options of the stage of an ISA compute pipeline (slot 67), from the dispatch registers in
+// its blob a (shader/rdna_compute_regs.hpp): NUM_THREAD -> workgroup size, w4 bit 20 (the
+// DISPATCH_INITIATOR CS_W32_EN bit, inferred from the title's code) -> wave32, RSRC2 -> user
+// SGPRs, workgroup-id and thread-group-word SGPRs, local-id VGPRs, LDS bytes. The user SGPRs come
+// from push word 0 (ASSUMED, as for the graphics stages: the compute root layout's push block is
+// not decoded yet). Needs xshader ABI 13 (tg_size_sgpr, lds_bytes).
+bool rdna_compute_options(const IsaPipeline* p, XshRdnaOptions* o, xsh_rdna_compute_regs* regs,
+                          const char** refusal) {
+    if (!xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], regs)) {
+        *refusal = "compute register blob a is not of the observed layout (28 bytes, header "
+                   "0x4005cf00 0x6c090102)";
+        return false;
+    }
+    if (regs->scratch != 0) {
+        *refusal = "compute program uses scratch (RSRC2.SCRATCH_EN): no scratch buffer";
+        return false;
+    }
+    o->size = sizeof *o;
+    o->stage = 1; // XSH_RDNA_COMPUTE
+    o->push_offset = 0;
+    o->user_sgprs = regs->user_sgprs;
+    o->wave_size = regs->wave_size;
+    for (int i = 0; i < 3; ++i) {
+        o->tgid_sgpr[i] = regs->tgid_sgpr[i];
+        o->local_size[i] = regs->threads[i];
+    }
+    o->local_id_vgprs = regs->local_id_vgprs;
+    o->tg_size_sgpr = regs->tg_size_sgpr;
+    o->lds_bytes = regs->lds_bytes;
+    return true;
+}
+
+// Translates stage `k` of an ISA pipeline (once; the result stays in the pipeline).
+// Graphics: stage 0 is the pixel shader and stage 1 the vertex shader in every pipeline observed
+// (2 stages). The push block layout is the title's ABI as the VS/PS GPU test decodes it from its
+// code: VS user SGPRs s0..s9 at push word 0, PS s0..s12 at word 16; the user SGPR count of a given
+// pipeline is not read from its metadata yet (13 covers both), and wave64 is assumed (observed for
+// every PS; the VS size is undetermined). Compute: the one stage, with rdna_compute_options; its
+// texture pairs sampled as 3D are refused (TextureRef has no dim yet). `message` receives the
+// translator's text (or the refusal) on failure.
 bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t message_bytes) {
     RdnaStage& s = p->stage[k];
     if (s.state != 0) {
@@ -615,23 +703,47 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         return s.state == 1;
     }
     const Xshader* x = xshader();
-    if (x == nullptr || x->translate_rdna == nullptr || k >= p->stages) {
+    if (x == nullptr || x->translate_rdna == nullptr || x->abi_version() < 12 || k >= p->stages) {
         s.state = 2;
         return false;
     }
     XshRdnaOptions o{};
-    o.size = sizeof o;
-    o.stage = k == 0 ? 3 : 2; // fragment, vertex
-    o.wave_size = 64;
-    o.bary_i = 0; // pixel shaders: center barycentrics I, J in v0, v1
-    o.bary_j = 1;
-    o.user_sgprs = 13;
-    o.push_offset = k == 0 ? 16 : 0;
-    o.tgid_sgpr[0] = o.tgid_sgpr[1] = o.tgid_sgpr[2] = -1;
-    o.local_size[0] = 32;
-    o.local_size[1] = o.local_size[2] = 1;
-    o.local_id_vgprs = 1;
     o.va_table_spec_id = kVaTableSpecId; // guest addresses go through the VA table (SpecId 100)
+    if (!p->graphics) {
+        xsh_rdna_compute_regs regs{};
+        const char* refusal = nullptr;
+        if (x->abi_version() < 13)
+            refusal = "compute stages need xshader ABI 13 (LDS, thread-group word)";
+        if (refusal != nullptr || !rdna_compute_options(p, &o, &regs, &refusal)) {
+            copy_message(message, message_bytes, refusal);
+            s.state = 2;
+            return false;
+        }
+    } else {
+        // ABI 13 (when available): texture pairs carry their MIMG dim, so a stage sampling a 3D
+        // texture translates (PS a2f907d8, the title's grading pass) and the draw path is told
+        // the dim (FinalStages::ps_texture_dims). ABI 12: 3D pairs refuse the stage, as before.
+        o.size = x->abi_version() >= 13 ? sizeof o : kXshRdnaOptionsSize12;
+        o.tg_size_sgpr = -1;
+        o.lds_bytes = 0;
+        o.stage = k == 0 ? 3 : 2; // fragment, vertex
+        o.wave_size = 64;
+        o.bary_i = 0; // pixel shaders: center barycentrics I, J in v0, v1
+        o.bary_j = 1;
+        o.user_sgprs = 13;
+        o.push_offset = k == 0 ? 16 : 0;
+        o.tgid_sgpr[0] = o.tgid_sgpr[1] = o.tgid_sgpr[2] = -1;
+        o.local_size[0] = 32;
+        o.local_size[1] = o.local_size[2] = 1;
+        o.local_id_vgprs = 1;
+        // The vertex stage writes the flat copies its pixel stage reads (attributes read both flat
+        // and interpolated): the pixel stage (0) is translated first.
+        if (k == 1 && p->stages > 0) {
+            char ignored[8] = {};
+            if (rdna_translate_stage(p, 0, ignored, sizeof ignored))
+                o.param_copies = p->stage[0].flat_copies;
+        }
+    }
     XshRdnaResult* r = x->translate_rdna(p->blob[2 + 2 * k], p->bytes[2 + 2 * k], &o);
     if (r == nullptr) {
         s.state = 2;
@@ -656,22 +768,41 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         s.depth = r->depth;
         s.kills = r->kills;
         s.push_words = r->push_words;
+        s.user_sgpr_reads = r->user_sgpr_reads;
+        s.flat_copies = r->flat_copies;
         s.texture_count = r->texture_count;
+        if (r->texture_count > kMaxTextures || r->node_count > 4096) {
+            s.texture_count = kMaxTextures + 1; // refused at draw time
+        } else if (r->texture_count != 0) {
+            if (o.size == kXshRdnaOptionsSize12) {
+                __builtin_memcpy(s.textures, r->textures, r->texture_count * sizeof(TextureRef));
+                for (uint32_t i = 0; i < r->texture_count; ++i)
+                    s.texture_dims[i] = s.textures[i].arrayed != 0 ? 5 : 1;
+            } else {
+                const auto* t13 = reinterpret_cast<const XshRdnaTexture13*>(r->textures);
+                for (uint32_t i = 0; i < r->texture_count; ++i) {
+                    s.textures[i] = t13[i].ref;
+                    s.texture_dims[i] = t13[i].dim;
+                }
+            }
+            s.nodes = static_cast<ExprNode*>(
+                HeapAlloc(GetProcessHeap(), 0, r->node_count * sizeof(ExprNode)));
+            if (s.nodes != nullptr) {
+                __builtin_memcpy(s.nodes, r->nodes, r->node_count * sizeof(ExprNode));
+                s.node_count = r->node_count;
+            }
+        }
     }
-    if (message_bytes != 0) {
-        uint32_t i = 0;
-        for (; r->base.message != nullptr && r->base.message[i] != 0 && i + 1 < message_bytes; ++i)
-            message[i] = r->base.message[i];
-        message[i] = 0;
-    }
+    copy_message(message, message_bytes, r->base.message);
     x->release_rdna(r);
     s.state = ok ? 1 : 2;
     return ok;
 }
 
 // Diagnostic (D3D12XS_RDNA_PROBE=1, off by default): translate every distinct stage code of the
-// graphics pipelines as they are registered, to measure how many of the title's stages the
-// RDNA2 frontend accepts. Translation is otherwise on demand. Counts are per distinct code hash.
+// ISA pipelines as they are registered, to measure how many of the title's stages the RDNA2
+// frontend accepts. Translation is otherwise on demand. Counts are per distinct code hash (for
+// compute, per code and register blob: the same code may run as wave32 and wave64).
 void rdna_probe(IsaPipeline* p) {
     static constinit int enabled = 0; // 0 unknown, 1 off, 2 on
     if (enabled == 0) {
@@ -682,8 +813,11 @@ void rdna_probe(IsaPipeline* p) {
         return;
     static constinit uint64_t seen[1 << 15] = {};
     static constinit uint32_t failed_logged = 0;
+    static constinit uint32_t compute_ok = 0, compute_failed = 0;
     for (uint32_t k = 0; k < p->stages && k < 2; ++k) {
-        const uint64_t h = p->code_hash[k] | 1;
+        uint64_t h = p->code_hash[k] | 1;
+        if (!p->graphics)
+            h = (h ^ fnv1a64(p->blob[0], p->bytes[0]) * 0x9e3779b97f4a7c15ull) | 1;
         uint32_t i = static_cast<uint32_t>(h >> 7) & ((1u << 15) - 1);
         bool known = false;
         while (seen[i] != 0) {
@@ -698,6 +832,30 @@ void rdna_probe(IsaPipeline* p) {
         seen[i] = h;
         char msg[200];
         const bool ok = rdna_translate_stage(p, k, msg, sizeof msg);
+        if (!p->graphics) {
+            const uint32_t n = ok ? ++compute_ok : ++compute_failed;
+            xsh_rdna_compute_regs regs{};
+            const bool decoded = xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], &regs) != 0;
+            if ((!ok && failed_logged++ < 20000) || (ok && rt::should_log(n, 32))) {
+                Line l;
+                l.str(ok ? "d3d12_xs.dll: rdna compute stage translated"
+                         : "d3d12_xs.dll: rdna compute stage NOT translated")
+                    .kv("code_hash", p->code_hash[0])
+                    .kv("code_bytes", p->bytes[2]);
+                if (decoded)
+                    l.kv("wave", regs.wave_size)
+                        .kv("threads_x", regs.threads[0])
+                        .kv("threads_y", regs.threads[1])
+                        .kv("threads_z", regs.threads[2])
+                        .kv("lds_bytes", regs.lds_bytes)
+                        .kv("tg_size_sgpr", static_cast<uint32_t>(regs.tg_size_sgpr));
+                l.kv("translated", compute_ok).kv("failed", compute_failed);
+                if (!ok)
+                    l.str(" message=").str(msg);
+                l.emit();
+            }
+            continue;
+        }
         stats::add(ok ? (k == 0 ? stats::kRdnaPsOk : stats::kRdnaVsOk)
                       : (k == 0 ? stats::kRdnaPsFailed : stats::kRdnaVsFailed));
         if (!ok && failed_logged++ < 20000)
@@ -835,8 +993,7 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
                graphics ? "ID3D12PipelineState(ISA graphics)" : "ID3D12PipelineState(ISA compute)",
                &kPipelineIid};
     p->refs = 1;
-    if (graphics)
-        rdna_probe(p);
+    rdna_probe(p);
     *out = p;
     return kOk;
 }
@@ -859,6 +1016,7 @@ struct FinalPipeline {
     IsaPipeline* base;
     uint8_t state[kFinalStateBytes];
     void* gpu_cache[2]; // executable VkPipelines of the graphics bridge (non-rect, rect list)
+    DepthState depth;   // set only through XRuntimeSetPipelineDepthState
 };
 constinit void* g_vt_final_pipeline[rt::com::kSlots] = {};
 uint32_t final_pipeline_add_ref(FinalPipeline* p) {
@@ -905,6 +1063,21 @@ HRESULT create_final_pipeline(const void* base, uint64_t count, const void* stat
     p->base = const_cast<IsaPipeline*>(b);
     isa_pipeline_add_ref(p->base);
     __builtin_memcpy(p->state, state, kFinalStateBytes);
+    // With D3D12XS_SHADER_DUMP: the state block (layout a hypothesis) once per distinct content,
+    // and a manifest line pairing it with the base pipeline's stages, for offline study.
+    {
+        char dir[8];
+        if (GetEnvironmentVariableA("D3D12XS_SHADER_DUMP", dir, sizeof dir) != 0) {
+            const uint64_t h = dump_blob("final-state", p->state, kFinalStateBytes);
+            Line()
+                .str("final-manifest")
+                .kv("state", h)
+                .kv("ps", b->stages > 0 ? b->code_hash[0] : 0)
+                .kv("vs", b->stages > 1 ? b->code_hash[1] : 0)
+                .kv("count", count)
+                .emit();
+        }
+    }
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
     stats::add(stats::kFinalPipelines);
@@ -926,11 +1099,12 @@ HRESULT create_final_pipeline(const void* base, uint64_t count, const void* stat
 // not create a VkPipeline: that is not implemented, so nothing here makes a pipeline executable.
 void graphics_pipeline_bound(const void* pso, void* caller) {
     auto* f = const_cast<FinalPipeline*>(static_cast<const FinalPipeline*>(pso));
-    if (f == nullptr || f->header.magic != rt::com::kObjectMagic ||
-        f->header.vtable != g_vt_final_pipeline)
+    if (!is_final_graphics_pipeline(pso))
         return;
     stats::add(stats::kGraphicsBound);
-    IsaPipeline* b = f->base;
+    // A final pipeline (slot 55) over its ISA pipeline, or an ISA graphics pipeline bound directly.
+    const bool final = f->header.vtable == g_vt_final_pipeline;
+    IsaPipeline* b = final ? f->base : static_cast<IsaPipeline*>(const_cast<void*>(pso));
     char msg[2][200] = {};
     bool ok[2] = {};
     bool fresh = false;
@@ -943,8 +1117,8 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
         stats::add(stats::kGraphicsTranslatable);
     if (fresh) {
         Line l;
-        l.str("d3d12_xs.dll: graphics pipeline bound")
-            .kv("final", reinterpret_cast<uint64_t>(f))
+        l.str(final ? "d3d12_xs.dll: graphics pipeline bound" : "d3d12_xs.dll: ISA graphics pipeline bound")
+            .kv(final ? "final" : "isa", reinterpret_cast<uint64_t>(f))
             .kv("stages", b->stages)
             .kv("ps_code", b->code_hash[0])
             .str(ok[0] ? " ps=translated" : " ps=NOT translated: ")
@@ -961,6 +1135,150 @@ void graphics_pipeline_bound(const void* pso, void* caller) {
             l.kv("vs_params", b->stage[1].params);
         l.kv("caller", reinterpret_cast<uint64_t>(caller)).emit();
     }
+}
+
+bool evaluate_descriptor(const ExprNode* nodes, uint32_t node_count, const int32_t* roots,
+                         uint32_t root_count, const uint32_t* user, uint32_t user_count,
+                         ReadDwordFn read, void* context, uint32_t* out) {
+    const Xshader* x = xshader();
+    return x != nullptr && x->evaluate != nullptr && nodes != nullptr &&
+           x->evaluate(nodes, node_count, roots, root_count, user, user_count, read, context, out) == 0;
+}
+bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes) {
+    const Xshader* x = xshader();
+    return x != nullptr && x->describe_texture != nullptr &&
+           x->describe_texture(t_sharp, out, message, bytes) == 0;
+}
+bool describe_texture_view(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes) {
+    static_assert(sizeof(TextureView) == 64); // xsh_texture_view, ABI 13 (tests/contract/xsh_abi)
+    const Xshader* x = xshader();
+    return x != nullptr && x->describe_texture_sized != nullptr && x->abi_version() >= 13 &&
+           x->describe_texture_sized(t_sharp, out, sizeof *out, message, bytes) == 0;
+}
+bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes) {
+    const Xshader* x = xshader();
+    return x != nullptr && x->describe_sampler != nullptr &&
+           x->describe_sampler(s_sharp, out, message, bytes) == 0;
+}
+
+bool set_pipeline_depth(void* pipeline, const DepthState& depth) {
+    auto* f = static_cast<FinalPipeline*>(pipeline);
+    if (f == nullptr || f->header.magic != rt::com::kObjectMagic || f->header.vtable != g_vt_final_pipeline)
+        return false;
+    f->depth = depth;
+    for (auto& cached : f->gpu_cache) { // rebuilt with the new state at the next draw
+        graphics_release_pipeline(cached);
+        cached = nullptr;
+    }
+    return true;
+}
+bool blend_from_d3d12(const uint32_t* d, BlendState* out) {
+    // D3D12_BLEND_DESC: AlphaToCoverageEnable, IndependentBlendEnable, then per render target
+    // {BlendEnable, LogicOpEnable, SrcBlend, DestBlend, BlendOp, SrcBlendAlpha, DestBlendAlpha,
+    // BlendOpAlpha, LogicOp, UINT8 RenderTargetWriteMask}. One render target is supported.
+    const uint32_t* t = d + 2;
+    if (d[0] != 0 || t[1] != 0) // alpha to coverage, logic op
+        return false;
+    // D3D12_BLEND 1..15 -> VkBlendFactor; ~0: dual-source or unassigned.
+    constexpr uint32_t kFactor[16] = {~0u, 0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 14, ~0u, ~0u, 10, 11};
+    auto factor = [&](uint32_t v) {
+        return v < 16 ? kFactor[v] : ~0u;
+    };
+    BlendState s{};
+    s.write_mask = t[9] & 0xf; // D3D and Vulkan use R=1 G=2 B=4 A=8
+    s.enable = t[0] != 0 ? 1 : 0;
+    if (s.enable) {
+        s.src = factor(t[2]);
+        s.dst = factor(t[3]);
+        s.src_alpha = factor(t[5]);
+        s.dst_alpha = factor(t[6]);
+        if (s.src == ~0u || s.dst == ~0u || s.src_alpha == ~0u || s.dst_alpha == ~0u || t[4] < 1 ||
+            t[4] > 5 || t[7] < 1 || t[7] > 5)
+            return false;
+        s.op = t[4] - 1; // D3D12_BLEND_OP ADD..MAX -> VkBlendOp
+        s.alpha_op = t[7] - 1;
+    }
+    *out = s;
+    return true;
+}
+
+const char* pipeline_state_from_block(const uint32_t* w, PipelineState* out) {
+    PipelineState s{};
+    s.blend.write_mask = 0xf; // D3D12 defaults for what the block does not describe: no blending,
+    s.cull_mode = 0;          // all channels written (culling: none, as before the rasterizer
+    s.front_face = 0;         // state was read)
+    switch (w[0]) {
+    case 2: // D3D12_BLEND_DESC
+        if (!blend_from_d3d12(w + 1, &s.blend))
+            return "blend state not supported";
+        break;
+    case 1: { // D3D12_RASTERIZER_DESC: FillMode, CullMode, FrontCounterClockwise, DepthBias,
+              // DepthBiasClamp, SlopeScaledDepthBias, DepthClipEnable, MultisampleEnable,
+              // AntialiasedLineEnable, ForcedSampleCount, ConservativeRaster
+        if (w[1] != 3)
+            return "rasterizer fill mode other than solid";
+        if (w[2] < 1 || w[2] > 3)
+            return "rasterizer cull mode out of range";
+        if (w[4] != 0 || w[5] != 0 || w[6] != 0)
+            return "rasterizer depth bias not supported";
+        if (w[7] != 1)
+            return "rasterizer depth clip disabled (depth clamp) not supported";
+        if (w[10] != 0 || w[11] != 0)
+            return "rasterizer forced sample count / conservative rasterization not supported";
+        // D3D12_CULL_MODE NONE 1, FRONT 2, BACK 3 -> VK_CULL_MODE_NONE 0, FRONT 1, BACK 2. The
+        // viewport is y-flipped (negative height), so the D3D winding maps directly.
+        s.cull_mode = w[2] - 1;
+        s.front_face = w[3] != 0 ? 0 /* VK_FRONT_FACE_COUNTER_CLOCKWISE */ : 1 /* CLOCKWISE */;
+        break;
+    }
+    case 0: // D3D12_DEPTH_STENCIL_DESC: DepthEnable, DepthWriteMask, DepthFunc, StencilEnable, ...
+        if (w[1] > 1 || w[2] > 1 || w[3] < 1 || w[3] > 8)
+            return "depth-stencil state out of range";
+        if (w[4] != 0)
+            return "stencil test not supported";
+        s.depth = DepthState{1, w[1], w[2], w[3] - 1};
+        break;
+    default:
+        return "unknown pipeline state block tag";
+    }
+    *out = s;
+    return nullptr;
+}
+
+// The 0x41 records of a graphics stage's metadata blob ("isa-meta", the blob after the stage's
+// code). Layout observed on the title's graphics pipelines (shader dump corpus): dword 0 = 2,
+// dword 1 = the blob size - 12, dwords 2-3 unknown, then records of 8 dwords from dword 4 up to
+// the 0x43 record; tag 0x41 is {0x41, kind, dword offset in the table, register, space,
+// param << 16 | sgpr << 8 | dwords, ~0, 0} as in compute blobs. Checked against draws: the
+// pipelines whose constant buffer V# was verified as the table's first four dwords carry
+// {0x302, offset 0, param 0, sgpr 8}; the UI's textured color-transform pipelines put a T#
+// first ({0x300, offset 0, 8 dwords} in the PS) and their VS's CBV record says offset 8. Kind 0x2
+// {param 1, sgpr 9} is that PS's sampler index (a root constant: param 1 holds root constants
+// in those draws). Records of other kinds are skipped (not used here); any record out of the
+// observed ranges makes the blob unusable. Evidence: derived findings, not this repository.
+static bool parse_graphics_records(const uint8_t* blob, uint64_t bytes, GfxRecord* out, uint32_t* count) {
+    *count = 0;
+    if (blob == nullptr || bytes < 16 || (bytes & 3) != 0)
+        return false;
+    const auto* w = reinterpret_cast<const uint32_t*>(blob);
+    const uint64_t n = bytes / 4;
+    if (w[0] != 2 || uint64_t{w[1]} + 12 != bytes)
+        return false;
+    for (uint64_t i = 4; i + 8 <= n; i += 8) {
+        if (w[i] == 0x43)
+            return true;
+        if (w[i] != 0x41)
+            continue;
+        const uint32_t kind = w[i + 1], dwords = w[i + 5] & 0xff, sgpr = (w[i + 5] >> 8) & 0xff,
+                       param = (w[i + 5] >> 16) & 0xff;
+        if (kind != 0x2 && kind != 0x300 && kind != 0x302 && kind != 0x303)
+            continue;
+        if ((w[i + 5] >> 24) != 0 || sgpr >= 16 || param >= 16 || w[i + 2] > 0x10000 ||
+            (kind != 0x2 && dwords != 4 && dwords != 8) || *count == kGfxMaxRecords)
+            return false;
+        out[(*count)++] = GfxRecord{kind, w[i + 2], param, sgpr, dwords};
+    }
+    return false; // no 0x43 end record
 }
 
 bool final_pipeline_stages(const void* pso, FinalStages* out) {
@@ -981,8 +1299,14 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
         !rdna_translate_stage(b, 1, msg[1], sizeof msg[1])) {
         static constinit uint64_t refused = 0;
         if (rt::should_log(rt::bump(&refused), 8))
+            // The translator's text is only returned by the first attempt of a stage (often made
+            // elsewhere): the code hashes find it in the D3D12XS_RDNA_PROBE=1 log.
             Line()
                 .str("d3d12_xs.dll: final pipeline not executable: a stage did not translate")
+                .kv("ps_code", b->code_hash[0])
+                .kv("ps_state", b->stage[0].state)
+                .kv("vs_code", b->stages > 1 ? b->code_hash[1] : 0)
+                .kv("vs_state", b->stages > 1 ? b->stage[1].state : 0)
                 .str(" ps: ").str(msg[0]).str(" vs: ").str(msg[1])
                 .emit();
         return false;
@@ -990,12 +1314,52 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->ps = b->stage[0].words;
     out->ps_bytes = b->stage[0].word_count * 4;
     out->ps_textures = b->stage[0].texture_count;
+    out->ps_texture_refs = b->stage[0].textures;
+    out->ps_texture_dims = b->stage[0].texture_dims;
+    out->ps_nodes = b->stage[0].nodes;
+    out->ps_node_count = b->stage[0].node_count;
     out->ps_smooth = b->stage[0].smooth;
     out->ps_flat = b->stage[0].flat;
+    out->ps_user_reads = b->stage[0].user_sgpr_reads;
+    out->vs_user_reads = b->stage[1].user_sgpr_reads;
     out->vs = b->stage[1].words;
     out->vs_bytes = b->stage[1].word_count * 4;
     out->vs_params = b->stage[1].params;
     out->cache = cache;
+    // Metadata of stage k: the blob after its code (a, b, then {code, meta} per stage).
+    out->records_ok = true;
+    for (uint32_t k = 0; k < 2; ++k)
+        out->records_ok &= parse_graphics_records(b->blob[3 + 2 * k], b->bytes[3 + 2 * k],
+                                                  out->records[k], &out->record_count[k]);
+    // A final pipeline's state block is one dword followed by a D3D12_BLEND_DESC (see the slot 55
+    // comment); an ISA pipeline bound directly has no state: no blending, all channels written.
+    out->depth = DepthState{};
+    out->cull_mode = 0;
+    out->front_face = 0;
+    out->state_refusal = nullptr;
+    if (any->header.vtable == g_vt_final_pipeline) {
+        PipelineState ps{};
+        const auto* w = reinterpret_cast<const uint32_t*>(any->state);
+        out->state_refusal = pipeline_state_from_block(w, &ps);
+        out->blend_ok = out->state_refusal == nullptr;
+        out->blend = ps.blend;
+        out->cull_mode = ps.cull_mode;
+        out->front_face = ps.front_face;
+        // XRuntimeSetPipelineDepthState (tests) takes precedence over the block.
+        out->depth = any->depth.set ? any->depth : ps.depth;
+        static constinit uint64_t shown = 0;
+        if (!out->blend_ok && rt::should_log(rt::bump(&shown), 8)) {
+            Line ln;
+            ln.str("d3d12_xs.dll: pipeline state refused (").str(out->state_refusal).str("), dwords 0..15:");
+            for (unsigned i = 0; i < 16; ++i)
+                ln.str(" ").hex_digits(w[i], 8);
+            ln.emit();
+        }
+    } else {
+        out->blend = BlendState{};
+        out->blend.write_mask = 0xf;
+        out->blend_ok = true;
+    }
     return true;
 }
 
@@ -1139,4 +1503,230 @@ HRESULT create_pipeline_from_stream(const void* desc_in, const void* riid, void*
     return kOk;
 }
 
+// Diagnostics: the code hash of stage k when `pso` is an ISA pipeline (0 otherwise).
+uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k) {
+    const auto* p = static_cast<const IsaPipeline*>(pso);
+    if (p == nullptr || p->header.magic != rt::com::kObjectMagic || p->header.vtable != g_vt_isa_pipeline ||
+        k >= p->stages)
+        return 0;
+    return p->code_hash[k];
+}
+
+namespace {
+// The device runs the translator's model: one 32-wide subgroup per wave (translate.hpp), with
+// ballot and shuffle in compute. Queried once through vkGetPhysicalDeviceProperties2.
+bool subgroups_fit() {
+    static constinit int state = 0; // 0 unknown, 1 yes, 2 no
+    if (state != 0)
+        return state == 1;
+    const auto& b = vkb::get();
+    auto props2 = b.get_instance_proc != nullptr
+                      ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+                            b.get_instance_proc(b.instance, "vkGetPhysicalDeviceProperties2"))
+                      : nullptr;
+    VkPhysicalDeviceSubgroupProperties sub{};
+    sub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 p{};
+    p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p.pNext = &sub;
+    if (props2 != nullptr && b.physical != VK_NULL_HANDLE)
+        props2(b.physical, &p);
+    const VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    const bool ok = sub.subgroupSize == 32 && (sub.supportedOperations & need) == need &&
+                    (sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+    Line().str("d3d12_xs.dll: RDNA compute: device subgroups").kv("size", sub.subgroupSize)
+        .kv("operations", sub.supportedOperations).str(ok ? " (usable)" : " (NOT usable: compute ISA dispatch refused)").emit();
+    state = ok ? 1 : 2;
+    return ok;
+}
+
+// One pipeline layout for every ISA compute stage: the user SGPRs s0..s31 as push words 0..31
+// (translate.hpp: s[0 .. user_sgprs) from push constants at push_offset 0); no descriptor sets
+// (image_sample is not bound on this path yet).
+VkPipelineLayout isa_compute_layout() {
+    static constinit VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (layout != VK_NULL_HANDLE)
+        return layout;
+    const auto& b = vkb::get();
+    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, kIsaComputePushBytes};
+    VkPipelineLayoutCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    ci.pushConstantRangeCount = 1;
+    ci.pPushConstantRanges = &push;
+    if (b.max_push_constants < kIsaComputePushBytes ||
+        b.create_pipeline_layout(b.device, &ci, nullptr, &layout) != VK_SUCCESS)
+        layout = VK_NULL_HANDLE;
+    return layout;
+}
+
+// The descriptor-table records of a compute stage's metadata blob ("isa-meta", the second blob
+// of the stage). Layout, observed on the title's compute pipelines (boot s15-cs: the dispatched
+// programs 311b9e5f, 69d96b2f, 653c7925 and the RAI-14 census of all 2680): dword 0 0x403,
+// dword 1 the blob size - 0x14, then from dword 6 records of 8 dwords; tag 0x41 is
+// {0x41, kind, dword offset in the table, register, space, param << 16 | sgpr << 8 | dwords,
+// ~0, 0} with kind 0x300 SRV, 0x302 CBV, 0x303 UAV (311b9e5f: four records with param 1, sgpr 5:
+// its table pointer is s5, and its s_load offsets are these offsets * 4, sizes 8 for T#s, 4 for
+// V#s). Over the corpus, the table records carry (param, sgpr) = (0, 4), (1, 5) or (2, 6):
+// sgpr = 4 + param, read here as "root parameter `param` lands in user SGPR 4 + param"
+// (HYPOTHESIS: consistent with every record seen, and with 311b9e5f's dispatches setting root
+// parameters 0 and 1 as tables). Other kinds (0x401, 0x2, 0x100: samplers / constants, not
+// decoded) or another relation make the blob unusable here; tags 0x42 / 0x43 are not used.
+uint32_t parse_table_records(const uint8_t* blob, uint64_t bytes, IsaTableRecord* out, uint32_t max,
+                             bool* ok) {
+    *ok = false;
+    if (blob == nullptr || bytes < 24 || (bytes & 3) != 0)
+        return 0;
+    const auto* w = reinterpret_cast<const uint32_t*>(blob);
+    const uint64_t n = bytes / 4;
+    if (w[0] != 0x403 || uint64_t{w[1]} + 0x14 != bytes)
+        return 0;
+    uint32_t count = 0;
+    for (uint64_t i = 6; i + 8 <= n; i += 8) {
+        if (w[i] == 0x43)
+            break;
+        if (w[i] != 0x41)
+            continue;
+        const uint32_t kind = w[i + 1], size = w[i + 5] & 0xff, sgpr = (w[i + 5] >> 8) & 0xff,
+                       param = (w[i + 5] >> 16) & 0xff;
+        if ((kind != 0x300 && kind != 0x302 && kind != 0x303) || (w[i + 5] >> 24) != 0 ||
+            sgpr != 4 + param || sgpr >= 32 || (size != 4 && size != 8) || count == max)
+            return 0;
+        out[count++] = IsaTableRecord{kind, w[i + 2], size, param, sgpr};
+    }
+    *ok = true;
+    return count;
+}
+} // namespace
+
+bool isa_compute_prepare(const void* pso, IsaCompute* out, const char** refusal, char* message,
+                         uint32_t message_bytes) {
+    auto* p = const_cast<IsaPipeline*>(static_cast<const IsaPipeline*>(pso));
+    if (p == nullptr || p->header.magic != rt::com::kObjectMagic || p->header.vtable != g_vt_isa_pipeline ||
+        p->graphics || p->stages != 1) {
+        *refusal = "not an ISA compute pipeline";
+        return false;
+    }
+    static constinit void* lock = nullptr;
+    AcquireSRWLockExclusive(&lock);
+    copy_message(message, message_bytes, "");
+    if (p->compute_state == 0) {
+        const char* why = nullptr;
+        char msg[160] = {};
+        xsh_rdna_compute_regs regs{};
+        const bool decoded = xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], &regs) != 0;
+        bool records_ok = false;
+        IsaTableRecord records[kIsaMaxTableRecords];
+        p->compute_state = 2;
+        if (!rdna_translate_stage(p, 0, msg, sizeof msg))
+            why = "compute stage did not translate";
+        else if (!decoded)
+            why = "compute register blob a is not of the observed layout";
+        else if (p->stage[0].texture_count != 0)
+            why = "compute stage samples textures (image_sample): not bound on this path yet";
+        else if (parse_table_records(p->blob[3], p->bytes[3], records, kIsaMaxTableRecords, &records_ok),
+                 !records_ok)
+            why = "compute metadata blob is not of the observed layout";
+        else if (!subgroups_fit())
+            why = "device subgroups are not 32 wide with ballot and shuffle";
+        else if (regs.lds_bytes > vkb::get().limits.maxComputeSharedMemorySize)
+            why = "workgroup LDS exceeds the device's shared memory";
+        else if ((regs.threads[0] * regs.threads[1] * regs.threads[2] + regs.wave_size - 1) / regs.wave_size * 32 >
+                 vkb::get().limits.maxComputeWorkGroupInvocations)
+            why = "workgroup exceeds the device's invocations";
+        else if (isa_compute_layout() == VK_NULL_HANDLE)
+            why = "compute pipeline layout could not be created";
+        if (why == nullptr) {
+            const auto& b = vkb::get();
+            VkShaderModuleCreateInfo smci{};
+            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            smci.codeSize = p->stage[0].word_count * 4;
+            smci.pCode = p->stage[0].words;
+            VkShaderModule module = VK_NULL_HANDLE;
+            // Guest addresses are only meaningful through the VA table (SpecId 100; its default 0
+            // would take them as device addresses).
+            const uint64_t table = va_table_device_address();
+            VkResult vr = table != 0 ? b.create_shader_module(b.device, &smci, nullptr, &module)
+                                     : VK_ERROR_FEATURE_NOT_PRESENT;
+            if (vr == VK_SUCCESS) {
+                const VkSpecializationMapEntry entry{kVaTableSpecId, 0, 8};
+                VkSpecializationInfo spec{1, &entry, 8, &table};
+                VkComputePipelineCreateInfo ci{};
+                ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                ci.stage.module = module;
+                ci.stage.pName = "main";
+                ci.stage.pSpecializationInfo = &spec;
+                ci.layout = isa_compute_layout();
+                vr = b.create_compute_pipelines(b.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p->compute_vk);
+                b.destroy_shader_module(b.device, module, nullptr);
+            }
+            if (vr != VK_SUCCESS) {
+                p->compute_vk = VK_NULL_HANDLE;
+                why = table == 0 ? "no VA table (guest addresses cannot be translated)"
+                                 : "compute VkPipeline creation failed";
+            }
+            Line().str(vr == VK_SUCCESS ? "d3d12_xs.dll: RDNA compute VkPipeline built"
+                                        : "d3d12_xs.dll: RDNA compute VkPipeline FAILED")
+                .kv("code_hash", p->code_hash[0]).kv("VkResult", static_cast<uint32_t>(vr))
+                .kv("wave", regs.wave_size).kv("threads_x", regs.threads[0]).kv("threads_y", regs.threads[1])
+                .kv("threads_z", regs.threads[2]).kv("lds_bytes", regs.lds_bytes)
+                .kv("user_sgprs", regs.user_sgprs).kv("user_reads", p->stage[0].user_sgpr_reads).emit();
+        } else {
+            Line().str("d3d12_xs.dll: RDNA compute stage refused: ").str(why)
+                .kv("code_hash", p->code_hash[0]).str(msg[0] != 0 ? " message=" : "").str(msg).emit();
+        }
+        copy_message(message, message_bytes, msg);
+        if (why == nullptr) {
+            p->compute_state = 1;
+            stats::add(stats::kComputePipelines);
+        }
+        p->compute_refusal = why;
+    }
+    const bool ok = p->compute_state == 1;
+    if (ok) {
+        xsh_rdna_compute_regs regs{};
+        xsh_rdna_decode_compute_regs(p->blob[0], p->bytes[0], &regs);
+        bool records_ok = false;
+        out->pipeline = p->compute_vk;
+        out->layout = isa_compute_layout();
+        out->user_sgprs = regs.user_sgprs;
+        out->user_sgpr_reads = p->stage[0].user_sgpr_reads;
+        out->code_hash = p->code_hash[0];
+        out->record_count =
+            parse_table_records(p->blob[3], p->bytes[3], out->records, kIsaMaxTableRecords, &records_ok);
+    } else {
+        *refusal = p->compute_refusal;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return ok;
+}
+
+// Diagnostics: the RDNA2 code of stage k (0 pixel, 1 vertex) of a final graphics pipeline.
+bool final_pipeline_isa(const void* pso, uint32_t k, const uint8_t** code, uint64_t* bytes, uint64_t* hash) {
+    if (!is_final_graphics_pipeline(pso))
+        return false;
+    const auto* any = static_cast<const FinalPipeline*>(pso);
+    const IsaPipeline* b = any->header.vtable == g_vt_final_pipeline ? any->base
+                                                                     : static_cast<const IsaPipeline*>(pso);
+    if (b == nullptr || k >= b->stages)
+        return false;
+    *code = b->blob[2 + 2 * k];
+    *bytes = b->bytes[2 + 2 * k];
+    *hash = b->code_hash[k];
+    return true;
+}
+
 } // namespace d3d
+
+// Layer-owned bridge: attaches a public D3D12_DEPTH_STENCIL_DESC to a final graphics pipeline. The
+// console's own depth state is not located in the title's pipeline data, so title pipelines have
+// none and their depth-stencil views are ignored (counted). Stencil is not supported.
+extern "C" int32_t XRuntimeSetPipelineDepthState(void* pipeline, const uint32_t* desc) {
+    // {DepthEnable, DepthWriteMask (0 zero, 1 all), DepthFunc (D3D12_COMPARISON_FUNC 1..8),
+    //  StencilEnable, ...}
+    if (desc == nullptr || desc[0] > 1 || desc[1] > 1 || desc[2] < 1 || desc[2] > 8 || desc[3] != 0)
+        return static_cast<int32_t>(0x80070057);
+    return d3d::set_pipeline_depth(pipeline, d3d::DepthState{1, desc[0], desc[1], desc[2] - 1}) ? 0
+               : static_cast<int32_t>(0x80070057);
+}
