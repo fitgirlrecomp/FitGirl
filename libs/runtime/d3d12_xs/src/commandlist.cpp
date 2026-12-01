@@ -16,6 +16,7 @@
 //          (all commands -> all commands), which over-synchronizes but cannot under-synchronize.
 // Other slots are diagnostic. Inline packet writes never happen: the console area is zero
 // (see objects.hpp), so the title calls methods such as slot 14 (Dispatch) instead.
+#include <rt/rdna_draw_rules.hpp>
 #include <rt/diag.hpp>
 #include <rt/guid.hpp>
 
@@ -406,8 +407,15 @@ void list_clear_rtv(CommandList* l, uint64_t handle, const float* color, uint32_
     if (!l->recording)
         return;
     VkClearColorValue value{};
-    for (unsigned i = 0; i < 4; ++i)
-        value.float32[i] = color[i];
+    const uint32_t kind = rt::clear_value_kind(static_cast<uint32_t>(img.format));
+    for (unsigned i = 0; i < 4; ++i) {
+        if (kind == 1)
+            value.uint32[i] = color[i] <= 0.0f ? 0u : color[i] >= 4294967040.0f ? 0xffffffffu : static_cast<uint32_t>(color[i]);
+        else if (kind == 2)
+            value.int32[i] = color[i] <= -2147483648.0f ? INT32_MIN : color[i] >= 2147483520.0f ? INT32_MAX : static_cast<int32_t>(color[i]);
+        else
+            value.float32[i] = color[i];
+    }
     VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
                                   VK_REMAINING_ARRAY_LAYERS};
     full_barrier(l);

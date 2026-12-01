@@ -85,3 +85,14 @@ TEST_CASE("RDNA draws: A8_UNORM targets are drawn as A8 and sampled through thei
     CHECK(rt::render_target_sampled_view(rt::kVkA8Unorm, 37, keep) == 0);
     CHECK(rt::render_target_sampled_view(rt::kVkR8Unorm, rt::kVkA8Unorm, keep) == 0);
 }
+
+TEST_CASE("RDNA draws: integer render targets are cleared with integer values, not drawn") {
+    CHECK(rt::clear_value_kind(107) == 1); // R32G32B32A32_UINT (boot a5)
+    CHECK(rt::clear_value_kind(98) == 1);  // R32_UINT
+    CHECK(rt::clear_value_kind(13) == 1);  // R8_UINT
+    CHECK(rt::clear_value_kind(99) == 2);  // R32_SINT
+    CHECK(rt::clear_value_kind(37) == 0);
+    CHECK(rt::clear_value_kind(83) == 0);
+    CHECK_FALSE(rt::color_target_format(107));
+    CHECK_FALSE(rt::color_target_format(98));
+}
