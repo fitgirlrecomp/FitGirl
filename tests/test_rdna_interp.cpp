@@ -702,3 +702,90 @@ TEST_CASE("rdna translate: pixel tables above the caller's user SGPR count are t
     REQUIRE_FALSE(refused.has_value());
     CHECK_MESSAGE(refused.error().find("S# s[20:23] not traceable") != std::string::npos, refused.error());
 }
+
+TEST_CASE("rdna interp: DPP16 lane sources, FI, f32 modifiers and the refused forms") {
+    // Hand-computed sources (not interp.cpp's dpp_source): v1 = 3 * lane + 1.
+    const char* text = "v_mad_u32_u24 v1, v0, 3, 1\n"
+                       "v_mov_b32_dpp v2, v1 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf fi:1\n"
+                       "v_mov_b32_dpp v3, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1\n"
+                       "v_mov_b32_dpp v4, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1\n"
+                       "v_mov_b32_dpp v5, v1 quad_perm:[1,2,3,0] row_mask:0xf bank_mask:0xf fi:1\n"
+                       "v_mov_b32_dpp v6, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1\n"
+                       "v_mov_b32_dpp v7, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1\n"
+                       "v_mov_b32 v9, v1\n"
+                       "v_add_nc_u32_dpp v9, v9, v9 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0xf fi:1\n"
+                       "s_endpgm\n";
+    auto p32 = program(text), p64 = program(text, true);
+    // FI: even lanes active read their odd neighbours (outside EXEC); odd lanes keep 5.
+    auto fi = program("v_mad_u32_u24 v1, v0, 3, 1\nv_mov_b32 v3, 5\ns_mov_b32 exec_lo, 0x55555555\n"
+                      "v_mov_b32_dpp v3, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1\n"
+                      "s_endpgm\n");
+    // |src0| of the source lane and |src1| of the lane itself: v1 = -lane, v2 = lane - 40.
+    auto mods = program("v_sub_nc_u32 v1, 0, v0\nv_cvt_f32_i32 v1, v1\nv_subrev_nc_u32 v2, 40, v0\n"
+                        "v_cvt_f32_i32 v2, v2\n"
+                        "v_max_f32_dpp v3, |v1|, |v2| quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1\n"
+                        "s_endpgm\n");
+    auto shl = program("v_mov_b32_dpp v2, v0 row_shl:1 row_mask:0xf bank_mask:0xf fi:1\ns_endpgm\n");
+    auto no_fi = program("v_mov_b32_dpp v2, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\ns_endpgm\n");
+    auto bank = program("v_mov_b32_dpp v2, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0x3 fi:1\ns_endpgm\n");
+    auto dpp8 = program("v_mov_b32_dpp v2, v0 dpp8:[1,0,3,2,5,4,7,6] fi:1\ns_endpgm\n");
+    auto cvt = program("v_cvt_f32_f16_dpp v2, |v0| quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1\ns_endpgm\n");
+    if (!p32 || !p64 || !fi || !mods || !shl || !no_fi || !bank || !dpp8 || !cvt) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Buffer buf{std::vector<uint8_t>(64, 0)};
+    for (unsigned lanes : {32u, 64u}) {
+        Wave w = fresh();
+        w.lanes = lanes;
+        w.s[op::kExecHi] = lanes == 64 ? 0xffffffffu : 0;
+        for (unsigned l = 0; l < lanes; ++l)
+            w.v[0][l] = l;
+        auto r = run(lanes == 32 ? *p32 : *p64, w, buf.memory());
+        REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+        auto v1 = [](unsigned l) { return 3 * l + 1; };
+        for (unsigned l = 0; l < lanes; ++l) {
+            CAPTURE(l);
+            CHECK(w.v[2][l] == v1(l / 4 * 4));
+            CHECK(w.v[3][l] == v1(l ^ 1));
+            CHECK(w.v[4][l] == v1(l ^ 2));
+            CHECK(w.v[5][l] == v1(l / 4 * 4 + (l + 1) % 4));
+            CHECK(w.v[6][l] == v1(l / 16 * 16 + 15 - l % 16));
+            CHECK(w.v[7][l] == v1(l / 8 * 8 + 7 - l % 8));
+            CHECK(w.v[9][l] == v1(l ^ 3) + v1(l)); // the source read before the write
+        }
+    }
+    {
+        Wave w = fresh();
+        auto r = run(*fi, w, buf.memory());
+        REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+        for (unsigned l = 0; l < 32; ++l)
+            CHECK(w.v[3][l] == (l % 2 == 0 ? 3 * (l + 1) + 1 : 5u));
+    }
+    {
+        Wave w = fresh();
+        auto r = run(*mods, w, buf.memory());
+        REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+        for (unsigned l = 0; l < 32; ++l) {
+            float out;
+            std::memcpy(&out, &w.v[3][l], 4);
+            const float a = std::fabs(-static_cast<float>(l ^ 2)), b = std::fabs(static_cast<float>(static_cast<int>(l) - 40));
+            CHECK(out == std::fmax(a, b));
+        }
+    }
+    auto refused = [&](const std::vector<Inst>& prog, const char* what) {
+        Wave w = fresh();
+        auto r = run(prog, w, buf.memory());
+        REQUIRE_FALSE(r.has_value());
+        CHECK_MESSAGE(r.error().message.find(what) != std::string::npos, r.error().message);
+        ComputeOptions o;
+        auto t = translate_compute(prog, o);
+        REQUIRE_FALSE(t.has_value());
+        CHECK_MESSAGE(t.error().find(what) != std::string::npos, t.error());
+    };
+    refused(*shl, "DPP control not supported");
+    refused(*no_fi, "fetch inactive");
+    refused(*bank, "row / bank mask");
+    refused(*dpp8, "DPP8");
+    refused(*cvt, "modifiers not supported on this instruction");
+}
