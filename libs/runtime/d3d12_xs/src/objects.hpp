@@ -501,6 +501,11 @@ HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, vo
 // CreateCommandSignature (command_signature.cpp).
 HRESULT create_command_signature(const void* desc, const void* root_signature, const void* riid,
                                  void** out, void* caller);
+// A signature of ours: its stride, argument count and first argument's type
+// (D3D12_INDIRECT_ARGUMENT_TYPE: 0 draw, 1 draw indexed, 2 dispatch, 10 dispatch mesh; console
+// types above 100); false for anything else.
+bool command_signature_info(const void* signature, uint32_t* byte_stride, uint32_t* num_arguments,
+                            uint32_t* first_type);
 
 // Console slot 55 (pipeline.cpp): final graphics pipeline from an ISA graphics pipeline plus a
 // state block (recorded; not executable).

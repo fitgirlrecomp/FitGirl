@@ -1109,6 +1109,44 @@ void list_toggle_101(CommandList* l, uint32_t id, uint32_t enable) {
              enable);
 }
 
+// Console slot 61: ExecuteIndirect(signature, max commands, argument buffer, argument offset,
+// count buffer, count offset), from the call shape (boot m1g, 385.6 s, 79 s after the legal
+// terms): exe+0x14248cbba passes the signature object at exe+0x1475e75f0, 1, a resource,
+// (resource offset + n), null, 0, after the same state flush as its draws. The title creates five
+// signatures at start (draw, draw indexed, console type 105, dispatch, dispatch mesh). No indirect
+// path yet: the command is refused by its argument type, counted with the RDNA draw refusals, and
+// nothing is recorded. The stub it replaces ended the boot (exit 86).
+void list_execute_indirect(CommandList* l, const void* signature, uint32_t max_commands, void* arguments,
+                           uint64_t argument_offset, void* count, uint64_t count_offset) {
+    uint32_t stride = 0, num_arguments = 0, type = ~0u;
+    const bool ours = command_signature_info(signature, &stride, &num_arguments, &type);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: console ExecuteIndirect (slot 61) #")
+            .dec(n)
+            .kv("type", ours ? type : ~0u)
+            .kv("arguments", num_arguments)
+            .kv("stride", stride)
+            .kv("max_commands", max_commands)
+            .kv("argument_buffer", reinterpret_cast<uint64_t>(arguments))
+            .kv("argument_offset", argument_offset)
+            .kv("count_buffer", reinterpret_cast<uint64_t>(count))
+            .kv("count_offset", count_offset)
+            .kv("recording", l->recording ? 1u : 0u)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(" REFUSED: no indirect path")
+            .emit();
+    stats::add(stats::kRdnaDrawsRefused);
+    stats::note_refusal(!ours        ? "ExecuteIndirect (console slot 61): not one of our signatures"
+                        : type == 0  ? "ExecuteIndirect (console slot 61) draw: no indirect path"
+                        : type == 1  ? "ExecuteIndirect (console slot 61) draw indexed: no indirect path"
+                        : type == 2  ? "ExecuteIndirect (console slot 61) dispatch: no indirect path"
+                        : type == 10 ? "ExecuteIndirect (console slot 61) dispatch mesh: no indirect path"
+                                     : "ExecuteIndirect (console slot 61) other argument type: no indirect path");
+}
+
 // Console slot 85: CopyTextureRegion(dst, x, y, z, src, src_box, flags), HYPOTHESIS from the call
 // shape (boot m1c, 361.4 s, right after the first mesh dispatches): exe+0x1404f49b7 passes two
 // D3D12_TEXTURE_COPY_LOCATIONs built by exe+0x14555e9e0 (resource +0, type +8: 0 subresource
@@ -1208,6 +1246,7 @@ void list_setup() {
     g_vt_list[43] = reinterpret_cast<void*>(&list_set_compute_root_srv);
     g_vt_list[45] = reinterpret_cast<void*>(&list_set_compute_root_uav);
     g_vt_list[80] = reinterpret_cast<void*>(&list_dispatch_x);
+    g_vt_list[61] = reinterpret_cast<void*>(&list_execute_indirect);
     g_vt_list[85] = reinterpret_cast<void*>(&list_copy_texture_region_x);
     g_vt_list[101] = reinterpret_cast<void*>(&list_toggle_101);
     g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
