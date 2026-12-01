@@ -1832,7 +1832,8 @@ std::expected<void, std::string> Translator::emit_ds(const Inst& in, std::string
 
 // image_load / image_store on linear (SW mode 0) 1D/2D/3D/2D array images described by a T# in 8
 // SGPRs (AMD RDNA2 ISA guide, table 45; formats of table 47: 1 8_UNORM, 20 32_UINT, 22 32_FLOAT,
-// 56 8_8_8_8_UNORM, 77 32_32_32_32_FLOAT). Texel address = base + ((z * height + y) * width + x)
+// 56 8_8_8_8_UNORM, 71 16_16_16_16_FLOAT (stores rounded to nearest even, as the interpreter),
+// 77 32_32_32_32_FLOAT). Texel address = base + ((z * height + y) * width + x)
 // * bytes, z the 3D slice / array layer (third address VGPR, below T# DEPTH + 1); linear layout
 // without separate row / slice pitches: ASSUMED; the title's tiled layouts are not handled.
 // Level 0 only (image_load_mip is not supported).
@@ -1879,7 +1880,8 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     auto is = [&](uint32_t f) {
         return op2(B, OpIEqual, format, m_.u32(f));
     };
-    const uint32_t bpp = select(T, is(1), m_.u32(1), select(T, is(77), m_.u32(16), m_.u32(4)));
+    const uint32_t bpp = select(T, is(1), m_.u32(1),
+                                select(T, is(77), m_.u32(16), select(T, is(71), m_.u32(8), m_.u32(4))));
     const uint32_t at =
         op2(m_.t_u64, OpIAdd, base, op1(m_.t_u64, OpUConvert, op2(T, OpIMul, texel, bpp)));
     const uint32_t ok = op2(B, OpLogicalAnd, op2(B, OpLogicalAnd, exec_bit(), inside), linear);
@@ -1904,6 +1906,13 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
         if_then(op2(B, OpLogicalAnd, ok, op2(B, OpLogicalOr, is(20), is(22))), [&] {
             store(ch_[0], mem_load(at));
             store(ch_[3], select(T, is(20), m_.u32(1), m_.u32(0x3f800000)));
+        });
+        if_then(op2(B, OpLogicalAnd, ok, is(71)), [&] {
+            for (unsigned w = 0; w < 2; ++w) {
+                const uint32_t pair = mem_load(word_at(w));
+                store(ch_[2 * w], f16_to_f32(op2(T, OpBitwiseAnd, pair, m_.u32(0xffff))));
+                store(ch_[2 * w + 1], f16_to_f32(op2(T, OpShiftRightLogical, pair, m_.u32(16))));
+            }
         });
         if_then(op2(B, OpLogicalAnd, ok, is(77)), [&] {
             for (unsigned k = 0; k < 4; ++k)
@@ -1951,6 +1960,11 @@ std::expected<void, std::string> Translator::emit_image(const Inst& in, std::str
     });
     if_then(op2(B, OpLogicalAnd, ok, op2(B, OpLogicalOr, is(20), is(22))),
             [&] { mem_store(at, chans[0]); });
+    if_then(op2(B, OpLogicalAnd, ok, is(71)), [&] {
+        for (unsigned w = 0; w < 2; ++w)
+            mem_store(word_at(w), op2(T, OpBitwiseOr, f16_rne(as_f(chans[2 * w])),
+                                      op2(T, OpShiftLeftLogical, f16_rne(as_f(chans[2 * w + 1])), m_.u32(16))));
+    });
     if_then(op2(B, OpLogicalAnd, ok, is(77)), [&] {
         for (unsigned k = 0; k < 4; ++k)
             mem_store(word_at(k), chans[k]);
@@ -3050,23 +3064,46 @@ uint32_t user_sgpr_reads(std::span<const Inst> program) {
             break;
         }
     }
-    uint32_t written = 0, read = 0;
+    // Basic blocks: a write also shields the reads after it in its own block (a block starts at a
+    // branch target and after a branch), e.g. a T# loaded into user-SGPR numbers and sampled in the
+    // same block after an earlier branch (the title's PS a2f907d8: s[8:15]). Without static targets
+    // (s_setpc / s_swappc / s_cbranch_join) only the straight-line prefix shields.
+    std::vector<uint32_t> starts;
+    bool indirect = false;
+    for (const Inst& in : program) {
+        if (in.name == nullptr)
+            continue;
+        const std::string_view n = in.name;
+        if (n.starts_with("s_setpc") || n.starts_with("s_swappc") || n == "s_cbranch_join")
+            indirect = true;
+        if (in.format == Format::sopp && (n == "s_branch" || n.starts_with("s_cbranch_"))) {
+            starts.push_back(static_cast<uint32_t>(static_cast<int64_t>(in.offset) + 4 + int64_t{in.simm16} * 4));
+            starts.push_back(in.offset + in.dwords * 4u);
+        }
+    }
+    std::sort(starts.begin(), starts.end());
+    uint32_t written = 0, local = 0, read = 0;
     bool straight = true;
     auto rd = [&](unsigned reg, unsigned n) {
         for (unsigned k = 0; k < n; ++k)
-            if (reg + k < 32 && (written >> (reg + k) & 1) == 0)
+            if (reg + k < 32 && ((written | local) >> (reg + k) & 1) == 0)
                 read |= 1u << (reg + k);
     };
     auto wr = [&](unsigned reg, unsigned n) {
-        if (straight)
-            for (unsigned k = 0; k < n; ++k)
-                if (reg + k < 32)
+        for (unsigned k = 0; k < n; ++k)
+            if (reg + k < 32) {
+                if (straight)
                     written |= 1u << (reg + k);
+                if (!indirect)
+                    local |= 1u << (reg + k);
+            }
     };
     for (size_t i = 0; i < program.size(); ++i) {
         const Inst& in = program[i];
         if (in.name != nullptr && std::string_view(in.name) == "s_code_end")
             break;
+        if (std::binary_search(starts.begin(), starts.end(), in.offset))
+            local = 0;
         const unsigned w = sgpr_width(in.name);
         switch (in.format) {
         case Format::smem:

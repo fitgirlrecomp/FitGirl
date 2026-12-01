@@ -626,6 +626,8 @@ unsigned texel_bytes(uint32_t format) {
         return 4; // 32_FLOAT
     case 56:
         return 4; // 8_8_8_8_UNORM
+    case 71:
+        return 8; // 16_16_16_16_FLOAT
     case 77:
         return 16; // 32_32_32_32_FLOAT
     default:
@@ -1925,6 +1927,10 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
                             for (unsigned k = 0; k < 4; ++k)
                                 ch[k] = u(static_cast<float>(raw[k]) / 255.0f);
                             break;
+                        case 71: // four f16, R in the low half of the first dword
+                            for (unsigned k = 0; k < 4; ++k)
+                                ch[k] = u(f16_value((wv[k / 2] >> (16 * (k % 2))) & 0xffffu));
+                            break;
                         case 77:
                             std::memcpy(ch, wv, 16);
                             break;
@@ -1968,6 +1974,14 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
                         for (unsigned k = 0; k < 4; ++k)
                             raw[k] = unorm8(ch[k]);
                         break;
+                    case 71: { // f32 -> f16 rounded to nearest even (as buffer_store_format; HYPOTHESIS
+                               // for image stores: the RDNA2 guide does not state the rounding)
+                        uint16_t h[4];
+                        for (unsigned k = 0; k < 4; ++k)
+                            h[k] = static_cast<uint16_t>(f16_nearest_even(f(ch[k])));
+                        std::memcpy(raw, h, 8);
+                        break;
+                    }
                     case 77:
                         std::memcpy(raw, ch, 16);
                         break;

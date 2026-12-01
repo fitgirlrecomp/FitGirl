@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -168,7 +169,7 @@ int main(int argc, char** argv) {
          nan_any = false;
     uint32_t tolerance_ulp = 0;
     double tolerance_abs = 0;
-    bool compute = false, tg_size = false, closed_lds = false, images3d = false;
+    bool compute = false, tg_size = false, closed_lds = false, images3d = false, image_f16 = false;
     uint32_t local[3] = {32, 1, 1}, groups[3] = {1, 1, 1}, lds_bytes = 0;
     std::string mutate, dump_spirv, texture3d;
     auto triple = [](const char* t, uint32_t* out) {
@@ -205,6 +206,8 @@ int main(int argc, char** argv) {
             closed_lds = true;
         else if (a == "--images3d")
             images3d = true;
+        else if (a == "--image-f16")
+            image_f16 = true;
         else if (a == "--texture3d" && i + 1 < argc)
             texture3d = argv[++i];
         else if (a == "--bytes" && i + 1 < argc) // buffer size (default 8 KiB)
@@ -466,6 +469,31 @@ int main(int argc, char** argv) {
             image_descriptor_layered(&init[0x100 / 4], address + kImgA, 8, 6, 5, 10);
             image_descriptor_layered(&init[0x120 / 4], address + kImgB, 8, 6, 5, 10);
             image_descriptor_layered(&init[0x140 / 4], address + kImgC, 8, 6, 5, 13);
+        }
+        if (image_f16) { // image_f16.s: A (2D 8x4 16_16_16_16_FLOAT input), B (output, same shape)
+            if ((address & 0xff) != 0)
+                die(77, "the buffer must be 256-byte aligned (T# base addresses)");
+            image_descriptor(&init[0x100 / 4], address + kImgA, 8, 4);
+            image_descriptor(&init[0x120 / 4], address + kImgB, 8, 4);
+            for (uint32_t t : {0x100u, 0x120u})
+                init[t / 4 + 1] = (init[t / 4 + 1] & ~(0x1ffu << 20)) | (71u << 20);
+            // A's 128 halves: zeros, one, infinities, NaN, denormals (min, max), the smallest and
+            // largest normals, then deterministic finite values.
+            const uint16_t special[12] = {0x0000, 0x8000, 0x3c00, 0xbc00, 0x7c00, 0xfc00,
+                                          0x7e00, 0x0001, 0x03ff, 0x0400, 0x7bff, 0x3555};
+            uint32_t seed = 88172645u;
+            for (unsigned k = 0; k < 128; ++k) {
+                uint16_t h;
+                if (k < 12) {
+                    h = special[k];
+                } else {
+                    do {
+                        seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+                        h = static_cast<uint16_t>(seed);
+                    } while ((h & 0x7c00) == 0x7c00); // finite only
+                }
+                std::memcpy(reinterpret_cast<uint8_t*>(init.data()) + kImgA + 2 * k, &h, 2);
+            }
         }
         if (!texture3d.empty()) { // sample3d.s: T# (3D 8x6x5 RGBA8 at kImgA), S#, c
             if ((address & 0xff) != 0)
@@ -801,6 +829,29 @@ int main(int argc, char** argv) {
                 }
         closed_form = bad == 0;
     }
+    if (image_f16) {
+        // Independent of the interpreter and the translator (image_f16.s): the compiler's _Float16
+        // conversions (f16 -> f32 exact, f32 -> f16 round to nearest even).
+        size_t bad = 0;
+        for (uint32_t l = 0; l < 32; ++l)
+            for (uint32_t k = 0; k < 4; ++k) {
+                uint16_t a = 0, b = 0;
+                std::memcpy(&a, reinterpret_cast<const uint8_t*>(init.data()) + kImgA + 8 * l + 2 * k, 2);
+                std::memcpy(&b, reinterpret_cast<const uint8_t*>(gpu.data()) + kImgB + 8 * l + 2 * k, 2);
+                const float af = static_cast<float>(std::bit_cast<_Float16>(a));
+                float got = 0, scale = 0;
+                std::memcpy(&got, &gpu[0x1000 / 4 + 4 * l + k], 4);
+                std::memcpy(&scale, &init[64 + l], 4);
+                const uint16_t want_b = std::bit_cast<uint16_t>(static_cast<_Float16>(af * scale));
+                const bool nan_a = af != af, nan_b = (want_b & 0x7c00) == 0x7c00 && (want_b & 0x3ff) != 0;
+                const bool ok = (nan_a ? got != got : std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(af)) &&
+                                (nan_b ? (b & 0x7c00) == 0x7c00 && (b & 0x3ff) != 0 : b == want_b);
+                if (!ok && bad++ < 8)
+                    std::printf("closed form lane %u channel %u: A 0x%04x -> %g (got %g), x %g -> 0x%04x (got 0x%04x)\n",
+                                l, k, a, af, got, scale, want_b, b);
+            }
+        closed_form = bad == 0;
+    }
     if (images3d) {
         // Independent of the interpreter (image3d.s): texel bytes of A moved to B and C.
         auto texel = [&](const std::vector<uint32_t>& m, uint32_t img, uint32_t x, uint32_t y, uint32_t z) {
@@ -881,7 +932,7 @@ int main(int argc, char** argv) {
     std::printf(
         "GPU wrote the buffer: %s; dwords differing from the interpreter: %zu; closed form: %s; "
         "validation messages: %u\n",
-        modified ? "yes" : "NO", differ, (image_kernel || va_mode || closed_lds || images3d || texture3d == "point") ? (closed_form ? "yes" : "NO") : "n/a",
+        modified ? "yes" : "NO", differ, (image_kernel || va_mode || closed_lds || images3d || image_f16 || texture3d == "point") ? (closed_form ? "yes" : "NO") : "n/a",
         g_messages);
     const bool pass = differ == 0 && modified && closed_form && g_messages == 0;
     std::printf("result %s\n", pass ? "PASS" : "FAIL");

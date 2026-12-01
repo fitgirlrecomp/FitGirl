@@ -580,6 +580,26 @@ TEST_CASE("rdna translate: image_load / image_store and ds_* read no sampler or 
     CHECK(user_sgpr_reads(*sample) == ((1u << 5) | 0xfu));
 }
 
+TEST_CASE("rdna translate: a write shields reads after it in its basic block (title PS a2f907d8)") {
+    using shader::rdna::user_sgpr_reads;
+    // a2f907d8: after a branch, s[8:15] is loaded from the table at s[8:9] and sampled in the same
+    // block: only s8 (and s9, the table's high half, here written first) is a user input.
+    auto same = program("s_mov_b32 s9, 0\ns_cbranch_scc1 1\ns_nop 0\n"
+                        "s_load_dwordx8 s[8:15], s[8:9], 0x80\ns_waitcnt lgkmcnt(0)\n"
+                        "image_sample_lz v[10:12], v[10:12], s[8:15], s[44:47] dmask:0x7 dim:SQ_RSRC_IMG_3D\n"
+                        "s_endpgm\n");
+    // Control: the read sits at a branch target, so a path skips the write: s15 is an input.
+    auto target = program("s_mov_b32 s9, 0\ns_cbranch_scc1 2\n" // over the 2-dword s_load
+                          "s_load_dwordx8 s[8:15], s[8:9], 0x80\n"
+                          "v_mov_b32 v1, s15\ns_endpgm\n");
+    if (!same || !target) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*same) == (1u << 8));
+    CHECK(user_sgpr_reads(*target) == ((1u << 8) | (1u << 15)));
+}
+
 TEST_CASE("rdna translate: an attribute read flat and interpolated uses a flat copy at 16 + n") {
     // The shape of the title's f39fabe063eda276 (boot s14): attr1.x interpolated, attr1.y flat.
     auto ps = program("s_mov_b32 m0, s12\n"
