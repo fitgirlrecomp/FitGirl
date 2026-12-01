@@ -80,6 +80,30 @@ static unsigned char unorm(float f) {
     if (f >= 1) return 255;
     return (unsigned char)(f * 255.0f + 0.5f);
 }
+/* sRGB encoding oracle (IEC 61966-2-1, as D3D12 / Vulkan SRGB attachments write): the 8-bit code
+ * whose decoded value is nearest to the linear value v. decode(o) = o/255/12.92 below 0.04045,
+ * else ((o/255 + 0.055) / 1.055)^2.4, with t^2.4 = t^2 * fifth_root(t^2) (Newton, no libm). */
+static float fifth_root_(float x) {
+    if (!(x > 0)) return 0;
+    float y = x < 1 ? 0.5f + 0.5f * x : x;
+    for (int k = 0; k < 60; ++k) { float y4 = y * y * y * y; y -= (y4 * y - x) / (5 * y4); }
+    return y;
+}
+static float srgb_decode_(unsigned o) {
+    const float c = (float)o / 255.0f;
+    if (c <= 0.04045f) return c / 12.92f;
+    const float t = (c + 0.055f) / 1.055f, t2 = t * t;
+    return t2 * fifth_root_(t2);
+}
+static unsigned char srgb_encode_(float v) {
+    unsigned best = 0;
+    float best_d = 1e9f;
+    for (unsigned o = 0; o < 256; ++o) {
+        float d = fabsf_(srgb_decode_(o) - v);
+        if (d < best_d) { best_d = d; best = o; }
+    }
+    return (unsigned char)best;
+}
 static int near_(unsigned got, unsigned want) {
     for (int c = 0; c < 4; ++c) {
         int g = (got >> (8 * c)) & 255, w = (want >> (8 * c)) & 255;
@@ -111,11 +135,13 @@ typedef struct {
     int base_vertex;
     unsigned vb_vertices;          /* vertices in the IA view (0: 3) */
     unsigned draw_count;           /* DrawInstanced vertex count (0: 3) */
+    unsigned long long target_handle; /* render into this RTV (0: rtv_handle / rtv2_handle) */
+    int no_draw;                   /* record the clear and state only */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
 static int run(const job* j, object* pso) {
-    const unsigned long long target = j->second_target ? rtv2_handle : rtv_handle;
+    const unsigned long long target = j->target_handle ? j->target_handle : j->second_target ? rtv2_handle : rtv_handle;
     object *al = 0, *l = 0;
     if (((alloc_create_fn)SLOT(dev, 9))(dev, 0, allocator_iid, (void**)&al) || !al) return 0;
     unsigned ld[4] = {0, 2, 1, 0};
@@ -143,7 +169,8 @@ static int run(const job* j, object* pso) {
             ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
         ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &sc);
     }
-    if (j->index_va) {
+    if (j->no_draw) {
+    } else if (j->index_va) {
         const unsigned long long iv[2] = {j->index_va, j->index_bytes | ((unsigned long long)j->index_format << 32)};
         ((void (*)(object*, const unsigned long long*))SLOT(l, 47))(l, iv);
         ((void (*)(object*, unsigned, unsigned, unsigned, int, unsigned))SLOT(l, 13))(l, j->index_count, 1, 0, j->base_vertex, 0);
@@ -823,6 +850,69 @@ void start(void) {
     Sleep(200);
     pass &= check("textured draw executes", run(&t, tex), 1);
     pass &= check("point sampling matches the oracle", texture_matches(probe, rt, ref, 0, 0, 0xffff0000), 1);
+    /* Texels behind a GPU page mapping whose pool pages are not consecutive (the title's video
+     * planes, boot c15/c16): a 2-page GPU range (committed pages of its own holding another
+     * pattern) mapped by queue slot 31 to pool pages 3 and 1. A 4x32 RGBA8 texture starts 256
+     * bytes before the page boundary (T# addresses are 256-byte units): rows 0-15 in the first
+     * page, rows 16-31 in the second. Point-sampled over the rectangle, each probe must show the
+     * pool pages' texel; control: not the GPU range's own pattern. */
+    {
+        unsigned char* gpool = (unsigned char*)VirtualAlloc(0, 4 * 65536, 0x3000, 4);
+        unsigned char* gva = (unsigned char*)VirtualAlloc(0, 2 * 65536, 0x3000, 4);
+        pass &= check("gathered texture memory", gpool && gva, 1);
+        if (gpool && gva) {
+#define GTEX(x, y) ((((x) * 60 + 10) & 255) | ((((y) * 8 + 3) & 255) << 8) | (((((x) + (y)) * 5) & 255) << 16) | (255u << 24))
+#define GOWN(x, y) ((((y) * 7 + 1) & 255) | (200u << 8) | ((((x) * 50) & 255) << 16) | (255u << 24))
+            unsigned* own = (unsigned*)(gva + 65536 - 256);
+            unsigned* tail = (unsigned*)(gpool + 3 * 65536 + 65536 - 256); /* rows 0-15 */
+            unsigned* head = (unsigned*)(gpool + 1 * 65536);               /* rows 16-31 */
+            for (unsigned y = 0; y < 32; ++y)
+                for (unsigned x = 0; x < 4; ++x) {
+                    own[4 * y + x] = GOWN(x, y);
+                    if (y < 16) tail[4 * y + x] = GTEX(x, y);
+                    else head[4 * (y - 16) + x] = GTEX(x, y);
+                }
+            unsigned pool_index = 0xffffffffu;
+            const int registered = ((int (*)(object*, unsigned long long, unsigned, void*))SLOT(dev, 74))(
+                                       dev, (unsigned long long)gpool, 4, &pool_index) == 0;
+            typedef struct { unsigned kind, pool_page, pages; } page_run;
+            typedef struct { unsigned long long va; unsigned runs, pad; const page_run* run; } page_mapping;
+            const page_run runs[2] = {{1, 3, 1}, {1, 1, 1}};
+            const page_mapping m = {(unsigned long long)gva, 2, 0, runs};
+            const int mapped = ((int (*)(object*, unsigned, const page_mapping*, unsigned long long, unsigned, unsigned))SLOT(queue, 31))(
+                                   queue, 1, &m, (unsigned long long)gpool, 4, 0) == 0;
+            pass &= check("pool registered (slot 74), two scattered pool pages mapped (slot 31)", registered && mapped, 1);
+            t_sharp(table + 8, (unsigned long long)(gva + 65536 - 256), 4, 32, SEL_RGBA);
+            pass &= check("textured draw over the mapping executes", run(&t, tex), 1);
+            const unsigned gp[8][2] = {{9, 9}, {23, 9}, {9, 23}, {23, 23}, {16, 15}, {12, 16}, {20, 12}, {13, 22}};
+            unsigned gxy[16], gpx[8];
+            for (int i = 0; i < 8; ++i) { gxy[2 * i] = gp[i][0]; gxy[2 * i + 1] = gp[i][1]; }
+            int gathered = probe(rt, gxy, 8, gpx) == 0, not_own = 1, both_pages = 0;
+            for (int i = 0; i < 8; ++i) {
+                const float u = ((float)gp[i][0] + 0.5f - 8) / 16, v = ((float)gp[i][1] + 0.5f - 8) / 16;
+                const unsigned x = (unsigned)(u * 4), y = (unsigned)(v * 32);
+                float c[4];
+                channels(GTEX(x, y), c, 0);
+                const unsigned want = shade(c);
+                channels(GOWN(x, y), c, 0);
+                const unsigned wrong = shade(c);
+#ifdef RDNA_CONTROL_WRONG_CB
+                if (i == 4) gathered = 0;
+#endif
+                if (!near_(gpx[i], want)) {
+                    put("gathered pixel "); put_int(i); put(" got "); put_int((long)gpx[i]); put(" want "); put_int((long)want); put("\n");
+                    gathered = 0;
+                }
+                not_own &= !near_(gpx[i], wrong);
+                both_pages |= y >= 16 ? 2 : 1;
+            }
+            pass &= check("texels gathered from the pool pages behind the mapping match the oracle", gathered && both_pages == 3, 1);
+            pass &= check("control: not the GPU range's own pages", not_own, 1);
+#undef GTEX
+#undef GOWN
+            t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        }
+    }
     t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_BGRA);
     pass &= check("textured draw with swizzle executes", run(&t, tex), 1);
     pass &= check("T# dst_sel BGRA swaps the channels", texture_matches(probe, rt, ref, 0, 1, 0xffff0000), 1);
@@ -1622,6 +1712,64 @@ void start(void) {
         pass &= check("unsupported blend factor: list executes", bp && run(&bj, bp), 1);
         probe(rt, a_xy, 8, px);
         pass &= check("unsupported blend factor: draw refused", near_(px[2], 0xff00ff00), 1);
+    }
+
+    /* Render target formats beyond RGBA8 UNORM (rt::view_format): an R8G8B8A8_UNORM_SRGB RTV (DXGI
+     * 29) over the R8G8B8A8_UNORM texture encodes on write, as D3D12 (the title's grading pass
+     * writes its intermediate so). Cleared through the UNORM view; inside the rectangle every
+     * colour channel must be the sRGB encoding of the shader's linear output, alpha unencoded.
+     * Negative control: the same pixels against the unencoded value must not match. */
+    {
+        const unsigned long long srgb_handle = rtv_handle + 384; /* heap slot 3 */
+        unsigned srgb_rtv[6] = {29, 4, 0, 0, 0, 0};
+        ((void (*)(object*, const void*, const void*, unsigned long long))SLOT(dev, 20))(dev, rt, srgb_rtv, srgb_handle);
+        /* The inputs of section 1 again (later sections changed vertices, table and CB); the
+         * state is put back afterwards for the sections that follow. */
+        vertex saved_vtx[3] = {vtx[0], vtx[1], vtx[2]};
+        float saved_cb[64];
+        unsigned saved_table[4] = {table[0], table[1], table[2], table[3]};
+        for (int k = 0; k < 64; ++k) saved_cb[k] = cb[k];
+        vtx[0] = v0; vtx[1] = v1; vtx[2] = v2;
+        for (int k = 0; k < 64; ++k) cb[k] = 0;
+        cb[8] = 0.2f; cb[9] = 0.4f; cb[10] = 0.6f; cb[11] = 1.0f;
+        table[0] = (unsigned)cb_va;
+        table[1] = (unsigned)(cb_va >> 32) | (16u << 16);
+        table[2] = 6;
+        table[3] = 0x0002403c;
+        job sj = {1, (unsigned long long)table, (unsigned long long)mem, 0, {0, 0, 0, 0}};
+        sj.target_handle = srgb_handle;
+        job clear = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+        clear.no_draw = 1;
+        pass &= check("SRGB RTV: clear (UNORM view) executes", run(&clear, fin), 1);
+        pass &= check("SRGB RTV: draw executes", run(&sj, fin), 1);
+        pass &= check("SRGB RTV: pixels readable", probe(rt, xy, 8, px) == 0, 1);
+        int good = 1, linear_matches = 1;
+        for (int i = 0; i < 8; ++i) {
+            const float fx = (float)pts[i][0] + 0.5f, fy = (float)pts[i][1] + 0.5f;
+            unsigned want, unencoded;
+            if (fx < 8 || fx > 24 || fy < 8 || fy > 24) {
+                want = unencoded = 0xffff0000;
+            } else {
+                const float b = (fx - 8) / 16, a = (fy - 8) / 16;
+                const float r = (1 - a) * 0.2f, g = (a - b) * 0.4f, bl = b * 0.6f;
+                want = (unsigned)srgb_encode_(r) | ((unsigned)srgb_encode_(g < 0 ? 0 : g) << 8) |
+                       ((unsigned)srgb_encode_(bl) << 16) | (255u << 24);
+                unencoded = (unsigned)unorm(r) | ((unsigned)unorm(g) << 8) | ((unsigned)unorm(bl) << 16) | (255u << 24);
+                if (near_(px[i], unencoded)) linear_matches &= 1; else linear_matches = 0;
+            }
+#ifdef RDNA_CONTROL_WRONG_CB
+            if (i == 4) want ^= 0x00404040;
+#endif
+            if (!near_(px[i], want)) {
+                put("srgb pixel mismatch at index "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
+                good = 0;
+            }
+        }
+        pass &= check("SRGB RTV: inside, the sRGB encoding of the shader output; outside, the clear", good, 1);
+        pass &= check("SRGB RTV: control: the unencoded values do not match", !linear_matches, 1);
+        for (int k = 0; k < 3; ++k) vtx[k] = saved_vtx[k];
+        for (int k = 0; k < 64; ++k) cb[k] = saved_cb[k];
+        for (int k = 0; k < 4; ++k) table[k] = saved_table[k];
     }
 
     /* Present through the console queue call (slot 32): count, entries of 0x48 bytes whose third

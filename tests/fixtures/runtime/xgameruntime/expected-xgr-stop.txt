@@ -48,6 +48,7 @@ u6 not a guest, adult observed=1 expected=1 ok
 u6 privilege granted (no account policy) observed=1 expected=1 ok
 s1 game-save provider served observed=1 expected=1 ok
 q1 absent service {0dd112ac-...}: REGDB_E_CLASSNOTREG, null out observed=1 expected=1 ok
+q2 feature query {8836fe87-...}: REGDB_E_CLASSNOTREG (feature unavailable), null out observed=1 expected=1 ok
 s2 a config id with a path separator is refused observed=1 expected=1 ok
 s2 a foreign user is refused observed=1 expected=1 ok
 s3 initialize: pending until the work port is dispatched observed=1 expected=1 ok
@@ -67,6 +68,20 @@ s5 async result: one blob with the data observed=1 expected=1 ok
 s5 async delete submit observed=1 expected=1 ok
 s5 delete applied after dispatch observed=1 expected=1 ok
 s5 no blob left observed=1 expected=1 ok
+s6 blob name with spaces written observed=1 expected=1 ok
+s6 it is enumerated and reads back observed=1 expected=1 ok
+s6 deleted again observed=1 expected=1 ok
+s7 escaped blob name written observed=1 expected=1 ok
+s7 enumerated and read back under its own name observed=1 expected=1 ok
+s7 deleted again observed=1 expected=1 ok
+s8 update for the negative controls observed=1 expected=1 ok
+s8 "../evil" refused (E_INVALIDARG) observed=1 expected=1 ok
+s8 "a\b" refused (E_INVALIDARG) observed=1 expected=1 ok
+s8 ".." refused (E_INVALIDARG) observed=1 expected=1 ok
+s8 empty name refused (E_INVALIDARG) observed=1 expected=1 ok
+s8 300-char name refused (E_INVALIDARG) observed=1 expected=1 ok
+s8 read of "../evil" refused (E_INVALIDARG) observed=1 expected=1 ok
+s8 the update still submits, nothing written observed=1 expected=1 ok
 u2 XUserAddResult on a block never begun: E_INVALIDARG observed=1 expected=1 ok
 p1 title id read from MicrosoftGame.Config observed=1 expected=1 ok
 p2 package identifier is the title id in hex observed=1 expected=1 ok

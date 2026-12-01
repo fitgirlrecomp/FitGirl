@@ -55,6 +55,29 @@ public:
         return true;
     }
 
+    // The longest prefix of [va, va + bytes) whose pages are mapped to consecutive CPU pages:
+    // its CPU address and length (at most `bytes`). False when the first page is not mapped.
+    // Walking a range run by run covers mappings whose pool pages are scattered (the title's
+    // video planes: 8 MiB over pages that are not consecutive in its pool).
+    bool run(uint64_t va, uint64_t bytes, uint64_t* cpu, uint64_t* run_bytes) const {
+        if (bytes == 0 || va > UINT64_MAX - bytes)
+            return false;
+        const uint64_t first = va >> kPageShift, last = (va + bytes - 1) >> kPageShift;
+        uint64_t base = 0;
+        if (!get(first, &base))
+            return false;
+        uint64_t p = first + 1;
+        for (; p <= last; ++p) {
+            uint64_t page = 0;
+            if (!get(p, &page) || page != base + (p - first))
+                break;
+        }
+        const uint64_t end = p > last ? va + bytes : p << kPageShift;
+        *cpu = (base << kPageShift) | (va & (kPageBytes - 1));
+        *run_bytes = end - va;
+        return true;
+    }
+
     uint32_t size() const { return used_; }
 
 private:

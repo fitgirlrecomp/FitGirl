@@ -196,7 +196,25 @@ static int prefix(ctx* c, int control) {
     ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)rb, (unsigned long long)(gva + 0x100), 16384, 0);
     const int unmapped = ((map_fn)c->q->vtable[31])(c->q, 1, &m_unmap, (unsigned long long)pool, 4, 0) == 0;
     ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)(rb + 8192), (unsigned long long)(gva + 0x8000), 16384, 0);
+    /* p9: a GPU page mapping over a range that also has committed CPU pages of its own, inside
+       an allocation an import covers (the title's video planes: zero-filled committed pages at
+       their GPU VAs, decoded frames in the pool pages behind the mapping). Slot 31 maps pool
+       page 1 at the middle 64 KiB of a committed 192 KiB block; a read of the first 64 KiB
+       (not mapped) imports the whole block; a read of the middle must then see pool page 1, not
+       the block's own pages. */
+    unsigned* blk = (unsigned*)VirtualAlloc(0, 3 * 65536, 0x3000, 4);
+    unsigned* rb2 = (unsigned*)VirtualAlloc(0, 65536, 0x3000, 4);
+    if (!blk || !rb2) return ok("p9 memory", 0);
+    for (unsigned i = 0; i < 3 * 65536 / 4; ++i) blk[i] = 0x55550000u + i;
+    for (unsigned i = 0; i < 65536 / 4; ++i) rb2[i] = 0x66666666u;
+    unsigned* mid = blk + 65536 / 4;
+    const page_run map1 = {1, 1, 1}, unmap1 = {2, 0, 1};
+    const page_mapping m_map2 = {(unsigned long long)mid, 1, 0, &map1}, m_unmap2 = {(unsigned long long)mid, 1, 0, &unmap1};
+    const int mapped2 = ((map_fn)c->q->vtable[31])(c->q, 1, &m_map2, (unsigned long long)pool, 4, 0) == 0;
+    ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)rb2, (unsigned long long)(blk + 64), 16384, 0);
+    ((copy_fn)c->l->vtable[62])(c->l, (unsigned long long)(rb2 + 8192), (unsigned long long)(mid + 64), 16384, 0);
     pass &= submit(c);
+    const int unmapped2 = 1; (void)m_unmap2; /* the block stays imported: the mapping is left in place */
     pass &= ok("p5 slot 71 wrote the value into an imported buffer", u1[200] == 0x5eed1234u);
     pass &= ok("p5 slot 71 wrote the value into title memory that is no resource", stray[3] == 0x5eed4321u);
     pass &= ok("p5 an uncommitted page was not written (and nothing broke)", reserved != 0);
@@ -221,6 +239,14 @@ static int prefix(ctx* c, int control) {
                registered && mapped && unmapped);
     pass &= ok("p8 slot 62 read a GPU-only mapping: the block holds the pool page behind it", through);
     pass &= ok("p8 after the unmap the read wrote nothing; the pool is unchanged", after_unmap && others);
+    int before_map = 1, behind_map = 1;
+    for (unsigned i = 0; i < 4096; ++i) {
+        before_map &= rb2[i] == 0x55550000u + 64 + i; /* the block's own first page */
+        behind_map &= rb2[8192 + i] == 0xB0000000u + (65536 + 256) / 4 + i; /* pool page 1 + 0x100 */
+    }
+    pass &= ok("p9 pool page mapped over committed CPU pages (queue slot 31)", mapped2 && unmapped2);
+    pass &= ok("p9 the unmapped part of the block reads the block's own pages", before_map);
+    pass &= ok("p9 the mapped part reads the pool page, not the import of the block's own pages", behind_map);
     int scan_ok = 1, totals_ok = 1, changed = 0;
     for (unsigned g = 0; g < GROUPS; ++g) {
         unsigned acc = 0;

@@ -15,6 +15,9 @@
 #include "vk_backend.hpp"
 
 extern "C" __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+extern "C" __declspec(dllimport) void* GetProcessHeap();
+extern "C" __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+extern "C" __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 
 namespace d3d {
 namespace {
@@ -31,11 +34,26 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
              reinterpret_cast<uint64_t>(lists));
     if (count == 0 || lists == nullptr)
         return;
-    VkCommandBufferSubmitInfo cbs[2 * kMaxLists]; // each list may need a prologue
-    Recording* ownership[kMaxLists];
     if (count > kMaxLists)
         rt::stub("d3d12_xs.dll", "ID3D12CommandQueue::ExecuteCommandLists(more than 256 lists)",
                  __builtin_return_address(0), count, 0, 0, 0);
+    // Runs on the title's submitting threads: up to 8 lists on the stack (about 0.6 KiB), more
+    // from the heap. The former 19 KiB of fixed arrays sat on every submit's stack.
+    constexpr uint32_t kInline = 8;
+    VkCommandBufferSubmitInfo cbs_inline[2 * kInline];
+    Recording* ownership_inline[kInline];
+    VkCommandBufferSubmitInfo* cbs = cbs_inline;
+    Recording** ownership = ownership_inline;
+    void* heap_block = nullptr;
+    if (count > kInline) {
+        heap_block = HeapAlloc(GetProcessHeap(), 0, count * (2 * sizeof(VkCommandBufferSubmitInfo) + sizeof(Recording*)));
+        if (heap_block == nullptr) {
+            Line().str("d3d12_xs.dll: ExecuteCommandLists: out of memory for the submit").kv("lists", count).emit();
+            return;
+        }
+        cbs = static_cast<VkCommandBufferSubmitInfo*>(heap_block);
+        ownership = reinterpret_cast<Recording**>(cbs + 2 * count);
+    }
     uint32_t total = 0;
     for (uint32_t i = 0; i < count; ++i) {
         CommandList* l = lists[i];
@@ -59,6 +77,8 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
     si.pCommandBufferInfos = cbs;
     stats::add(stats::kQueueSubmits);
     const VkResult r = submit_recordings(si, ownership, count);
+    if (heap_block != nullptr)
+        HeapFree(GetProcessHeap(), 0, heap_block);
     if (r != VK_SUCCESS)
         Line()
             .str("d3d12_xs.dll: ExecuteCommandLists vkQueueSubmit2")

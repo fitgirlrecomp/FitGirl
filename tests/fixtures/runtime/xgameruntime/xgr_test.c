@@ -20,7 +20,14 @@ typedef struct { const char* name; unsigned size; } gs_blob_info;
 typedef struct { const char* name; unsigned size; unsigned char* data; } gs_blob;
 static int g_blobs;
 static unsigned g_blob_size;
-static unsigned char on_blob(const gs_blob_info* info, void* ctx) { (void)ctx; ++g_blobs; g_blob_size = info->size; return 1; }
+static char g_blob_name[300];
+static unsigned char on_blob(const gs_blob_info* info, void* ctx) {
+    (void)ctx; ++g_blobs; g_blob_size = info->size;
+    unsigned i = 0;
+    for (; info->name[i] != 0 && i + 1 < sizeof g_blob_name; i++) g_blob_name[i] = info->name[i];
+    g_blob_name[i] = 0;
+    return 1;
+}
 
 typedef unsigned long long u64;
 typedef int (*init2_fn)(u64, u64, u64, const void*);
@@ -292,6 +299,12 @@ void start(void) {
                 void* none = (void*)1;
                 pass &= ok("q1 absent service {0dd112ac-...}: REGDB_E_CLASSNOTREG, null out",
                            query(absent, absent_iid, &none) == (int)0x80040154 && none == 0);
+                /* The title's feature query (boot t13-tiling, 297 s): provider == interface id. */
+                static const unsigned char feature[16] = {0x87, 0xfe, 0x36, 0x88, 0xb9, 0xed, 0xe3, 0x4f,
+                                                          0x8d, 0xad, 0x05, 0xf0, 0xd2, 0xcd, 0x5b, 0x40};
+                none = (void*)1;
+                pass &= ok("q2 feature query {8836fe87-...}: REGDB_E_CLASSNOTREG (feature unavailable), null out",
+                           query(feature, feature, &none) == (int)0x80040154 && none == 0);
             }
             if (gs) {
                 async_block sb = {uq, 0, 0, {0}};
@@ -387,6 +400,78 @@ void start(void) {
                     ((gs_close1_fn)gs->vtable[24])(gs, u);
                     g_blobs = 0;
                     pass &= ok("s5 no blob left", ((gs_enum_blobs_fn)gs->vtable[18])(gs, c, 0, on_blob) == 0 && g_blobs == 0);
+                    {
+                        /* s6: the title's blob name has spaces ("Save Game Header", written to its
+                           "Player" container after the legal terms, boot t9-terms). */
+                        static unsigned long long buf[16];
+                        const char* names[1] = {"Save Game Header"};
+                        unsigned count = 1;
+                        gs_blob* b = (gs_blob*)buf;
+                        pass &= ok("s6 blob name with spaces written",
+                                   ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 &&
+                                   ((gs_write_fn)gs->vtable[25])(gs, u, "Save Game Header", "hdr", 3) == 0 &&
+                                   ((gs_submit_fn)gs->vtable[27])(gs, u) == 0);
+                        ((gs_close1_fn)gs->vtable[24])(gs, u);
+                        g_blobs = 0;
+                        pass &= ok("s6 it is enumerated and reads back",
+                                   ((gs_blobs_fn)gs->vtable[19])(gs, c, "Save ", 0, on_blob) == 0 && g_blobs == 1 &&
+                                   g_blob_size == 3 && streq(g_blob_name, "Save Game Header") && ((gs_read_fn)gs->vtable[20])(gs, c, names, &count, sizeof buf, b) == 0 &&
+                                   b[0].size == 3 && b[0].data[0] == 'h' && streq(b[0].name, "Save Game Header"));
+                        pass &= ok("s6 deleted again",
+                                   ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 &&
+                                   ((gs_delete_fn)gs->vtable[26])(gs, u, "Save Game Header") == 0 &&
+                                   ((gs_submit_fn)gs->vtable[27])(gs, u) == 0);
+                        ((gs_close1_fn)gs->vtable[24])(gs, u);
+                    }
+                    {
+                        /* s7: a name with characters a file name cannot hold (':' '*' '%', a trailing
+                           dot) round-trips: blobs are stored under an escaped file name. */
+                        static unsigned long long buf[16];
+                        static const char odd[] = "slot:1 *auto* 100%.";
+                        const char* names[1] = {odd};
+                        unsigned count = 1;
+                        gs_blob* b = (gs_blob*)buf;
+                        pass &= ok("s7 escaped blob name written",
+                                   ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 &&
+                                   ((gs_write_fn)gs->vtable[25])(gs, u, odd, "odd", 3) == 0 &&
+                                   ((gs_submit_fn)gs->vtable[27])(gs, u) == 0);
+                        ((gs_close1_fn)gs->vtable[24])(gs, u);
+                        g_blobs = 0;
+                        g_blob_name[0] = 0;
+                        pass &= ok("s7 enumerated and read back under its own name",
+                                   ((gs_enum_blobs_fn)gs->vtable[18])(gs, c, 0, on_blob) == 0 && g_blobs == 1 &&
+                                   streq(g_blob_name, odd) &&
+                                   ((gs_read_fn)gs->vtable[20])(gs, c, names, &count, sizeof buf, b) == 0 &&
+                                   b[0].size == 3 && b[0].data[0] == 'o' && streq(b[0].name, odd));
+                        pass &= ok("s7 deleted again",
+                                   ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 &&
+                                   ((gs_delete_fn)gs->vtable[26])(gs, u, odd) == 0 &&
+                                   ((gs_submit_fn)gs->vtable[27])(gs, u) == 0);
+                        ((gs_close1_fn)gs->vtable[24])(gs, u);
+                    }
+                    {
+                        /* s8: invalid blob names are E_INVALIDARG (not a stop): path traversal, a
+                           separator, "..", empty, over-long; the update stays usable and empty. */
+                        static char longname[301];
+                        for (int i = 0; i < 300; i++) longname[i] = 'a';
+                        const char* bad_read[1] = {"../evil"};
+                        unsigned count = 1;
+                        static unsigned long long buf[16];
+                        const int inval = (int)0x80070057;
+                        pass &= ok("s8 update for the negative controls", ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0);
+                        pass &= ok("s8 \"../evil\" refused (E_INVALIDARG)", ((gs_write_fn)gs->vtable[25])(gs, u, "../evil", "x", 1) == inval);
+                        pass &= ok("s8 \"a\\b\" refused (E_INVALIDARG)", ((gs_write_fn)gs->vtable[25])(gs, u, "a\\b", "x", 1) == inval);
+                        pass &= ok("s8 \"..\" refused (E_INVALIDARG)", ((gs_delete_fn)gs->vtable[26])(gs, u, "..") == inval);
+                        pass &= ok("s8 empty name refused (E_INVALIDARG)", ((gs_write_fn)gs->vtable[25])(gs, u, "", "x", 1) == inval);
+                        pass &= ok("s8 300-char name refused (E_INVALIDARG)", ((gs_write_fn)gs->vtable[25])(gs, u, longname, "x", 1) == inval);
+                        pass &= ok("s8 read of \"../evil\" refused (E_INVALIDARG)",
+                                   ((gs_read_fn)gs->vtable[20])(gs, c, bad_read, &count, sizeof buf, (gs_blob*)buf) == inval);
+                        g_blobs = 0;
+                        pass &= ok("s8 the update still submits, nothing written",
+                                   ((gs_submit_fn)gs->vtable[27])(gs, u) == 0 &&
+                                   ((gs_enum_blobs_fn)gs->vtable[18])(gs, c, 0, on_blob) == 0 && g_blobs == 0);
+                        ((gs_close1_fn)gs->vtable[24])(gs, u);
+                    }
                     ((gs_close1_fn)gs->vtable[17])(gs, c);
                     ((gs_close_fn)gs->vtable[6])(gs, save);
                 }

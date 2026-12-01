@@ -32,6 +32,8 @@ struct Gpu {
     VkSampler sampler;
     VkDescriptorPool pool;
     VkCommandPool commands;
+    VkBuffer buffer; // image_kind: the staging buffer of gathered texels (texture_image)
+    VkDeviceMemory staging_memory; // its memory
     XrgPipelineDesc desc;
     XrgImageDesc image_desc;
     bool borrowed; // image: the VkImage and its memory belong to `root` (a title resource)
@@ -62,6 +64,10 @@ uint32_t release(Gpu* p) {
             b.destroy_image_view(b.device, p->view, nullptr);
         if (p->image && !p->borrowed)
             b.destroy_image(b.device, p->image, nullptr);
+        if (p->buffer)
+            b.destroy_buffer(b.device, p->buffer, nullptr);
+        if (p->staging_memory)
+            b.free_memory(b.device, p->staging_memory, nullptr);
         if (p->memory && !p->borrowed)
             b.free_memory(b.device, p->memory, nullptr);
         if (p->root) {
@@ -1240,6 +1246,51 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         rt::TextureShape shape{};
         if (!t.null_texture && (t.view.levels > 16 || !guest_texture_shape(t.view, &shape)))
             return nullptr;
+        // Gathered texels (rdna_draw.cpp gather_texels): the pieces are copied, in order, into a
+        // staging buffer the image object owns; the image copy then reads that buffer from 0.
+        // The staging memory is a separate allocation: it is freed with the image object, after
+        // the recording retires (the image's own memory, when it has one, stays in `memory`).
+        VkBuffer source = reinterpret_cast<VkBuffer>(t.buffer);
+        uint64_t base = t.offset;
+        VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+        if (t.gather_count != 0) {
+            VkBufferCreateInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bi.size = t.gather_bytes;
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (b.create_buffer(b.device, &bi, nullptr, &image->buffer) != VK_SUCCESS) {
+                image->buffer = VK_NULL_HANDLE;
+                return nullptr; // held by the recording: released with it
+            }
+            VkMemoryRequirements req{};
+            b.buffer_memory_requirements(b.device, image->buffer, &req);
+            VkMemoryAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = memory_type(req.memoryTypeBits);
+            if (ai.memoryTypeIndex == ~0u || b.allocate_memory(b.device, &ai, nullptr, &staging_memory) != VK_SUCCESS)
+                return nullptr;
+            if (b.bind_buffer_memory(b.device, image->buffer, staging_memory, 0) != VK_SUCCESS) {
+                b.free_memory(b.device, staging_memory, nullptr);
+                return nullptr;
+            }
+            image->staging_memory = staging_memory;
+            uint64_t dst = 0;
+            for (uint32_t k = 0; k < t.gather_count; ++k) {
+                const VkBufferCopy piece{t.gather[k].offset, dst, t.gather[k].bytes};
+                b.cmd_copy_buffer(cb, reinterpret_cast<VkBuffer>(t.gather[k].buffer), image->buffer, 1, &piece);
+                dst += t.gather[k].bytes;
+            }
+            VkMemoryBarrier gb{};
+            gb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            gb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            gb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &gb,
+                                   0, nullptr, 0, nullptr);
+            source = image->buffer;
+            base = 0;
+        }
         constexpr uint32_t kBatch = 64;
         VkBufferImageCopy copies[kBatch]{};
         uint32_t n = 0;
@@ -1249,14 +1300,13 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
                 if (!rt::subresource_layout(shape, layer * t.view.levels + level, &at))
                     return nullptr;
                 const uint32_t w = t.view.width >> level, h = t.view.height >> level;
-                copies[n].bufferOffset = t.offset + at.offset;
+                copies[n].bufferOffset = base + at.offset;
                 copies[n].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
                 // A 3D level's slices follow one another in the layout (at.depth of them).
                 copies[n].imageExtent = {w ? w : 1, h ? h : 1, volume ? at.depth : 1};
                 if (++n == kBatch || (layer + 1 == t.view.layers && level + 1 == t.view.levels)) {
-                    b.cmd_copy_buffer_to_image(cb, reinterpret_cast<VkBuffer>(t.buffer),
-                                               image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                               n, copies);
+                    b.cmd_copy_buffer_to_image(cb, source, image->image,
+                                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, copies);
                     n = 0;
                 }
             }

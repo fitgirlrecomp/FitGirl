@@ -231,6 +231,84 @@ bool valid_container_name(const char* n) {
     return len != 0 && !(len <= 2 && n[0] == '.'); // not "." or ".."
 }
 
+// Blob names are kept as the title gives them (it writes "Save Game Header", exe .rdata
+// 0x14677e1da, into its "Player" container once the legal terms are confirmed, boot t9-terms).
+// Refused with E_INVALIDARG (never a stop): empty, longer than kMaxBlobName, a control
+// character, a path separator, "." or "..".
+constexpr uint32_t kMaxBlobName = 255;
+// Longest host file name of a blob: the temporary "<name>%tmp" still fits a 255-char component.
+constexpr uint32_t kMaxBlobFile = 251;
+
+bool valid_blob_name(const char* n) {
+    uint32_t len = 0;
+    for (; n[len] != 0; ++len) {
+        const auto c = static_cast<unsigned char>(n[len]);
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || len >= kMaxBlobName)
+            return false;
+    }
+    return len != 0 && !(n[0] == '.' && (len == 1 || (len == 2 && n[1] == '.')));
+}
+
+// A blob is the file whose name is the blob name with every byte outside letters, digits,
+// . _ - and space, every '%', and a leading or trailing space or dot (Windows drops those from
+// file names) written as %XX (upper-case hex). The mapping is reversible and leaves names of
+// that set unchanged ("Save Game Header" stays the file "Save Game Header"). False when the file
+// name would exceed kMaxBlobFile.
+bool blob_file_name(const char* n, char* out) {
+    uint32_t len = 0, at = 0;
+    while (n[len] != 0)
+        ++len;
+    for (uint32_t i = 0; i < len; ++i) {
+        const auto c = static_cast<unsigned char>(n[i]);
+        const bool edge = (i == 0 || i + 1 == len) && (c == ' ' || c == '.');
+        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                           c == '.' || c == '_' || c == '-' || c == ' ';
+        if (at + (plain && !edge ? 1 : 3) > kMaxBlobFile)
+            return false;
+        if (plain && !edge) {
+            out[at++] = static_cast<char>(c);
+        } else {
+            out[at++] = '%';
+            out[at++] = "0123456789ABCDEF"[c >> 4];
+            out[at++] = "0123456789ABCDEF"[c & 15];
+        }
+    }
+    out[at] = 0;
+    return true;
+}
+
+// The blob name of file name `f`; false when `f` is not the file name of a valid blob name (a
+// temporary "%tmp" file, a non-canonical escape, a file put there by something else).
+bool blob_name_of_file(const char* f, char* out) {
+    uint32_t at = 0;
+    const auto hex = [](char c) {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    };
+    for (uint32_t i = 0; f[i] != 0; ++i) {
+        if (at >= kMaxBlobName)
+            return false;
+        if (f[i] != '%') {
+            out[at++] = f[i];
+            continue;
+        }
+        const int hi = hex(f[i + 1]), lo = hi < 0 ? -1 : hex(f[i + 2]);
+        if (lo < 0)
+            return false;
+        out[at++] = static_cast<char>(hi * 16 + lo);
+        i += 2;
+    }
+    out[at] = 0;
+    char again[kMaxBlobFile + 1];
+    if (!valid_blob_name(out) || !blob_file_name(out, again))
+        return false;
+    for (uint32_t i = 0;; ++i) {
+        if (again[i] != f[i])
+            return false;
+        if (f[i] == 0)
+            return true;
+    }
+}
+
 // FILETIME (100 ns since 1601) to time_t.
 int64_t to_time_t(uint32_t low, uint32_t high) {
     const uint64_t ft = (uint64_t{high} << 32) | low;
@@ -295,9 +373,10 @@ HRESULT get_container_info(const Object* self, const SaveProvider* p, const char
 // Slot order from the public XGameSave.h function order (VIctory's table agrees; studied for the
 // order only). Storage: a container is the folder <provider>\<name>\, created when its first update
 // is submitted (as the console creates it on submit); a blob is a file in it. A submitted update
-// writes each blob to <name>.tmp and moves it over the blob, then deletes the deleted blobs: one
-// blob is replaced atomically, the update as a whole is not (LIMITATION). Blob and container names
-// outside letters, digits and . _ - stop with a diagnostic (the console's mapping is unknown).
+// writes each blob to <file>%tmp and moves it over the blob, then deletes the deleted blobs: one
+// blob is replaced atomically, the update as a whole is not (LIMITATION). Blob names map to file
+// names reversibly (blob_file_name); container names outside letters, digits and . _ - stop with
+// a diagnostic (the console's mapping is unknown).
 
 constexpr uint32_t kContainerMagic = 0x4e544347; // "GCTN"
 constexpr uint32_t kUpdateMagic = 0x44505547;    // "GUPD"
@@ -344,7 +423,7 @@ bool valid_update(const SaveUpdate* u) {
     return u != nullptr && u->magic == kUpdateMagic;
 }
 
-// ASCII name from a UTF-16 file name; false when it is not plain ASCII of the safe set.
+// ASCII name from a UTF-16 file name; false when it is not plain ASCII of the container set.
 bool narrow_name(const wchar_t* w, char* out, uint32_t cap) {
     uint32_t i = 0;
     for (; w[i] != 0; ++i) {
@@ -354,6 +433,19 @@ bool narrow_name(const wchar_t* w, char* out, uint32_t cap) {
     }
     out[i] = 0;
     return valid_container_name(out);
+}
+
+// Blob name from a UTF-16 file name of a container folder; false when it is not one of ours.
+bool blob_name_of_wide(const wchar_t* w, char* out) {
+    char f[kMaxBlobFile + 1];
+    uint32_t i = 0;
+    for (; w[i] != 0; ++i) {
+        if (i >= kMaxBlobFile || w[i] > 0x7e)
+            return false;
+        f[i] = static_cast<char>(w[i]);
+    }
+    f[i] = 0;
+    return blob_name_of_file(f, out);
 }
 
 bool starts_with(const char* s, const char* prefix) {
@@ -521,15 +613,10 @@ HRESULT enumerate_blobs(const SaveContainer* c, const char* prefix, void* contex
     uint32_t reported = 0;
     if (find != reinterpret_cast<void*>(-1)) {
         do {
-            char name[256];
-            if ((fd.attributes & 0x10) != 0 || !narrow_name(fd.name, name, sizeof name))
+            char name[kMaxBlobName + 1];
+            // An interrupted write ("<file>%tmp") is not a blob file name: skipped.
+            if ((fd.attributes & 0x10) != 0 || !blob_name_of_wide(fd.name, name))
                 continue;
-            uint32_t n = 0;
-            while (name[n] != 0)
-                ++n;
-            if (n > 4 && name[n - 4] == '.' && name[n - 3] == 't' && name[n - 2] == 'm' &&
-                name[n - 1] == 'p')
-                continue; // an interrupted write
             if (!starts_with(name, prefix))
                 continue;
             BlobInfo info{name, fd.size_low};
@@ -566,7 +653,8 @@ HRESULT enumerate_blob_info_by_name(const Object* self, const SaveContainer* c, 
 // Opens blob `name` of `c` for reading; its size in *size. Null when it does not exist.
 void* open_blob(const SaveContainer* c, const char* name, uint32_t* size) {
     wchar_t path[kPath] = {};
-    if (!path_of(c->path, name, nullptr, path))
+    char file[kMaxBlobFile + 1];
+    if (!blob_file_name(name, file) || !path_of(c->path, file, nullptr, path))
         return nullptr;
     FindData fd{};
     void* find = FindFirstFileW(path, &fd);
@@ -591,7 +679,7 @@ HRESULT read_blobs(const SaveContainer* c, const char* const* names, uint32_t co
         return kInvalidArg;
     size_t at = sizeof(Blob) * count;
     for (uint32_t i = 0; i < count; ++i) {
-        if (names[i] == nullptr || !valid_container_name(names[i]))
+        if (names[i] == nullptr || !valid_blob_name(names[i]))
             return kInvalidArg;
         uint32_t bytes = 0;
         void* h = open_blob(c, names[i], &bytes);
@@ -781,17 +869,22 @@ HRESULT add_op(SaveUpdate* u, const char* name, const uint8_t* data, size_t size
                void* caller) {
     if (!valid_update(u) || name == nullptr || (!remove && data == nullptr && size != 0))
         return kInvalidArg;
-    if (!valid_container_name(name))
-        rt::stub("xgameruntime.dll", "XGameSave blob name outside the safe set", caller,
-                 reinterpret_cast<uint64_t>(name), 0, 0, 0);
+    char file[kMaxBlobFile + 1];
+    if (!valid_blob_name(name) || !blob_file_name(name, file)) {
+        Line().str("xgameruntime: game-save blob name refused (E_INVALIDARG): empty, too long, ")
+            .str("a control character, a path separator, \".\" or \"..\"")
+            .kv("name", reinterpret_cast<uint64_t>(name)).kv("caller", reinterpret_cast<uint64_t>(caller))
+            .emit();
+        return kInvalidArg;
+    }
     if (u->count == kMaxOps || size > 0xffffffffu) {
         u->overflow = true;
         return kOutOfMemory;
     }
     UpdateOp& op = u->ops[u->count];
-    for (uint32_t i = 0; i < 256; ++i) {
-        op.name[i] = name[i];
-        if (name[i] == 0)
+    for (uint32_t i = 0; i <= kMaxBlobFile; ++i) { // the op keeps the blob's file name
+        op.name[i] = file[i];
+        if (file[i] == 0)
             break;
     }
     op.size = remove ? 0 : size;
@@ -842,7 +935,7 @@ HRESULT apply_update(SaveUpdate* u) {
     for (uint32_t i = 0; i < u->count; ++i) {
         const UpdateOp& op = u->ops[i];
         wchar_t path[kPath] = {}, tmp[kPath] = {};
-        if (!path_of(c->path, op.name, nullptr, path) || !path_of(c->path, op.name, ".tmp", tmp))
+        if (!path_of(c->path, op.name, nullptr, path) || !path_of(c->path, op.name, "%tmp", tmp))
             return kInvalidArg;
         if (op.data == nullptr) {
             if (!DeleteFileW(path) && GetLastError() != 2 /* ERROR_FILE_NOT_FOUND */)
