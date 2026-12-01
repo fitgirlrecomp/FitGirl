@@ -126,6 +126,7 @@ struct TextureView {
     uint32_t swizzle[4];
     uint32_t levels;
     uint32_t layers, arrayed; // xshader ABI 9
+    uint32_t depth, view_type; // xshader ABI 13 (describe_texture_view only): 3D slices; VkImageViewType
 };
 struct SamplerState {
     uint32_t mag_filter, min_filter, mipmap_mode;
@@ -199,6 +200,9 @@ inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) 
 }
 // The translator's decoders; false with the refused field in `message`.
 bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
+// The ABI 13 description (xsh_describe_texture_sized): also 3D T#s (depth, view_type 2). The ABI 12
+// describe_texture above keeps refusing 3D T#s and leaves depth / view_type unwritten.
+bool describe_texture_view(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
 bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes);
 // One RDNA2 draw (graphics.cpp): see the section comment there. `cache` is the caller's two
 // pipeline slots (non-rect, rect list).
@@ -262,6 +266,9 @@ struct FinalStages {
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
     uint32_t vs_user_reads, ps_user_reads; // user SGPRs each stage reads before writing (mask)
     const TextureRef* ps_texture_refs; // ps_textures entries
+    // MIMG dim of the instructions sampling each pair (xsh_rdna_texture.dim): 1 2D, 2 3D, 5 2D
+    // array (TextureRef.arrayed is dim 5). A 3D pair needs a VK_IMAGE_VIEW_TYPE_3D binding.
+    const uint32_t* ps_texture_dims;
     const ExprNode* ps_nodes;
     uint32_t ps_node_count;
     BlendState blend;
@@ -502,6 +509,29 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
 // pipeline objects; false for anything else (pipeline.cpp).
 bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);
 uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k); // diagnostics; 0: not ISA
+// Helios (compute): an ISA compute pipeline (slot 67) made runnable at Dispatch
+// (D3D12XS_RDNA_COMPUTE=1, commandlist.cpp). One entry of the table the stage reads through its
+// table-pointer user SGPR, from its metadata blob (pipeline.cpp parse_table_records): kind 0x300
+// SRV, 0x302 CBV, 0x303 UAV; dword offset in the table; descriptor dwords (8 T#, 4 V#); the root
+// parameter whose descriptor table it is in, and the user SGPR that receives that table's address.
+struct IsaTableRecord {
+    uint32_t kind, offset, dwords, param, sgpr;
+};
+constexpr uint32_t kIsaMaxTableRecords = 32;
+constexpr uint32_t kIsaComputePushBytes = 128; // user SGPRs s0..s31, push words 0..31
+struct IsaCompute {
+    VkPipeline pipeline;
+    VkPipelineLayout layout; // push constants only (kIsaComputePushBytes)
+    uint32_t user_sgprs;      // RSRC2.USER_SGPR
+    uint32_t user_sgpr_reads; // s0..s31 the program reads before writing them
+    uint64_t code_hash;
+    uint32_t record_count;
+    IsaTableRecord records[kIsaMaxTableRecords];
+};
+// Translates the stage and builds its VkPipeline on first use (kept in the pipeline). False with
+// `refusal` (a string literal) and the translator's `message` when the stage cannot run.
+bool isa_compute_prepare(const void* pso, IsaCompute* out, const char** refusal, char* message,
+                         uint32_t message_bytes);
 
 // Console device slots 67 (compute) and 57 (graphics) (pipeline.cpp).
 HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void* caller,

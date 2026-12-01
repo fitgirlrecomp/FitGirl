@@ -1,9 +1,9 @@
-// RDNA2 (wave32) -> SPIR-V translator, compute stage: the second stage of the RDNA2 frontend.
+// RDNA2 (wave32 / wave64) -> SPIR-V translator: the second stage of the RDNA2 frontend.
 //
 // Model (faithful by construction, optimisation later):
 //  - one invocation per lane, one subgroup per wave: requires subgroup size 32 with full
-//    subgroups (NVIDIA: always; elsewhere VK_EXT_subgroup_size_control) and a workgroup size that
-//    is a multiple of 32;
+//    subgroups (NVIDIA: always; elsewhere VK_EXT_subgroup_size_control); wave64 runs two logical
+//    lanes per invocation (ComputeOptions::wave_size);
 //  - every register used is a Function variable (SGPRs, VCC, M0, EXEC, SCC, VGPRs); scalar
 //    registers hold the same value in every invocation of a subgroup;
 //  - RDNA2 branches are scalar (uniform), so control flow is a dispatcher loop over the program
@@ -12,9 +12,16 @@
 //  - EXEC is per-lane predication: VGPR writes select the old value for inactive lanes, memory
 //    accesses sit in a structured if on the lane's EXEC bit;
 //  - memory: 64-bit addresses used as PhysicalStorageBuffer pointers (identity: device
-//    addresses; guest-VA translation through the d3d12_xs VA table is a later option).
-// Initial state: s[0 .. user_sgprs) from push constants (32-bit words), the workgroup id in the
-// SGPRs named by tgid_sgpr (if >= 0), v0 = local invocation index, EXEC = all lanes, others 0.
+//    addresses; guest-VA translation through the d3d12_xs VA table is a later option);
+//  - compute LDS: a Workgroup array of lds_bytes / 4 dwords; every ds_* instruction is followed
+//    by a subgroup barrier (lanes of one wave see each other's LDS accesses in order, as on the
+//    hardware); s_barrier is a workgroup control barrier. HYPOTHESIS (checked by GPU tests, not by
+//    the specification): the barrier sits in the dispatcher loop, which is uniform per subgroup
+//    but not per workgroup; correct when every wave executes the same number of s_barrier, which
+//    RDNA2 programs need anyway.
+// Initial state (compute): s[0 .. user_sgprs) from push constants (32-bit words), the workgroup
+// id in the SGPRs named by tgid_sgpr (if >= 0), the thread-group word in tg_size_sgpr, v0..v2 the
+// local thread ids, EXEC = the lanes of threads that exist, others 0.
 // Instructions outside the supported subset fail translation with their name.
 #pragma once
 
@@ -43,16 +50,29 @@ struct ComputeOptions {
     uint16_t bary_i = 0, bary_j = 1;     // fragment: VGPRs of the center barycentrics (I, J)
     uint32_t user_sgprs = 0;             // push constant words copied to s0..
     int tgid_sgpr[3] = {-1, -1, -1};     // SGPR receiving WorkgroupId.x/y/z
-    uint32_t local_size[3] = {32, 1, 1}; // threads: a multiple of the wave size
+    // compute: SGPR receiving the thread-group information word (RSRC2.TG_SIZE_EN): bits 5:0 the
+    // number of waves in the workgroup, bits 11:6 this wave's index in it (-1: not enabled).
+    int tg_size_sgpr = -1;
+    // compute: LDS bytes of the workgroup (RSRC2.LDS_SIZE * 512); ds_* outside it read 0 and
+    // drop writes. 0: the program must not use LDS.
+    uint32_t lds_bytes = 0;
+    // threads (at most 1024); the last wave is partial when this is not a multiple of the wave
+    // size (its missing lanes start with EXEC clear).
+    uint32_t local_size[3] = {32, 1, 1};
     uint32_t local_id_vgprs = 1; // v0 = x, v1 = y, v2 = z (COMPUTE_PGM_RSRC2.TIDIG_COMP_CNT + 1)
     // 32, or 64: two logical lanes per invocation (lane l and l + 32 of a wave in invocation l of
-    // one 32-wide subgroup; every VGPR exists per half, EXEC/VCC are SGPR pairs). The Vulkan
-    // workgroup then has half the threads.
+    // one 32-wide subgroup; every VGPR exists per half, EXEC/VCC are SGPR pairs). Compute: the
+    // Vulkan workgroup has 32 invocations per wave (ceil(threads / wave_size) waves).
     uint32_t wave_size = 32;
     // vertex: EXP PARAMn with bit n set also writes output location 16 + n (the flat copy a pixel
     // shader reads when it reads attribute n both flat and interpolated: flat_copies below).
     uint32_t param_copies = 0;
 };
+
+// LDS a compute program may use: RDNA2's 64 KiB per workgroup exceeds what many Vulkan devices
+// offer (maxComputeSharedMemorySize: 48 KiB on the RTX 4060); the title's programs use at most
+// 32 KiB (census of its compute pipelines). The runtime checks the device limit.
+constexpr uint32_t kMaxLdsBytes = 65536;
 
 std::expected<std::vector<uint32_t>, std::string> translate_compute(std::span<const Inst> program,
                                                                     const ComputeOptions& options);
