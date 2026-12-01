@@ -1228,6 +1228,36 @@ void list_copy_texture_region_x(CommandList* l, const CopyLocation* dst, uint32_
         .emit();
 }
 
+// Console slot 86: CopyResource(dst, src, flags), HYPOTHESIS from the call shape (boot a2,
+// 458 s, 75 s after the legal terms): the title's copy dispatcher (exe+0x1404f4b3b) chooses
+// between slot 15 (CopyBufferRegion), slot 85 (CopyTextureRegion with two copy locations) and
+// this call with two resource objects and a trailing 0 (the same console flags argument as slot
+// 85). Buffers are copied whole through CopyBufferRegion (the smaller width); textures have no
+// copy path yet: logged and NOT recorded, like slot 85. The stub it replaces ended the boot.
+void list_copy_resource_x(CommandList* l, void* dst, void* src, uint32_t flags) {
+    ResourceDesc dd{}, sd{};
+    uint64_t da = 0, sa = 0;
+    const bool known = resource_info(dst, &da, &dd) && resource_info(src, &sa, &sd);
+    if (known && dd.dimension == 1 && sd.dimension == 1 && flags == 0) {
+        list_copy_buffer_region(l, dst, 0, src, 0, dd.width < sd.width ? dd.width : sd.width);
+        return;
+    }
+    static constinit uint64_t calls = 0;
+    if (!rt::should_log(rt::bump(&calls), 16))
+        return;
+    Line line;
+    line.str("d3d12_xs.dll: console CopyResource (slot 86)");
+    if (known)
+        line.kv("dst_dim", dd.dimension).kv("dst_format", dd.format).kv("dst_width", dd.width)
+            .kv("dst_height", dd.height).kv("dst_address", da)
+            .kv("src_dim", sd.dimension).kv("src_format", sd.format).kv("src_width", sd.width)
+            .kv("src_height", sd.height).kv("src_address", sa);
+    else
+        line.str(" unknown resource");
+    line.kv("flags", flags).kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+        .str(" NOT RECORDED: no texture copy path").emit();
+}
+
 // 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
 void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
     static constinit uint64_t calls = 0;
@@ -1265,6 +1295,7 @@ void list_setup() {
     g_vt_list[80] = reinterpret_cast<void*>(&list_dispatch_x);
     g_vt_list[61] = reinterpret_cast<void*>(&list_execute_indirect);
     g_vt_list[85] = reinterpret_cast<void*>(&list_copy_texture_region_x);
+    g_vt_list[86] = reinterpret_cast<void*>(&list_copy_resource_x);
     g_vt_list[101] = reinterpret_cast<void*>(&list_toggle_101);
     g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);

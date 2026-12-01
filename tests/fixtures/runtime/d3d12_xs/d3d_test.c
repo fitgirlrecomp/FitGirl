@@ -133,6 +133,13 @@ void start(void) {
                 ((ctr_fn)l->vtable[85])(l, dst_loc, 0, 0, 0, src_loc, 0, 0);
                 pass &= ok("v14 CopyTextureRegion (slot 85) returns", 1);
             }
+            /* Slot 86, the title's CopyResource form (exe+0x1404f4b4c, boot a2): (dst, src, 0); with
+             * unknown resources it is logged, not recorded; it must return (a stub ended the process). */
+            {
+                typedef void (*cr_fn)(object*, void*, void*, unsigned);
+                ((cr_fn)l->vtable[86])(l, 0, 0, 0);
+                pass &= ok("v14 CopyResource (slot 86) returns", 1);
+            }
             /* Slot 101 (2, 1) / (2, 0), the title's toggle around batches of 3+ clears: ignored. */
             ((toggle_fn)l->vtable[101])(l, 2, 1);
             ((toggle_fn)l->vtable[101])(l, 2, 0);
