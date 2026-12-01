@@ -5,7 +5,28 @@ Own build (`build/debug`), boot prefixes and logs under `out/` (untracked). Boot
 (fresh WINEPREFIX per run, prefix and game copy deleted after the run, GPU held only around the
 title run through `/home/raineri/fitgirl-work/bin/gpu-run`).
 
-## Latest (2026-12-01 01:15Z): LEGAL NOTICES reached (2/2 driven boots); it offers no CONTINUE
+## Latest (2026-12-01 01:40Z): past LEGAL NOTICES and the legal terms; next stop was a save name
+
+The route (driver, by frame hash): A at the account picker; A on NAVIGATION EXPERIENCE, UI TEXT
+SIZE, SUBTITLES, BRIGHTNESS, FINISH SETUP? (CONTINUE); on LEGAL NOTICES DOWN x3 + A = NEXT (the
+bold "N t" item; the screen shows only BACK until NEXT is highlighted, then SELECT); on ROCKSTAR
+GAMES LEGAL TERMS & POLICIES A, DOWN, A, DOWN, A (privacy policy, terms of service, CONFIRM; an
+offline local test boot, no account, no network).
+
+| Boot | Result |
+|---|---|
+| t7-zero | XCRDAPI_TEST_BLOCK_CODEC=zero: no refused read at all, LEGAL NOTICES pixel-identical, still no way forward with A: the refused BCPack reads are not why it waits |
+| t8-next | NEXT on LEGAL NOTICES -> ROCKSTAR GAMES LEGAL TERMS & POLICIES at 239 s (milestone legal_terms, e0a2ca4) |
+| t9-terms | CONFIRM -> the title creates save container "Player" and writes blob "Save Game Header": stub, our blob-name rule had no spaces (fixed d85724d) |
+| t10-save | running |
+
+- An earlier run (boot2-20261130T103348Z-s16-readahead) had found NEXT the same way (DOWN DOWN A,
+  DOWN A) and went black after it: the coordination notes (GTA6/derived/COORDENACAO-graficos-
+  progressao.md) also say the missing glyphs come from refused draws (Vulkan's area).
+- d3d12_xs refuses one compute dispatch (ISA 0x311b9e5fc666d0b5, 5x5x33) every frame from 13.8 s
+  on (Helios/Vulkan area); not tied to the legal screens.
+
+## LEGAL NOTICES findings (2026-12-01 01:15Z)
 
 Combination main + nexus 8adb9e7 + vulkan 49dd195 (slot 62) + helios bae3491, scratch DLL set
 out/dllsets/*-int-s62; the driver presses A on each first-run setup screen by frame hash.
