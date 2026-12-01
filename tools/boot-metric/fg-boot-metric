@@ -36,8 +36,9 @@ MILESTONES = [
     ('signed_in', 'past the picker: the title enumerates the user\'s saves (XGameSaveEnumerateContainerInfo)'),
     ('boot_loading', 'after sign-in, the uniform gray loading frame (every pixel non-black)'),
     ('first_run_setup', 'a first-run setup screen: NAVIGATION EXPERIENCE, UI TEXT SIZE, SUBTITLES, BRIGHTNESS, FINISH SETUP?'),
-    ('legal_notices', 'the LEGAL NOTICES screen (copyright, photosensitivity warning)'),
-    ('main_loading', 'the main loading screen after LEGAL NOTICES: not observed yet, no rule yet'),
+    ('legal_notices', 'the LEGAL NOTICES screen (copyright, photosensitivity warning, NEXT)'),
+    ('legal_terms', 'ROCKSTAR GAMES LEGAL TERMS & POLICIES (privacy policy, terms of service, confirm): after NEXT'),
+    ('main_loading', 'the main loading screen after the legal screens: not observed yet, no rule yet'),
 ]
 RANK = {name: i for i, (name, _) in enumerate(MILESTONES)}
 
@@ -52,6 +53,8 @@ KNOWN_FRAMES = {  # hash -> (milestone, screen); verified on the images of s16-r
     '0x47d244208e581836': ('legal_notices', 'LEGAL NOTICES: PHOTOSENSITIVITY HEALTH WARNING'),
     '0xbc827cb79cb040f4': ('legal_notices', 'LEGAL NOTICES: PHOTOSENSITIVITY HEALTH WARNING (s16-black)'),
     '0x078802a40cb9c6fa': ('legal_notices', 'LEGAL NOTICES: NEXT (s16-black)'),
+    '0x8d10066574a1fa44': ('legal_notices', 'LEGAL NOTICES: NEXT selected (t8-next)'),
+    '0xa227205d5f88d07e': ('legal_terms', 'ROCKSTAR GAMES LEGAL TERMS & POLICIES (t8-next)'),
 }
 
 TITLE_LO, TITLE_HI = 0x140000000, 0x150000000  # the executable's fixed image range
