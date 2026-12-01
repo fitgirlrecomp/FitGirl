@@ -201,3 +201,12 @@ if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_HAVE_XSHADER_DLL AND _rt
             RESOURCE_LOCK wineprefix TIMEOUT 300 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
     endif()
 endif()
+# 16_16_16_16_FLOAT image_load / image_store (image_f16.s, RAI-14: the format of the title's 33^3
+# grading LUT): f16 -> f32 exact, f32 -> f16 round to nearest even, zeros / infinities / NaN /
+# denormals. GPU == interpreter (NaN payloads unspecified) == closed form (the compiler's
+# _Float16); control: a perturbed reference.
+set(_f16_args "${CMAKE_CURRENT_SOURCE_DIR}/image_f16.s" --image-f16 --float-inputs --nan-any)
+add_test(NAME gpu_rdna_image_f16 COMMAND $<TARGET_FILE:rdna-exec> ${_f16_args})
+add_test(NAME gpu_rdna_image_f16_control_fails COMMAND $<TARGET_FILE:rdna-exec> ${_f16_args} --fault)
+set_tests_properties(gpu_rdna_image_f16_control_fails PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(gpu_rdna_image_f16 gpu_rdna_image_f16_control_fails PROPERTIES ${_rx_props})
