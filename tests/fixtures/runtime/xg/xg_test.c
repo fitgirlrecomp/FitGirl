@@ -16,7 +16,8 @@
  *   (stack garbage before: the buffer is pre-filled with 0xcd and must come back zeroed outside
  *   the fields, with a canary past its end untouched): RGBA8 array with mips (row pitch, the
  *   array-slice stride, and mip offset + slice * stride + row * pitch = GetTexelElementOffsetBytes
- *   of x7's texel), BC1 (pitch of a 4x4 block row) and a 3D texture (one depth slice). */
+ *   of x7's texel), BC1 (pitch of a 4x4 block row) and a 3D texture (one depth slice).
+ * x12: CopyFromSubresource (slot 9) is CopyIntoSubresource's inverse. */
 #include "../tls/common.h"
 
 __declspec(dllimport) void* LoadLibraryW(const unsigned short*);
@@ -31,6 +32,7 @@ typedef unsigned long long (*texel_fn)(object*, unsigned, unsigned, unsigned lon
                                        unsigned long long);
 typedef int (*copy_fn)(object*, void*, unsigned, unsigned, const void*, unsigned, unsigned);
 typedef int (*layout_fn)(object*, void*);
+typedef int (*copy_from_fn)(object*, void*, unsigned, unsigned, unsigned, const void*, unsigned, unsigned);
 static unsigned char g_memory[1 << 16];
 static unsigned char g_src[64 * 64 * 4];
 
@@ -123,6 +125,22 @@ void start(void) {
            u64_at(MIP(1, 0)) == 4096 && u64_at(MIP(1, 0x10)) == 4096 && u64_at(MIP(2, 0)) == 0 &&
            u64_at(MIP(1, 8)) + 1 * u64_at(PLANE0 + 0x10) + 9 * u32_at(MIP(1, 0x1c)) + 5 * 4 == o;
     pass &= check("x9 GetResourceLayout of the RGBA8 array: pitches, slice stride, texel of x7", good, 1);
+
+    /* x12: CopyFromSubresource (slot 9, the title's readback object exe+0x140979e30: dst, plane 0,
+       subresource, 0, memory, row pitch, slice pitch) gives back x7's rows of subresource 3 at a
+       wider pitch (160 bytes) and leaves the row padding alone; a non-zero fifth argument is
+       refused. */
+    {
+        static unsigned char back[32 * 160];
+        for (unsigned i = 0; i < sizeof back; i++) back[i] = 0xee;
+        int same = t && ((copy_from_fn)t->vtable[9])(t, back, 0, 3, 0, g_memory, 160, 0) == 0;
+        for (unsigned y = 0; same && y < 32; y++)
+            for (unsigned i = 0; same && i < 160; i++)
+                same = back[y * 160 + i] == (i < 128 ? g_src[y * 128 + i] : 0xee);
+        pass &= check("x12 CopyFromSubresource returns subresource 3's rows at the caller's pitch", same, 1);
+        pass &= check("x12 a non-zero fifth argument is refused",
+                      t && ((copy_from_fn)t->vtable[9])(t, back, 0, 3, 1, g_memory, 160, 0) == (int)0x80070057, 1);
+    }
     if (t) ((ref_fn)t->vtable[1])(t);
 
     /* x8: BC1 64x64 (16x16 blocks of 8 bytes), texel (9, 6) = block (2, 1). */
