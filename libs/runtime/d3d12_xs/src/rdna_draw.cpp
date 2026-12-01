@@ -14,6 +14,7 @@
 // established: they are counted as unresolved operations (stats) and logged, never treated as
 // implemented.
 #include <rt/diag.hpp>
+#include <rt/rdna_draw_rules.hpp>
 
 #include "objects.hpp"
 #include "recording.hpp"
@@ -577,13 +578,16 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         return refuse("a stage did not translate");
     if (st.ps_textures > kMaxTextures)
         return refuse("pixel shader samples too many (T#, S#) pairs", st.ps_textures);
-    if (st.ps_flat != 0) {
+    // Flat pixel-shader inputs (rt::flat_input_refusal): fine on triangle lists and strips when the
+    // vertex stage writes them; the first post-sign-in screens' text draws are such indexed
+    // triangle lists (ps_flat 0x10006 / 0x2000c, boot vulkan-rai12 combined3), refused before.
+    if (const char* flat = rt::flat_input_refusal(s->topology, st.ps_flat, st.vs_params); flat != nullptr) {
         static constinit uint64_t flat_logged = 0;
         if (rt::should_log(rt::bump(&flat_logged), 32))
-            Line().str("d3d12_xs.dll: RDNA draw with flat attributes").kv("topology", s->topology)
+            Line().str("d3d12_xs.dll: RDNA draw with flat attributes refused").kv("topology", s->topology)
                 .kv("count", count).kv("indexed", index != nullptr ? 1u : 0u).kv("ps_flat", st.ps_flat)
                 .kv("ps_smooth", st.ps_smooth).kv("vs_params", st.vs_params).emit();
-        return refuse("flat attributes with the rect list emulation");
+        return refuse(flat);
     }
     // D3D_PRIMITIVE_TOPOLOGY: 4 triangle list, 5 triangle strip, 0x11 the console's rect list.
     // Indexed strips are refused: whether the console pipeline enables primitive restart (cut
