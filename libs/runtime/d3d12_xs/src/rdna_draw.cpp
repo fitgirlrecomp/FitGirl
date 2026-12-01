@@ -25,6 +25,7 @@ extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+__declspec(dllimport) rt::DWORD GetCurrentThreadId();
 }
 
 namespace d3d {
@@ -314,12 +315,194 @@ void trace_target(const void* owner, uint32_t width, uint32_t height, bool index
     ReleaseSRWLockExclusive(&g_targets_lock);
 }
 
+// Per-draw log (diagnostic, D3D12XS_DRAW_LOG=<first>,<count>): every RDNA draw whose sequence
+// number (all draws reaching draw_any, from 1) is in [first, first + count) logs its pipeline's
+// stage hashes, its render target, its textures (render target or guest texels, size, format) and
+// its refusal, to tell which draw produces which part of a frame. Off by default.
+struct DrawLogWindow {
+    uint64_t first, count;
+};
+const DrawLogWindow& draw_log_window() {
+    static constinit DrawLogWindow w = {};
+    static constinit int parsed = 0;
+    if (parsed == 0) {
+        char v[48] = {};
+        if (GetEnvironmentVariableA("D3D12XS_DRAW_LOG", v, sizeof v) != 0) {
+            uint64_t n[2] = {0, 0};
+            unsigned k = 0;
+            for (const char* c = v; *c != 0 && k < 2; ++c) {
+                if (*c >= '0' && *c <= '9')
+                    n[k] = n[k] * 10 + static_cast<uint64_t>(*c - '0');
+                else if (*c == ',')
+                    ++k;
+            }
+            w = {n[0], n[1]};
+        }
+        parsed = 1;
+    }
+    return w;
+}
+constinit uint64_t g_draw_seq = 0;
+// The draw each recording thread is in (seq 0: not logged). No CRT TLS in these modules: a small
+// table keyed by thread id (slots are claimed once per thread and never freed; 64 is far more
+// than the title's recording threads, others are simply not logged).
+struct DrawLogSlot {
+    uint32_t tid;
+    uint64_t seq;
+    const void* pso;
+};
+constinit DrawLogSlot g_draw_log_slots[64] = {};
+DrawLogSlot* draw_log_slot(bool claim) {
+    const uint32_t tid = GetCurrentThreadId();
+    for (DrawLogSlot& d : g_draw_log_slots) {
+        uint32_t cur = __atomic_load_n(&d.tid, __ATOMIC_ACQUIRE);
+        if (cur == tid)
+            return &d;
+        if (cur == 0 && claim && __atomic_compare_exchange_n(&d.tid, &cur, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return &d;
+    }
+    return nullptr;
+}
+void draw_log_begin(const void* pso) {
+    const DrawLogWindow& w = draw_log_window();
+    if (w.count == 0)
+        return;
+    const uint64_t seq = __atomic_add_fetch(&g_draw_seq, 1, __ATOMIC_RELAXED);
+    const bool in = seq >= w.first && seq - w.first < w.count;
+    if (DrawLogSlot* d = draw_log_slot(in); d != nullptr) {
+        d->seq = in ? seq : 0;
+        d->pso = pso;
+    }
+}
+// The sequence number of this thread's draw when it is logged (and stops logging it), else 0.
+uint64_t draw_log_take(const void** pso) {
+    if (draw_log_window().count == 0)
+        return 0;
+    DrawLogSlot* d = draw_log_slot(false);
+    if (d == nullptr || d->seq == 0)
+        return 0;
+    const uint64_t seq = d->seq;
+    d->seq = 0;
+    *pso = d->pso;
+    return seq;
+}
+void draw_log_pipeline(Line& ln, const void* pso) {
+    const uint8_t* code = nullptr;
+    uint64_t bytes = 0, hash[2] = {};
+    for (uint32_t k = 0; k < 2; ++k)
+        if (pso == nullptr || !final_pipeline_isa(pso, k, &code, &bytes, &hash[k]))
+            hash[k] = 0;
+    ln.kv("pso", reinterpret_cast<uint64_t>(pso)).kv("ps", hash[0]).kv("vs", hash[1]);
+}
+
+// Guest-texel peek of the per-draw log: non-zero dwords and a hash of the first 64 KiB at the
+// texture's address, its VirtualQuery allocation, and the same count at its GPU-only alias.
+// Kept out of line: its buffer must not grow draw_any's frame (a draw_any frame over 4 KiB made
+// the title's Bink decode fault with a corrupted pitch, boots c5/c6/c8/c12/c13A vs c14; the
+// title's recording threads are suspected to run on tight stacks).
+__attribute__((noinline)) void draw_log_texel_peek(Line& ln, uint64_t address) {
+    uint32_t nonzero = 0;
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint32_t chunk[64];
+    for (uint32_t off = 0; off < 0x10000; off += sizeof chunk) {
+        if (!read_guest(address + off, chunk, sizeof chunk))
+            break;
+        for (uint32_t w : chunk) {
+            nonzero += w != 0;
+            h = (h ^ w) * 0x100000001b3ull;
+        }
+    }
+    ln.str(":nz").dec(nonzero).str(":h").hex_digits(static_cast<uint32_t>(h >> 32), 8);
+    ProbeMemInfo m{};
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &m, sizeof m) != 0)
+        ln.str(":ab").hex(reinterpret_cast<uint64_t>(m.allocation_base)).str(":ty").hex(m.type);
+    uint64_t alias = 0;
+    if (gpu_alias_resolve(address, 0x10000, &alias)) {
+        uint32_t anz = 0;
+        for (uint32_t off = 0; off < 0x10000; off += sizeof chunk) {
+            if (!read_guest(alias + off, chunk, sizeof chunk))
+                break;
+            for (uint32_t w : chunk)
+                anz += w != 0;
+        }
+        ln.str(":alias").hex(alias).str(":anz").dec(anz);
+    }
+    // The title's CPU view of its GPU range (diagnostic, boot c18: GPU VA - 0x6_0000_0000).
+    if (address >= 0x600000000ull) {
+        uint32_t cnz = 0;
+        for (uint32_t off = 0; off < 0x10000; off += sizeof chunk) {
+            if (!read_guest(address - 0x600000000ull + off, chunk, sizeof chunk))
+                break;
+            for (uint32_t w : chunk)
+                cnz += w != 0;
+        }
+        ln.str(":cpunz").dec(cnz);
+    }
+}
+
+// Video capture (diagnostic, D3D12XS_VIDEO_DUMP_PS=<pixel shader hash, hex>): the descriptor
+// table of the latest recorded draw with that pixel shader is kept; at each periodic frame dump
+// (rdna_video_dump) the table's 2D T#s at +0x20, +0x40, +0x60 are read back through the GPU
+// page mappings and written with dump_blob ("txplane-<table offset / 0x20>", D3D12XS_IMAGE_DUMP), with the CB of the V# at
+// +0xc0 logged, so a presented frame can be recomputed on the CPU from the decoded planes.
+constinit uint64_t g_vdump_ps = 0, g_vdump_table = 0;
+constinit int g_vdump_parsed = 0;
+uint64_t video_dump_ps() {
+    if (g_vdump_parsed == 0) {
+        char v[24] = {};
+        const rt::DWORD n = GetEnvironmentVariableA("D3D12XS_VIDEO_DUMP_PS", v, sizeof v);
+        uint64_t h = 0;
+        for (rt::DWORD i = 0; i < n; ++i) {
+            const char c = v[i];
+            h = h * 16 + static_cast<uint64_t>(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0);
+        }
+        g_vdump_ps = h;
+        g_vdump_parsed = 1;
+    }
+    return g_vdump_ps;
+}
+__attribute__((noinline)) void video_note_draw(const void* pso, uint64_t table) {
+    const uint64_t want = video_dump_ps();
+    if (want == 0)
+        return;
+    const uint8_t* code = nullptr;
+    uint64_t bytes = 0, hash = 0;
+    if (final_pipeline_isa(pso, 0, &code, &bytes, &hash) && hash == want)
+        __atomic_store_n(&g_vdump_table, table, __ATOMIC_RELEASE);
+}
+// Copies [va, va + bytes) as the GPU sees it (GPU page mappings first) into `out`.
+bool read_gpu_view(uint64_t va, uint8_t* out, uint64_t bytes) {
+    for (uint64_t done = 0; done < bytes;) {
+        uint64_t cpu = 0, n = 0;
+        if (gpu_alias_run(va + done, bytes - done, &cpu, &n)) {
+            if (!read_guest(cpu, out + done, n))
+                return false;
+            done += n;
+        } else {
+            uint64_t step = 0x10000 - ((va + done) & 0xffff);
+            if (step > bytes - done)
+                step = bytes - done;
+            if (!read_guest(va + done, out + done, step))
+                return false;
+            done += step;
+        }
+    }
+    return true;
+}
+
 void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
     static constinit uint64_t n = 0;
     stats::add(stats::kRdnaDrawsRefused);
     stats::note_refusal(why);
     if (rt::should_log(rt::bump(&n), 16))
         Line().str("d3d12_xs.dll: RDNA draw refused: ").str(why).kv("a", a).kv("b", b).emit();
+    const void* pso = nullptr;
+    if (const uint64_t seq = draw_log_take(&pso); seq != 0) {
+        Line ln;
+        ln.str("d3d12_xs.dll: draw-log").kv("seq", seq);
+        draw_log_pipeline(ln, pso);
+        ln.str(" REFUSED: ").str(why).kv("a", a).kv("b", b).emit();
+    }
 }
 
 // Guest dword for the descriptor evaluator: the memory is imported (held by the recording) so the
@@ -369,6 +552,59 @@ uint32_t texture_dim(const FinalStages& st, uint32_t i) {
 
 // Turns evaluated descriptors into what the draw binds; the reason when it cannot, else null.
 // `dim` is the pair's MIMG dim (texture_dim): the view bound must have the same type.
+void texture_gather_free(RdnaDraw::Texture* t, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (t[i].gather != nullptr) {
+            HeapFree(GetProcessHeap(), 0, t[i].gather);
+            t[i].gather = nullptr;
+            t[i].gather_count = 0;
+        }
+}
+// Frees the gathers of a draw's textures when it goes out of scope (refusals included).
+struct GatherScope {
+    RdnaDraw::Texture* t;
+    uint32_t count;
+    ~GatherScope() { texture_gather_free(t, count); }
+};
+
+// Guest texels behind GPU page mappings whose pool pages are not consecutive: each run's CPU
+// alias is imported and recorded as a piece of `out.gather`. Null on success, else the reason.
+const char* gather_texels(CommandList* l, uint64_t address, uint64_t bytes, RdnaDraw::Texture& out) {
+    uint64_t pieces = 0;
+    for (uint64_t at = address, left = bytes; left != 0; ++pieces) {
+        uint64_t cpu = 0, n = 0;
+        if (!gpu_alias_run(at, left, &cpu, &n) || n == 0)
+            return "texel memory only partly behind a GPU page mapping";
+        at += n;
+        left -= n;
+    }
+    auto* runs = static_cast<RdnaDraw::GatherRun*>(HeapAlloc(GetProcessHeap(), 0, pieces * sizeof(RdnaDraw::GatherRun)));
+    if (runs == nullptr)
+        return "out of memory";
+    uint32_t k = 0;
+    for (uint64_t at = address, left = bytes; left != 0; ++k) {
+        uint64_t cpu = 0, n = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        uint64_t offset = 0;
+        if (!gpu_alias_run(at, left, &cpu, &n) || !va_import_guest(cpu, n, l->ownership) ||
+            !va_to_buffer(cpu, n, &buffer, &offset, l->ownership)) {
+            HeapFree(GetProcessHeap(), 0, runs);
+            return "texel memory behind a GPU page mapping is not importable";
+        }
+        runs[k] = {reinterpret_cast<uint64_t>(buffer), offset, n};
+        at += n;
+        left -= n;
+    }
+    out.gather = runs;
+    out.gather_count = k;
+    out.gather_bytes = bytes;
+    static constinit uint64_t shown = 0;
+    if (rt::should_log(rt::bump(&shown), 16))
+        Line().str("d3d12_xs.dll: texels gathered from scattered GPU page mappings").kv("address", address)
+            .kv("bytes", bytes).kv("pieces", k).emit();
+    return nullptr;
+}
+
 const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32_t dim,
                             VkImage target, RdnaDraw::Texture& out, void** held, char* why,
                             uint32_t why_bytes) {
@@ -425,8 +661,10 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32
             return "mipmapped, array or 3D sampling of a render target is not supported";
         if (source.image == target)
             return "the draw samples its own render target";
+        // The T#'s format may be the UNORM / SRGB twin of the image's (rt::view_format): the view
+        // (graphics.cpp texture_image) then decodes as the T# says.
         if (source.width != out.view.width || source.height != out.view.height ||
-            static_cast<uint32_t>(source.format) != out.view.format)
+            rt::view_format(static_cast<uint32_t>(source.format), out.view.format) != out.view.format)
             return "T# does not match the render target at its address";
         out.image = reinterpret_cast<uint64_t>(source.image);
         out.owner = *held;
@@ -450,6 +688,13 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32
     const uint64_t bytes = guest_texture_shape(out.view, &shape) ? rt::layout_bytes(shape) : 0;
     if (bytes == 0)
         return "no layout for this texture format";
+    // Behind a GPU page mapping that is not one run of pool pages: gathered piece by piece (the
+    // whole range then is the mapping's, not whatever CPU pages its GPU addresses also have).
+    if (uint64_t cpu = 0, first = 0; gpu_alias_run(out.view.address, bytes, &cpu, &first) && first < bytes) {
+        if (out.view.texel_bytes == 0)
+            return "texel memory is not aligned to the format's element size";
+        return gather_texels(l, out.view.address, bytes, out);
+    }
     VkBuffer buffer = VK_NULL_HANDLE;
     uint64_t offset = 0;
     if (!va_import_guest(out.view.address, bytes, l->ownership) ||
@@ -515,8 +760,9 @@ VkCommandBuffer rdna_refresh_descriptors(CommandList* l) {
                              : __atomic_load_n(&l->ownership->pending, __ATOMIC_ACQUIRE) != 0
                                  ? "the list is still executing"
                                  : nullptr;
-        RdnaDraw::Texture textures[kMaxTextures];
+        RdnaDraw::Texture textures[kMaxTextures] = {};
         Sampled sampled;
+        GatherScope gathers{textures, kMaxTextures};
         char why[96] = {};
         for (uint32_t i = 0; reason == nullptr && i < b->count; ++i)
             reason = resolve_texture(l, now[i], b->dims[i], b->target, textures[i],
@@ -587,6 +833,7 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     static constinit uint64_t calls = 0;
     stats::add(stats::kRdnaDrawsRequested);
     auto* s = rdna(l);
+    draw_log_begin(s != nullptr ? s->pso : nullptr);
     if (rt::should_log(rt::bump(&calls), 16)) {
         Line ln;
         ln.str("d3d12_xs.dll: DrawInstanced (RDNA path)")
@@ -713,9 +960,24 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     HeapSlot slot{};
     ImageRef img{};
     if (!heap_locate(s->rtv[0], &slot) || slot.canonical == nullptr ||
-        slot.canonical->kind != DescriptorKind::rtv ||
-        !resource_image(slot.canonical->resource, &img) || img.format != VK_FORMAT_R8G8B8A8_UNORM)
-        return refuse("render target view does not resolve to an RGBA8 image");
+        slot.canonical->kind != DescriptorKind::rtv || !resource_image(slot.canonical->resource, &img))
+        return refuse("render target view does not resolve to an image");
+    // The attachment's format is the RTV's (D3D12_RENDER_TARGET_VIEW_DESC.Format, 0 = the
+    // resource's): an SRGB view encodes on write, as D3D12. Only UNORM <-> SRGB casts of 8-bit
+    // RGBA / BGRA images are made (those images are created mutable, resource.cpp).
+    uint32_t rtv_dxgi = 0;
+    __builtin_memcpy(&rtv_dxgi, slot.canonical->view_desc, sizeof rtv_dxgi);
+    const uint32_t rtv_vk = rtv_dxgi != 0 ? static_cast<uint32_t>(dxgi_vk_format(rtv_dxgi)) : 0;
+    const uint32_t target_vk = rt::view_format(static_cast<uint32_t>(img.format), rtv_vk);
+    if (target_vk == 0 || !rt::color_target_format(target_vk)) {
+        static constinit uint64_t shown = 0;
+        if (rt::should_log(rt::bump(&shown), 16))
+            Line().str("d3d12_xs.dll: RDNA draw target format refused").kv("image_vk", static_cast<uint32_t>(img.format))
+                .kv("rtv_dxgi", rtv_dxgi).kv("rtv_vk", rtv_vk).kv("width", img.width).kv("height", img.height).emit();
+        return refuse("render target format not supported (a image VkFormat, b RTV DXGI format)",
+                      static_cast<uint32_t>(img.format), rtv_dxgi);
+    }
+    img.format = static_cast<VkFormat>(target_vk);
     // Guest memory the shaders read: the vertex buffer, the descriptor table (as far as the
     // stages' s8 records reach, at least 64 bytes) and the constant buffer of every CBV record in
     // it (parse_graphics_records). Without usable metadata: one CBV, the table's first four
@@ -831,6 +1093,11 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     }
     if (!st.blend_ok)
         return refuse(st.state_refusal != nullptr ? st.state_refusal : "pipeline state not supported");
+    // Blending on the 32-bit float formats is optional in Vulkan (COLOR_ATTACHMENT_BLEND).
+    if (st.blend.enable != 0 && (img.format == VK_FORMAT_R32_SFLOAT || img.format == VK_FORMAT_R32G32_SFLOAT ||
+                                 img.format == VK_FORMAT_R32G32B32A32_SFLOAT) &&
+        !vkb::get().blend_32bit_float)
+        return refuse("blending on a 32-bit float target the device cannot blend", img.format);
     d.blend = st.blend;
     for (unsigned i = 0; i < 4; ++i)
         d.blend_constants[i] = s->blend_factor_set ? s->blend_factor[i] : 1.0f;
@@ -868,6 +1135,7 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     if (ps_s11 != 0)
         push[16 + 11] = ps_s11;
     Sampled sampled;
+    GatherScope gathers{d.textures, kMaxTextures};
     LateBinding* late = nullptr;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (st.ps_textures != 0) {
@@ -934,6 +1202,37 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     }
     stats::add(stats::kRdnaDrawsRecorded);
     trace_target(d.owner, d.width, d.height, index != nullptr);
+    video_note_draw(s->pso, table_va);
+    if (const void* logged_pso = nullptr; const uint64_t seq = draw_log_take(&logged_pso)) {
+        Line ln;
+        ln.str("d3d12_xs.dll: draw-log").kv("seq", seq);
+        draw_log_pipeline(ln, s->pso);
+        ln.kv("target", reinterpret_cast<uint64_t>(d.owner)).kv("w", d.width).kv("h", d.height)
+            .kv("fmt", static_cast<uint32_t>(d.format)).kv("textures", st.ps_textures);
+        for (uint32_t i = 0; i < st.ps_textures; ++i) {
+            const RdnaDraw::Texture& t = d.textures[i];
+            ln.str(" tex").dec(i).str("=");
+            if (t.null_texture)
+                ln.str("null");
+            else
+                ln.str(t.image != 0 ? "rt:" : "guest:").hex(t.view.address).str(":").dec(t.view.width)
+                    .str("x").dec(t.view.height).str(":vk").dec(t.view.format).str(":m").dec(t.view.levels)
+                    .str(":sw").dec(t.view.swizzle[0]).dec(t.view.swizzle[1]).dec(t.view.swizzle[2])
+                    .dec(t.view.swizzle[3]);
+            if (!t.null_texture && t.image == 0)
+                draw_log_texel_peek(ln, t.view.address);
+        }
+        ln.kv("count", count).kv("indexed", index != nullptr ? 1u : 0u).kv("topology", s->topology)
+            .kv("blend", st.blend.enable != 0 ? (st.blend.src | st.blend.dst << 8 | st.blend.src_alpha << 16 | st.blend.dst_alpha << 24) : 0u)
+            .kv("wmask", st.blend.write_mask);
+        uint32_t cb[8] = {};
+        if (cb_bytes >= sizeof cb && read_guest(cb_base, cb, sizeof cb)) {
+            ln.str(" cb:");
+            for (uint32_t i = 0; i < 8; ++i)
+                ln.str(" ").hex_digits(cb[i], 8);
+        }
+        ln.emit();
+    }
     if (index != nullptr)
         stats::add(stats::kRdnaIndexedRecorded);
     {
@@ -984,7 +1283,50 @@ void rdna_pipeline_bound(CommandList* l, const void* final_pipeline) {
         s->pso = final_pipeline;
 }
 
+__attribute__((noinline)) void rdna_video_dump() {
+    const uint64_t table = __atomic_load_n(&g_vdump_table, __ATOMIC_ACQUIRE);
+    if (video_dump_ps() == 0 || table == 0)
+        return;
+    uint32_t t[64] = {};
+    if (!read_guest(table, t, sizeof t))
+        return;
+    Line ln;
+    ln.str("d3d12_xs.dll: video capture").kv("table", table);
+    const uint32_t offs[3] = {0x20u, 0x40u, 0x60u};
+    for (uint32_t off : offs) {
+        TextureView v{};
+        char why[96] = {};
+        if (!describe_texture(t + off / 4, &v, why, sizeof why)) {
+            ln.str(" T#").hex(off).str("=undescribed");
+            continue;
+        }
+        const uint64_t bytes = uint64_t{v.width} * v.height * (v.texel_bytes ? v.texel_bytes : 1);
+        auto* buf = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+        if (buf == nullptr)
+            continue;
+        char kind[48] = "txplane-";
+        kind[8] = static_cast<char>('0' + off / 0x20);
+        kind[9] = 0;
+        const uint64_t h = read_gpu_view(v.address, buf, bytes) ? dump_blob(kind, buf, bytes) : 0;
+        HeapFree(GetProcessHeap(), 0, buf);
+        ln.str(" T#").hex(off).str("=").hex(v.address).str(":").dec(v.width).str("x").dec(v.height)
+            .str(":vk").dec(v.format).str(":blob").hex(h);
+    }
+    ln.emit();
+    // The CB of the V# at table + 0xc0 (36 dwords: the matrix, offsets, 0x70 LUT switch, 0x80 Y floor).
+    const uint64_t cb = t[0xc0 / 4] | (uint64_t{t[0xc0 / 4 + 1] & 0xffff} << 32);
+    uint32_t c[36] = {};
+    if (read_guest(cb, c, sizeof c)) {
+        Line l2;
+        l2.str("d3d12_xs.dll: video capture cb").kv("address", cb).str(":");
+        for (uint32_t i = 0; i < 36; ++i)
+            l2.str(" ").hex_digits(c[i], 8);
+        l2.emit();
+    }
+}
+
 void rdna_trace_dump(const void* presented) {
+    rdna_video_dump();
     TracedTarget taken[16];
     AcquireSRWLockExclusive(&g_targets_lock);
     for (uint32_t i = 0; i < 16; ++i) {
