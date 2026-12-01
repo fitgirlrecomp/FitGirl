@@ -396,6 +396,40 @@ void draw_log_pipeline(Line& ln, const void* pso) {
     ln.kv("pso", reinterpret_cast<uint64_t>(pso)).kv("ps", hash[0]).kv("vs", hash[1]);
 }
 
+// With D3D12XS_DRAW_LOG_TEXDUMP=1, the per-draw log also writes mip 0 of each guest texture it
+// lists (linear rows, width * height * texel_bytes, at most 32 MiB; once per address) through
+// dump_blob (D3D12XS_SHADER_DUMP) as txdraw-<hash>.bin and prints the hash, so a texture can be
+// inspected offline (derived from the title: outside the repository). Diagnostic only.
+__attribute__((noinline)) void draw_log_texture_dump(Line& ln, const TextureView& v) {
+    static constinit int on = -1;
+    if (on < 0) {
+        char e[4] = {};
+        on = GetEnvironmentVariableA("D3D12XS_DRAW_LOG_TEXDUMP", e, sizeof e) == 1 && e[0] == '1';
+    }
+    if (on != 1)
+        return;
+    static constinit uint64_t done[64] = {};
+    for (uint64_t a : done)
+        if (a == v.address)
+            return;
+    for (uint64_t& a : done)
+        if (a == 0) {
+            a = v.address;
+            break;
+        }
+    uint64_t bytes = static_cast<uint64_t>(v.width) * v.height * v.texel_bytes;
+    if (bytes == 0)
+        return;
+    if (bytes > (32ull << 20))
+        bytes = 32ull << 20;
+    void* buffer = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (buffer == nullptr)
+        return;
+    if (read_guest_memory(v.address, buffer, bytes))
+        ln.str(":dump").hex(dump_blob("txdraw", buffer, bytes));
+    HeapFree(GetProcessHeap(), 0, buffer);
+}
+
 // Guest-texel peek of the per-draw log: non-zero dwords and a hash of the first 64 KiB at the
 // texture's address, its VirtualQuery allocation, and the same count at its GPU-only alias.
 // Kept out of line: its buffer must not grow draw_any's frame (a draw_any frame over 4 KiB made
@@ -1262,8 +1296,10 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
                     .str("x").dec(t.view.height).str(":vk").dec(t.view.format).str(":m").dec(t.view.levels)
                     .str(":sw").dec(t.view.swizzle[0]).dec(t.view.swizzle[1]).dec(t.view.swizzle[2])
                     .dec(t.view.swizzle[3]);
-            if (!t.null_texture && t.image == 0)
+            if (!t.null_texture && t.image == 0) {
                 draw_log_texel_peek(ln, t.view.address);
+                draw_log_texture_dump(ln, t.view);
+            }
         }
         ln.kv("count", count).kv("indexed", index != nullptr ? 1u : 0u).kv("topology", s->topology)
             .kv("blend", st.blend.enable != 0 ? (st.blend.src | st.blend.dst << 8 | st.blend.src_alpha << 16 | st.blend.dst_alpha << 24) : 0u)
