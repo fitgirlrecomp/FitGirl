@@ -281,7 +281,10 @@ HRESULT acp_connect(rt::com::Object* self, uint32_t commands, uint32_t messages)
 // command is NOT executed, only logged and counted. Command types are accepted one by one as the
 // title's use of each is examined (the reference that names them is not available to this
 // project); any other type stops with a diagnostic. No completion message is produced yet.
-constexpr uint32_t kAcceptedCommandTypes = 1u << 2;
+// Type 5 (boot m1f, 380.7 s, 74 s after the legal terms): exe+0x1443a73e0(index) submits
+// (5, id 0xf6f6f6f6, frame 0xffffffff, data -> {index}, 0), then sets its own record
+// [0x149ae9938 + index * 0x20] + 0x10 = 2 and returns: nothing waits on the command there.
+constexpr uint32_t kAcceptedCommandTypes = 1u << 2 | 1u << 5;
 constinit uint64_t g_commands_not_executed = 0;
 
 HRESULT acp_submit(rt::com::Object* self, uint32_t type, uint64_t id, uint32_t frame,
