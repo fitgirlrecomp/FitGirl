@@ -58,3 +58,28 @@ TEST_CASE("RDNA draws: RGBA8 render targets are drawn in the view's format, UNOR
     CHECK(rt::view_format(64, 37) == 0);
     CHECK(rt::view_format(97, 43) == 0);
 }
+
+TEST_CASE("RDNA draws: A8_UNORM targets are drawn as A8 and sampled through their R8 T#") {
+    CHECK(rt::color_target_format(rt::kVkA8Unorm));
+    // The console's T# of an A8 resource: 8-bit format, dst_sel 0,0,0,R (ZERO ZERO ZERO R).
+    uint32_t sw[4] = {1, 1, 1, 3};
+    CHECK(rt::render_target_sampled_view(rt::kVkA8Unorm, rt::kVkR8Unorm, sw) == rt::kVkA8Unorm);
+    CHECK(sw[0] == 1);
+    CHECK(sw[1] == 1);
+    CHECK(sw[2] == 1);
+    CHECK(sw[3] == 6); // alpha reads the A8 image's alpha
+    // An identity R8 view (r, 0, 0, 1) of the same bytes: r = a, g = b = 0, a = 1.
+    uint32_t id[4] = {0, 0, 0, 0};
+    CHECK(rt::render_target_sampled_view(rt::kVkA8Unorm, rt::kVkR8Unorm, id) == rt::kVkA8Unorm);
+    CHECK(id[0] == 6);
+    CHECK(id[1] == 1);
+    CHECK(id[2] == 1);
+    CHECK(id[3] == 2);
+    // Everything else follows view_format, swizzle untouched.
+    uint32_t keep[4] = {3, 4, 5, 6};
+    CHECK(rt::render_target_sampled_view(37, 43, keep) == 43);
+    CHECK(keep[0] == 3);
+    CHECK(keep[3] == 6);
+    CHECK(rt::render_target_sampled_view(rt::kVkA8Unorm, 37, keep) == 0);
+    CHECK(rt::render_target_sampled_view(rt::kVkR8Unorm, rt::kVkA8Unorm, keep) == 0);
+}

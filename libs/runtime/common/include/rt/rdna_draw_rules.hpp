@@ -26,17 +26,20 @@ constexpr const char* flat_input_refusal(uint32_t topology, uint32_t ps_flat, ui
     return nullptr;
 }
 
+inline constexpr uint32_t kVkA8Unorm = 1000470001, kVkR8Unorm = 9;
+
 // Color render targets of the RDNA draw path. VkFormat numbers (vulkan_core.h) so the rules stay
 // freestanding: 37 R8G8B8A8_UNORM, 43 R8G8B8A8_SRGB, 44 B8G8R8A8_UNORM, 50 B8G8R8A8_SRGB,
 // 64 A2B10G10R10_UNORM_PACK32, 97 R16G16B16A16_SFLOAT, 76 R16_SFLOAT, 100 R32_SFLOAT,
-// 103 R32G32_SFLOAT, 109 R32G32B32A32_SFLOAT, 122 B10G11R11_UFLOAT_PACK32, 9 R8_UNORM. Every one
-// is a mandatory COLOR_ATTACHMENT + BLEND format in Vulkan 1.3 except the 32-bit float ones (blend
-// optional: checked by the backend when the draw blends) and B10G11R11 (attachment mandatory, blend
-// mandatory as well).
+// 103 R32G32_SFLOAT, 109 R32G32B32A32_SFLOAT, 122 B10G11R11_UFLOAT_PACK32, 9 R8_UNORM,
+// 1000470001 A8_UNORM_KHR. Every one is a mandatory COLOR_ATTACHMENT + BLEND format in Vulkan 1.3
+// except the 32-bit float ones (blend optional: checked by the backend when the draw blends),
+// B10G11R11 (attachment mandatory, blend mandatory as well) and A8_UNORM_KHR (VK_KHR_maintenance5;
+// the backend only creates such images when the device has it as an attachment).
 constexpr bool color_target_format(uint32_t vk) {
     switch (vk) {
     case 9: case 37: case 43: case 44: case 50: case 64: case 76: case 97: case 100: case 103:
-    case 109: case 122:
+    case 109: case 122: case kVkA8Unorm:
         return true;
     default:
         return false;
@@ -60,6 +63,24 @@ constexpr uint32_t view_format(uint32_t image, uint32_t view) {
     if (view == 0 || view == image)
         return image;
     return srgb_twin(image) == view ? view : 0;
+}
+
+// A draw sampling a render target through a T# that decodes the target's bytes in another way
+// than the image's format. The only case: DXGI A8_UNORM (65) targets are A8_UNORM_KHR images
+// (written natively as alpha), and the console's T# of such a resource is the 8-bit format with
+// dst_sel 0,0,0,R (rdna_descriptors.hpp), which the decoder reports as an R8_UNORM view with that
+// swizzle. The view is then made as A8_UNORM_KHR with each swizzle source rewritten from R8's
+// channels to A8's (R8 reads r,0,0,1; A8 reads 0,0,0,a): R -> A, G / B -> ZERO, A -> ONE.
+// Swizzles are VkComponentSwizzle numbers (0 IDENTITY, 1 ZERO, 2 ONE, 3 R, 4 G, 5 B, 6 A);
+// IDENTITY is resolved per component first. Returns the view format (0: no such view).
+constexpr uint32_t render_target_sampled_view(uint32_t image, uint32_t view, uint32_t swizzle[4]) {
+    if (image != kVkA8Unorm || view != kVkR8Unorm)
+        return view_format(image, view);
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t src = swizzle[c] == 0 ? 3 + c : swizzle[c];
+        swizzle[c] = src == 3 ? 6 : src == 4 || src == 5 ? 1 : src == 6 ? 2 : src;
+    }
+    return kVkA8Unorm;
 }
 
 } // namespace rt
