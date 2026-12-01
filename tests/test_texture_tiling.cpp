@@ -84,6 +84,28 @@ TEST_CASE("texture tiling: smallest mips first (ttdb_graphics record 381, boot 2
     CHECK(s.start_tile == 3 * 6 + 2);
 }
 
+TEST_CASE("texture tiling: the mip tail is addrlib's (story000 ttdb_vfx record 14, boot t12-xglayout)") {
+    // 2048x1024 BC7, 9 mips: tiles of 64x64 blocks. Mip 3 (256x128 texels = 64x32 blocks) is
+    // smaller than a tile in height but wider than half a tile: a standard mip of 1 tile, not
+    // packed. Mips 4..8 (32x16 blocks and less) are the tail, 1 tile. 32 + 8 + 2 + 1 + 1 = 44 tiles,
+    // the pack's footprint; the base level the title reads (tail + mip 3) is the pack's 2-tile
+    // zlib chunk. The old rule packed mip 3: 43 tiles, a 1-tile read of that chunk, int3.
+    const TextureShape t{3, 2048, 1024, 1, 9, 99};
+    ResourceTiling r{};
+    REQUIRE(resource_tiling(t, &r));
+    CHECK((r.standard_mips == 4 && r.packed.packed_mips == 5 && r.packed.tiles_for_packed_mips == 1));
+    CHECK(r.total_tiles == 44);
+    SubresourceTiling s{};
+    REQUIRE(subresource_tiling(t, r, 3, &s));
+    CHECK((s.width_in_tiles == 1 && s.height_in_tiles == 1 && s.start_tile == 1));
+    REQUIRE(subresource_tiling(t, r, 2, &s));
+    CHECK((s.width_in_tiles == 2 && s.start_tile == 2));
+    REQUIRE(subresource_tiling(t, r, 0, &s));
+    CHECK((s.width_in_tiles == 8 && s.height_in_tiles == 4 && s.start_tile == 12));
+    REQUIRE(subresource_tiling(t, r, 4, &s));
+    CHECK(s.start_tile == kPackedTile);
+}
+
 TEST_CASE("dxgi formats: Xbox extensions 116-120 have sizes, 118 is depth-stencil") {
     CHECK(format_info(116).bytes == 4);
     CHECK(format_info(117).bytes == 4);

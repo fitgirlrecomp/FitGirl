@@ -1,6 +1,7 @@
 #!/bin/bash
 # ttdb_resource_sizes (contract test, docs/decisions/contract-tests.md): this layer's texture sizes
-# against every pack under the title's data/ttdb directory (game data outside the repository).
+# against every .ttpf pack under HARNESS_TTDB_DIR (game data outside the repository): the package
+# root covers data/ttdb and the pack/*/data/ttdb packs (57; boot t12's int3 was in pack/story000).
 #   test_ttdb_resource_sizes.sh <ttdb-resource-sizes> [<configured HARNESS_TTDB_DIR>]
 # HARNESS_TTDB_DIR in the environment wins over the configured directory, so a producer can run
 # `HARNESS_TTDB_DIR=... ctest -L contract` without reconfiguring. Exit 77 (skip) when neither is set.
