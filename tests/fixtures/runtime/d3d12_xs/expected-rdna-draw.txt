@@ -167,11 +167,20 @@ sRGB target: draw executes observed=1 expected=1 ok
 sRGB target: pixels readable observed=1 expected=1 ok
 sRGB target stores the sRGB encoding of the draw's values observed=1 expected=1 ok
 control: the sRGB target's bytes miss the linear (UNORM) oracle observed=1 expected=1 ok
-UNORM view of an sRGB resource: list executes observed=1 expected=1 ok
-UNORM view of an sRGB resource: draw refused (clear kept) observed=1 expected=1 ok
+UNORM view of an sRGB resource (the grading pass's cast): draw executes observed=1 expected=1 ok
+UNORM view of an sRGB resource stores the linear values observed=1 expected=1 ok
+control: those bytes miss the sRGB oracle observed=1 expected=1 ok
+BGRA8 view of an sRGB resource: list executes observed=1 expected=1 ok
+BGRA8 view of an sRGB resource: draw refused (clear kept) observed=1 expected=1 ok
 TYPELESS target, sRGB view: draw executes observed=1 expected=1 ok
 TYPELESS target: pixels readable observed=1 expected=1 ok
 TYPELESS target through an sRGB view stores the sRGB encoding observed=1 expected=1 ok
+sRGB target drawn again observed=1 expected=1 ok
+sRGB target readable observed=1 expected=1 ok
+UNORM T# of the sRGB target: executes observed=1 expected=1 ok
+UNORM T# of the sRGB target samples the stored bytes observed=1 expected=1 ok
+sRGB T# of the sRGB target: executes observed=1 expected=1 ok
+control: an sRGB T# decodes (drawn, not the stored bytes x constant) observed=1 expected=1 ok
 blend off, all channels observed=1 expected=1 ok
 source alpha / inverse source alpha observed=1 expected=1 ok
 additive observed=1 expected=1 ok

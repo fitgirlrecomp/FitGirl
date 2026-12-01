@@ -16,22 +16,24 @@ TEST_CASE("RDNA draws: flat pixel inputs are refused only for rect lists or when
     CHECK(rt::flat_input_refusal(0x11, 0, 0x3) == nullptr); // rect list without flat inputs
 }
 
-TEST_CASE("RDNA draws: RGBA8 render targets are drawn as UNORM or sRGB, the view's format") {
-    // The title's grading pass (PS a2f907d8): a R8G8B8A8_UNORM_SRGB resource and view.
+TEST_CASE("RDNA draws: RGBA8 render targets are drawn in the view's format, UNORM or sRGB") {
+    // The title's grading pass (PS a2f907d8): a R8G8B8A8_UNORM_SRGB resource written through a
+    // R8G8B8A8_UNORM view (boot rel-srgb-rt srgb-on: resource 0x1d, view 0x1c).
+    CHECK(rt::rgba8_target_format(29, 28) == 37);
     CHECK(rt::rgba8_target_format(29, 29) == 43);
     CHECK(rt::rgba8_target_format(29, 0) == 43); // no desc: the resource's format
     CHECK(rt::rgba8_target_format(28, 28) == 37); // what the path drew before
     CHECK(rt::rgba8_target_format(28, 0) == 37);
-    // TYPELESS: the image is MUTABLE_FORMAT, the view picks the encoding.
+    CHECK(rt::rgba8_target_format(28, 29) == 43);
     CHECK(rt::rgba8_target_format(27, 28) == 37);
     CHECK(rt::rgba8_target_format(27, 29) == 43);
-    // Negative controls: a view whose format the image cannot take, a TYPELESS view, and formats
-    // the path does not render (R10G10B10A2_UNORM 24, R16G16B16A16_FLOAT 10, B8G8R8A8_UNORM 87).
-    CHECK(rt::rgba8_target_format(28, 29) == 0);
-    CHECK(rt::rgba8_target_format(29, 28) == 0);
+    // Negative controls: a TYPELESS view, views of other formats (B8G8R8A8_UNORM 87,
+    // R10G10B10A2_UNORM 24) and resources that are not RGBA8 (RGBA16F 10, BGRA8 87, RGB10A2 24).
     CHECK(rt::rgba8_target_format(27, 0) == 0);
     CHECK(rt::rgba8_target_format(27, 27) == 0);
-    CHECK(rt::rgba8_target_format(24, 0) == 0);
+    CHECK(rt::rgba8_target_format(29, 87) == 0);
+    CHECK(rt::rgba8_target_format(28, 24) == 0);
     CHECK(rt::rgba8_target_format(10, 10) == 0);
-    CHECK(rt::rgba8_target_format(87, 87) == 0);
+    CHECK(rt::rgba8_target_format(87, 28) == 0);
+    CHECK(rt::rgba8_target_format(24, 0) == 0);
 }

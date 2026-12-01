@@ -420,8 +420,14 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32
             return "mipmapped, array or 3D sampling of a render target is not supported";
         if (source.image == target)
             return "the draw samples its own render target";
+        // RGBA8 images take UNORM and sRGB views (MUTABLE_FORMAT, resource.cpp): the T#'s
+        // encoding decides, as for the render target view (rt::rgba8_target_format).
+        const auto rgba8 = [](uint32_t f) {
+            return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB;
+        };
+        const uint32_t source_format = static_cast<uint32_t>(source.format);
         if (source.width != out.view.width || source.height != out.view.height ||
-            static_cast<uint32_t>(source.format) != out.view.format)
+            (source_format != out.view.format && !(rgba8(source_format) && rgba8(out.view.format))))
             return "T# does not match the render target at its address";
         out.image = reinterpret_cast<uint64_t>(source.image);
         out.owner = *held;
@@ -660,8 +666,9 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     if (!heap_locate(s->rtv[0], &slot) || slot.canonical == nullptr ||
         slot.canonical->kind != DescriptorKind::rtv || !resource_image(slot.canonical->resource, &img))
         return refuse("render target view does not resolve to an image");
-    // RGBA8, UNORM or sRGB: the title's grading pass (PS a2f907d8) writes a 3840x2160
-    // R8G8B8A8_UNORM_SRGB target, which the next pass (PS a88b2180) samples.
+    // RGBA8, drawn in the view's format (UNORM or sRGB): the title's grading pass (PS a2f907d8)
+    // writes its 3840x2160 R8G8B8A8_UNORM_SRGB target through a UNORM view, and the next pass
+    // (PS a88b2180) samples it.
     uint32_t view_dxgi = 0;
     ResourceDesc rd{};
     __builtin_memcpy(&view_dxgi, slot.canonical->view_desc, sizeof view_dxgi);
