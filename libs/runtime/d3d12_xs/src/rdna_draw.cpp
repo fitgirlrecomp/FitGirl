@@ -323,8 +323,13 @@ void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
 }
 
 // Guest dword for the descriptor evaluator: the memory is imported (held by the recording) so the
-// evaluator reads only what a shader could reach.
+// evaluator reads only what a shader could reach. Descriptor heaps are read in place: a heap the
+// runtime allocated is no title memory to import, and the shaders reach it through the heap
+// address they are given (the UI's textured color-transform PS loads its S# from the bound
+// sampler heap: every such draw was refused at this read). The evaluator's reads are CPU-side.
 int read_guest_dword(void* context, uint64_t address, uint32_t* out) {
+    if (heap_read(address, out))
+        return 1;
     auto* l = static_cast<CommandList*>(context);
     return va_import_guest(address, 4, l->ownership) && read_guest(address, out, 4) ? 1 : 0;
 }
@@ -603,9 +608,12 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         return refuse("a stage did not translate");
     if (st.ps_textures > kMaxTextures)
         return refuse("pixel shader samples too many (T#, S#) pairs", st.ps_textures);
-    // Flat pixel-shader inputs (rt::flat_input_refusal): fine on triangle lists and strips when the
-    // vertex stage writes them; the first post-sign-in screens' text draws are such indexed
-    // triangle lists (ps_flat 0x10006 / 0x2000c, boot vulkan-rai12 combined3), refused before.
+    // Flat pixel-shader inputs (rt::flat_input_refusal): fine when something writes every flat
+    // location: the vertex stage on triangle lists and strips (provoking vertex = the first, as
+    // D3D's), rect_list.geom on rect lists (v0 provokes the whole rectangle; it writes the copies
+    // 16 + n). The title's UI color transforms (multiply / add colors per object) are flat
+    // attributes: refusing them left only the untinted white text (the "black and white" first-run
+    // setup screens).
     if (const char* flat = rt::flat_input_refusal(s->topology, st.ps_flat, st.vs_params); flat != nullptr) {
         static constinit uint64_t flat_logged = 0;
         if (rt::should_log(rt::bump(&flat_logged), 32))
@@ -643,14 +651,61 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     // the base vertex, s8 the table of root parameter 0; PS s8 the same table. That root parameter
     // 0 lands in s8 of the VS too is a HYPOTHESIS: the title's VS efc741a5 loads its constant
     // buffer's V# through s8, and its metadata has the same 0x41 record (field 0x302) as the PS
-    // c4ec50ad, whose s8 table is verified. A stage reading any other user SGPR (a root constant,
-    // a second table) is refused: those are not mapped yet. Root constants a stage does not read
-    // do not matter.
-    constexpr uint32_t kVsSupplied = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8);
-    constexpr uint32_t kPsSupplied = 1u << 8;
-    if ((st.vs_user_reads & ~kVsSupplied) != 0 || (st.ps_user_reads & ~kPsSupplied) != 0)
+    // c4ec50ad, whose s8 table is verified.
+    // Root constants named by the stages' metadata (kind 0x2 records: root parameter `param`'s
+    // first constant in user SGPR `sgpr`), and PS s11 (the UI's textured color-transform pixel
+    // shaders load their S# from {s11, 0} + (s9 << 4); their metadata names s9: {0x2, param 1,
+    // sgpr 9}). HYPOTHESES from a diagnostic boot (every refused draw of that kind): the kind 0x2
+    // record's SGPR gets the parameter's first root constant (param 1 held root constants, a small
+    // index below the sampler heap's size), and s11 = the bound sampler heap's address (below
+    // 4 GiB, and 16-byte sampler descriptors match the shift by 4). Each is supplied only when
+    // its source exists: the parameter holding root constants, a bound sampler heap below 4 GiB.
+    // A stage reading any other user SGPR (a second table, an unnamed root constant) is refused:
+    // those are not mapped yet. Root constants a stage does not read do not matter.
+    uint32_t vs_supplied = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8), ps_supplied = 1u << 8;
+    uint32_t root_constant_sgpr[2][16] = {}; // [PS, VS][sgpr]
+    if (st.records_ok)
+        for (uint32_t k = 0; k < 2; ++k)
+            for (uint32_t i = 0; i < st.record_count[k]; ++i) {
+                const GfxRecord& r = st.records[k][i];
+                if (r.kind != 0x2 || r.sgpr == 8 || (k == 1 && r.sgpr < 3) || s->args[r.param].kind != 5)
+                    continue;
+                root_constant_sgpr[k][r.sgpr] = s->consts[r.param][0];
+                (k == 0 ? ps_supplied : vs_supplied) |= 1u << r.sgpr;
+            }
+    uint32_t ps_s11 = 0;
+    if (const uint64_t sampler_heap = heap_base(l->descriptor_heaps[1]);
+        sampler_heap != 0 && (sampler_heap >> 32) == 0 && (ps_supplied & (1u << 11)) == 0) {
+        ps_supplied |= 1u << 11;
+        ps_s11 = static_cast<uint32_t>(sampler_heap);
+    }
+    if ((st.vs_user_reads & ~vs_supplied) != 0 || (st.ps_user_reads & ~ps_supplied) != 0) {
+        // Diagnostic for unmapped user SGPRs: the root arguments, the root constants and the
+        // bound descriptor heaps, to tie each SGPR to its source.
+        static constinit uint64_t shown = 0;
+        if (rt::should_log(rt::bump(&shown), 6)) {
+            Line ln;
+            ln.str("d3d12_xs.dll: unsupplied user SGPRs").kv("vs_reads", st.vs_user_reads)
+                .kv("ps_reads", st.ps_user_reads).kv("pso", reinterpret_cast<uint64_t>(s->pso))
+                .kv("root_sig", reinterpret_cast<uint64_t>(s->root_sig));
+            for (uint32_t i = 0; i < 4; ++i)
+                if (s->args[i].kind != 0) {
+                    ln.str(" arg").dec(i).str("=").dec(s->args[i].kind).str(":").hex(s->args[i].value);
+                    if (s->args[i].kind == 5)
+                        ln.str(" c").dec(i).str("=").hex(s->consts[i][0]).str(",").hex(s->consts[i][1])
+                            .str(",").hex(s->consts[i][2]).str(",").hex(s->consts[i][3]);
+                }
+            for (uint32_t h = 0; h < 2; ++h) {
+                uint32_t type = 0, n = 0, flags = 0;
+                if (l->descriptor_heaps[h] != nullptr && heap_info(l->descriptor_heaps[h], &type, &n, &flags))
+                    ln.str(" heap").dec(h).str("=type ").dec(type).str(" count ").dec(n).str(" base ")
+                        .hex(heap_base(l->descriptor_heaps[h]));
+            }
+            ln.emit();
+        }
         return refuse("a stage reads user SGPRs this path does not supply (VS mask a, PS mask b)",
                       st.vs_user_reads, st.ps_user_reads);
+    }
     const uint64_t table_va = s->args[0].value;
     if ((table_va >> 32) != 0)
         return refuse("pixel-shader table address does not fit 32 bits", table_va);
@@ -661,20 +716,54 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         slot.canonical->kind != DescriptorKind::rtv ||
         !resource_image(slot.canonical->resource, &img) || img.format != VK_FORMAT_R8G8B8A8_UNORM)
         return refuse("render target view does not resolve to an RGBA8 image");
-    // Guest memory the shaders read: the vertex buffer, the descriptor table and the constant
-    // buffer its first V# describes.
-    uint32_t vsharp[4] = {};
-    if (!va_import_guest(s->vb[0].address, s->vb[0].bytes, l->ownership) || !va_import_guest(table_va, 64, l->ownership) ||
-        !read_guest(table_va, vsharp, sizeof vsharp))
+    // Guest memory the shaders read: the vertex buffer, the descriptor table (as far as the
+    // stages' s8 records reach, at least 64 bytes) and the constant buffer of every CBV record in
+    // it (parse_graphics_records). Without usable metadata: one CBV, the table's first four
+    // dwords (the earlier assumption, verified for the first title draws and right for them).
+    uint32_t cbv_offset[2 * kGfxMaxRecords] = {};
+    uint32_t cbv_count = 0;
+    uint64_t table_bytes = 64;
+    if (st.records_ok) {
+        for (uint32_t k = 0; k < 2; ++k)
+            for (uint32_t i = 0; i < st.record_count[k]; ++i) {
+                const GfxRecord& r = st.records[k][i];
+                if (r.kind == 0x2 || r.sgpr != 8) // root constants; other tables are refused above
+                    continue;                      // when a stage reads their SGPR
+                if ((r.offset + r.dwords) * 4ull > table_bytes)
+                    table_bytes = (r.offset + r.dwords) * 4ull;
+                bool seen = false;
+                for (uint32_t j = 0; j < cbv_count; ++j)
+                    seen |= cbv_offset[j] == r.offset;
+                if (r.kind == 0x302 && !seen)
+                    cbv_offset[cbv_count++] = r.offset;
+            }
+    } else {
+        cbv_count = 1;
+    }
+    if (!va_import_guest(s->vb[0].address, s->vb[0].bytes, l->ownership) ||
+        !va_import_guest(table_va, table_bytes, l->ownership))
         return refuse("guest memory of the vertex buffer or the table is not importable", s->vb[0].address, table_va);
-    const uint64_t cb_base = vsharp[0] | (uint64_t{vsharp[1] & 0xffff} << 32);
-    // num_records counts elements of `stride` bytes, or bytes when the stride is 0 (as the
-    // translator's range check). A V# with no records is never dereferenced (every read is out of
-    // range and returns 0), so it needs no memory: the title binds such tables (boot s11).
-    const uint64_t cb_stride = (vsharp[1] >> 16) & 0x3fff;
-    const uint64_t cb_bytes = cb_stride != 0 ? cb_stride * vsharp[2] : vsharp[2];
-    if (cb_bytes != 0 && !va_import_guest(cb_base, cb_bytes, l->ownership))
-        return refuse("constant buffer of the table's first V# is not importable", cb_base, cb_bytes);
+    // The first CBV's V# and buffer are kept for the diagnostics below.
+    uint32_t vsharp[4] = {};
+    uint64_t cb_base = 0, cb_bytes = 0;
+    for (uint32_t j = 0; j < cbv_count; ++j) {
+        uint32_t v[4] = {};
+        if (!read_guest(table_va + cbv_offset[j] * 4ull, v, sizeof v))
+            return refuse("guest memory of the table is not readable", table_va, cbv_offset[j]);
+        const uint64_t base = v[0] | (uint64_t{v[1] & 0xffff} << 32);
+        // num_records counts elements of `stride` bytes, or bytes when the stride is 0 (as the
+        // translator's range check). A V# with no records is never dereferenced (every read is
+        // out of range and returns 0), so it needs no memory: the title binds such tables (s11).
+        const uint64_t stride = (v[1] >> 16) & 0x3fff;
+        const uint64_t bytes = stride != 0 ? stride * v[2] : v[2];
+        if (bytes != 0 && !va_import_guest(base, bytes, l->ownership))
+            return refuse("constant buffer of a table V# is not importable (a base, b bytes)", base, bytes);
+        if (j == 0) {
+            __builtin_memcpy(vsharp, v, sizeof v);
+            cb_base = base;
+            cb_bytes = bytes;
+        }
+    }
     {
         static constinit uint64_t shown = 0;
         if (rt::should_log(rt::bump(&shown), 4)) {
@@ -746,10 +835,14 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     for (unsigned i = 0; i < 4; ++i)
         d.blend_constants[i] = s->blend_factor_set ? s->blend_factor[i] : 1.0f;
     if (rect) {
-        // The geometry shader passes locations 0..n-1: the vertex outputs must be exactly those.
-        const uint32_t m = st.vs_params;
-        if (m == 0 || (m & (m + 1)) != 0 || m > 0xff || (st.ps_smooth & ~m) != 0)
-            return refuse("vertex outputs are not locations 0..n-1 (rect list emulation)", m, st.ps_smooth);
+        // The geometry shader passes locations 0..n-1 and writes their flat copies 16..16+n-1
+        // itself: the vertex outputs below 16 must be exactly 0..n-1 (the copies the vertex
+        // shader also writes at 16 + n go unread), and the pixel shader may read only those.
+        const uint32_t m = st.vs_params & 0xffff;
+        const uint32_t reads_low = st.ps_smooth | (st.ps_flat & 0xffff), copies = st.ps_flat >> 16;
+        if (m == 0 || (m & (m + 1)) != 0 || m > 0xff || (reads_low & ~m) != 0 || (copies & ~m) != 0)
+            return refuse("vertex outputs are not locations 0..n-1 (rect list emulation)", st.vs_params,
+                          st.ps_smooth | st.ps_flat);
         d.gs_params = static_cast<uint32_t>(__builtin_popcount(m));
     }
     d.image = reinterpret_cast<uint64_t>(img.image);
@@ -765,6 +858,15 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     push[2] = 0;
     push[8] = static_cast<uint32_t>(table_va); // VS s8: root parameter 0 (HYPOTHESIS, above)
     push[16 + 8] = static_cast<uint32_t>(table_va);
+    // Root constants named by the metadata, then PS s11 (HYPOTHESES, above).
+    for (uint32_t r = 0; r < 16; ++r) {
+        if ((ps_supplied >> r) & 1 && r != 8)
+            push[16 + r] = root_constant_sgpr[0][r];
+        if ((vs_supplied >> r) & 1 && r > 2 && r != 8)
+            push[r] = root_constant_sgpr[1][r];
+    }
+    if (ps_s11 != 0)
+        push[16 + 11] = ps_s11;
     Sampled sampled;
     LateBinding* late = nullptr;
     VkDescriptorSet set = VK_NULL_HANDLE;
