@@ -2,76 +2,88 @@
 // Rectangle list emulation (AMD RECTLIST: three vertices v0, v1, v2 are three corners of a
 // rectangle, v1 being the corner between v0 and v2; the fourth is v3 = v0 + v2 - v1, and every
 // vertex output is interpolated linearly over the rectangle). One input triangle (v0, v1, v2) is
-// emitted as the strip v1, v0, v2, v3 = triangles (v1, v0, v2) and (v0, v2, v3), which cover the
-// parallelogram exactly. Built once per count NP (1..8) of vec4 vertex outputs at locations
-// 0..NP-1 (the vertex shader's parameters); flat (provoking vertex) attributes are not supported.
+// emitted as two separate triangles (v0, v1, v2) and (v0, v2, v3), which cover the parallelogram
+// exactly. Built once per count NP (1..8) of vec4 vertex outputs at locations 0..NP-1 (the vertex
+// shader's parameters).
+//
+// Flat attributes (v_interp_mov P0 in the title's pixel shaders): both triangles start at v0, so
+// v0 is the provoking vertex of every fragment of the rectangle (Vulkan's default first-vertex
+// provoking mode). That the console's rect list takes its flat values from v0 is a HYPOTHESIS
+// (the AMD guides do not state it); the title's UI color transforms carry the same value on all
+// three vertices, where the choice does not matter.
+// A pixel shader that reads attribute n both flat and interpolated reads its flat copy at location
+// 16 + n (translator ABI 12). The copy holds the same value as location n, so it is written here
+// from input n for every n < NP; copies the pixel shader does not read are unused outputs.
 layout(triangles) in;
-layout(triangle_strip, max_vertices = 4) out;
+layout(triangle_strip, max_vertices = 6) out;
+#define PARAM(n)                                                                                   \
+    layout(location = n) in vec4 vin##n[3];                                                       \
+    layout(location = n) out vec4 vout##n;                                                        \
+    layout(location = 16 + n) out vec4 vcopy##n;
+#define EMIT(n)                                                                                    \
+    vout##n = fourth ? vin##n[0] + vin##n[2] - vin##n[1] : vin##n[i];                             \
+    vcopy##n = vout##n;
 #if NP > 0
-layout(location = 0) in vec4 vin0[3];
-layout(location = 0) out vec4 vout0;
+PARAM(0)
 #endif
 #if NP > 1
-layout(location = 1) in vec4 vin1[3];
-layout(location = 1) out vec4 vout1;
+PARAM(1)
 #endif
 #if NP > 2
-layout(location = 2) in vec4 vin2[3];
-layout(location = 2) out vec4 vout2;
+PARAM(2)
 #endif
 #if NP > 3
-layout(location = 3) in vec4 vin3[3];
-layout(location = 3) out vec4 vout3;
+PARAM(3)
 #endif
 #if NP > 4
-layout(location = 4) in vec4 vin4[3];
-layout(location = 4) out vec4 vout4;
+PARAM(4)
 #endif
 #if NP > 5
-layout(location = 5) in vec4 vin5[3];
-layout(location = 5) out vec4 vout5;
+PARAM(5)
 #endif
 #if NP > 6
-layout(location = 6) in vec4 vin6[3];
-layout(location = 6) out vec4 vout6;
+PARAM(6)
 #endif
 #if NP > 7
-layout(location = 7) in vec4 vin7[3];
-layout(location = 7) out vec4 vout7;
+PARAM(7)
 #endif
-void emit(int a, int b, int c, bool fourth) {
-    gl_Position = fourth ? gl_in[a].gl_Position + gl_in[c].gl_Position - gl_in[b].gl_Position
-                         : gl_in[a].gl_Position;
+// Input vertex i, or the fourth corner v0 + v2 - v1.
+void emit(int i, bool fourth) {
+    gl_Position = fourth ? gl_in[0].gl_Position + gl_in[2].gl_Position - gl_in[1].gl_Position
+                         : gl_in[i].gl_Position;
 #if NP > 0
-    vout0 = fourth ? vin0[a] + vin0[c] - vin0[b] : vin0[a];
+    EMIT(0)
 #endif
 #if NP > 1
-    vout1 = fourth ? vin1[a] + vin1[c] - vin1[b] : vin1[a];
+    EMIT(1)
 #endif
 #if NP > 2
-    vout2 = fourth ? vin2[a] + vin2[c] - vin2[b] : vin2[a];
+    EMIT(2)
 #endif
 #if NP > 3
-    vout3 = fourth ? vin3[a] + vin3[c] - vin3[b] : vin3[a];
+    EMIT(3)
 #endif
 #if NP > 4
-    vout4 = fourth ? vin4[a] + vin4[c] - vin4[b] : vin4[a];
+    EMIT(4)
 #endif
 #if NP > 5
-    vout5 = fourth ? vin5[a] + vin5[c] - vin5[b] : vin5[a];
+    EMIT(5)
 #endif
 #if NP > 6
-    vout6 = fourth ? vin6[a] + vin6[c] - vin6[b] : vin6[a];
+    EMIT(6)
 #endif
 #if NP > 7
-    vout7 = fourth ? vin7[a] + vin7[c] - vin7[b] : vin7[a];
+    EMIT(7)
 #endif
     EmitVertex();
 }
 void main() {
-    emit(1, 0, 2, false);
-    emit(0, 0, 0, false);
-    emit(2, 0, 0, false);
-    emit(0, 1, 2, true);
+    emit(0, false);
+    emit(1, false);
+    emit(2, false);
+    EndPrimitive();
+    emit(0, false);
+    emit(2, false);
+    emit(0, true);
     EndPrimitive();
 }
