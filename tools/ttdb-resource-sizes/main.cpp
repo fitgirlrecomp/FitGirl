@@ -164,8 +164,11 @@ Plan plan_levels(const Pack& p, uint32_t page, uint64_t footprint, const rt::Tex
                  bool* checked) {
     *checked = false;
     rt::ResourceTiling r{};
-    if (footprint % rt::kTileBytes != 0 || !rt::resource_tiling(t, &r) ||
-        uint64_t{r.total_tiles} * rt::kTileBytes != footprint)
+    // The title reads the levels our tiling describes whether or not its tile count matches the
+    // pack: a mismatch is simulated, not skipped (skipping hid story000 ttdb_vfx record 14, 2048x1024
+    // BC7: 43 tiles against a 44-tile footprint, the base level read as 1 tile of a 2-tile zlib
+    // chunk: boot t12-xglayout's int3).
+    if (footprint % rt::kTileBytes != 0 || !rt::resource_tiling(t, &r))
         return Plan::ok;
     if (streamed == 0 || streamed > r.standard_mips || streamed >= r.mips)
         return Plan::ok; // read whole (the size check), or not describable as levels

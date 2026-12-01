@@ -136,7 +136,8 @@ if(HARNESS_HAVE_DXIL_SPIRV AND HARNESS_SHADER_CORPUS_DIR AND HARNESS_SHADER_CORP
 endif()
 
 # This layer's texture sizes against the title's ttdb packs (outside the repository: set
-# HARNESS_TTDB_DIR to the game's data/ttdb directory): no resource read may hit the title's
+# HARNESS_TTDB_DIR to the package root, which also holds the pack/*/data/ttdb story and DLC packs
+# the title streams after the legal terms, 57 in all; data/ttdb alone has 46): no resource read may hit the title's
 # compressed-chunk read-planning assertion (tools/ttdb-resource-sizes/main.cpp). CPU only.
 # A contract test (label contract, docs/decisions/contract-tests.md): always registered, skipped
 # (77) without the packs; HARNESS_TTDB_DIR in the environment overrides the configured directory.
