@@ -19,13 +19,13 @@ TEST_CASE("XG resource layout: the title's video planes (R8, 3840x2160 and 1920x
     const rt::TextureShape y{3, 3840, 2160, 1, 1, 61};
     REQUIRE(rt::xg_resource_layout(y, out));
     // The fields the title hands to the Bink decoder: plane offset 0, row pitch 3840.
-    CHECK(get64(out, 0x38 + 0x08) == 0);
-    CHECK(get32(out, 0x38 + 0x1c) == 3840);
-    CHECK(get64(out, 0x38 + 0x00) == 3840ull * 2160);
-    CHECK(get64(out, 0x38 + 0x10) == 3840ull * 2160);
+    CHECK(get64(out, 0x50 + 0x08) == 0);
+    CHECK(get32(out, 0x50 + 0x1c) == 3840);
+    CHECK(get64(out, 0x50 + 0x00) == 3840ull * 2160);
+    CHECK(get64(out, 0x50 + 0x10) == 3840ull * 2160);
     const rt::TextureShape c{3, 1920, 1080, 1, 1, 61};
     REQUIRE(rt::xg_resource_layout(c, out));
-    CHECK(get32(out, 0x38 + 0x1c) == 1920);
+    CHECK(get32(out, 0x50 + 0x1c) == 1920);
 }
 
 TEST_CASE("XG resource layout: every mip record agrees with subresource_layout") {
@@ -34,17 +34,18 @@ TEST_CASE("XG resource layout: every mip record agrees with subresource_layout")
     REQUIRE(rt::xg_resource_layout(t, out));
     const uint32_t mips = rt::mip_count(t);
     CHECK(get32(out, 0x10) == mips);
+    CHECK(get32(out, 0x1b38) == 3); // dimension
     for (uint32_t m = 0; m < mips; ++m) {
         rt::SubresourceLayout l{};
         REQUIRE(rt::subresource_layout(t, m, &l));
-        const uint32_t r = 0x38 + m * 0x70;
+        const uint32_t r = 0x50 + m * 0x70;
         CHECK(get64(out, r + 0x08) == l.offset);
         CHECK(get32(out, r + 0x1c) == l.row_pitch);
         CHECK(get64(out, r + 0x10) == l.slice_pitch);
     }
     // Records past the last mip are zero.
-    CHECK(get64(out, 0x38 + mips * 0x70 + 0x08) == 0);
-    CHECK(get32(out, 0x38 + mips * 0x70 + 0x1c) == 0);
+    CHECK(get64(out, 0x50 + mips * 0x70 + 0x08) == 0);
+    CHECK(get32(out, 0x50 + mips * 0x70 + 0x1c) == 0);
 }
 
 TEST_CASE("XG resource layout: negative controls") {

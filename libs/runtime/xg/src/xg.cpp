@@ -95,7 +95,7 @@ uint32_t computer_release(Computer* c) {
 
 // Method 2: GetResourceLayout(this, XG_RESOURCE_LAYOUT* out) -> HRESULT (rt/xg_layout.hpp). The
 // title's video player (exe+0x145121980) calls slot 2 with a 0x1b40-byte buffer and copies
-// 0x6c8 bytes of it; the per-mip offset and row pitch it reads there become the Bink decoder's
+// plane 0 (0x6c8 bytes at +0x18); the per-mip offset and row pitch it reads there become the Bink decoder's
 // plane pointers and pitches. Slot 2 used to be Release (COM order): the call freed the computer,
 // the title's following slot 1 call AddRef'ed freed memory, and the buffer stayed uninitialised
 // (Bink got BufferPitch 0 and a misaligned plane, boots c11/c21).
@@ -115,7 +115,7 @@ HRESULT computer_resource_layout(Computer* c, uint8_t* out) {
             .kv("depth_or_array", c->shape.depth_or_array_size)
             .kv("mips", c->shape.mip_levels)
             .kv("format", c->shape.format)
-            .kv("mip0_pitch", ok ? static_cast<uint32_t>(out[0x54] | out[0x55] << 8 | out[0x56] << 16 | out[0x57] << 24) : 0u)
+            .kv("mip0_pitch", ok ? static_cast<uint32_t>(out[0x6c] | out[0x6d] << 8 | out[0x6e] << 16 | out[0x6f] << 24) : 0u)
             .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
             .str(ok ? "" : " (not describable: stop)")
             .emit();
