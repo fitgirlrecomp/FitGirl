@@ -440,6 +440,56 @@ __attribute__((noinline)) void draw_log_texel_peek(Line& ln, uint64_t address) {
     }
 }
 
+// Video capture (diagnostic, D3D12XS_VIDEO_DUMP_PS=<pixel shader hash, hex>): the descriptor
+// table of the latest recorded draw with that pixel shader is kept; at each periodic frame dump
+// (rdna_video_dump) the table's 2D T#s at +0x20, +0x40, +0x60 are read back through the GPU
+// page mappings and written with dump_blob ("txplane-<table offset / 0x20>", D3D12XS_IMAGE_DUMP), with the CB of the V# at
+// +0xc0 logged, so a presented frame can be recomputed on the CPU from the decoded planes.
+constinit uint64_t g_vdump_ps = 0, g_vdump_table = 0;
+constinit int g_vdump_parsed = 0;
+uint64_t video_dump_ps() {
+    if (g_vdump_parsed == 0) {
+        char v[24] = {};
+        const rt::DWORD n = GetEnvironmentVariableA("D3D12XS_VIDEO_DUMP_PS", v, sizeof v);
+        uint64_t h = 0;
+        for (rt::DWORD i = 0; i < n; ++i) {
+            const char c = v[i];
+            h = h * 16 + static_cast<uint64_t>(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0);
+        }
+        g_vdump_ps = h;
+        g_vdump_parsed = 1;
+    }
+    return g_vdump_ps;
+}
+__attribute__((noinline)) void video_note_draw(const void* pso, uint64_t table) {
+    const uint64_t want = video_dump_ps();
+    if (want == 0)
+        return;
+    const uint8_t* code = nullptr;
+    uint64_t bytes = 0, hash = 0;
+    if (final_pipeline_isa(pso, 0, &code, &bytes, &hash) && hash == want)
+        __atomic_store_n(&g_vdump_table, table, __ATOMIC_RELEASE);
+}
+// Copies [va, va + bytes) as the GPU sees it (GPU page mappings first) into `out`.
+bool read_gpu_view(uint64_t va, uint8_t* out, uint64_t bytes) {
+    for (uint64_t done = 0; done < bytes;) {
+        uint64_t cpu = 0, n = 0;
+        if (gpu_alias_run(va + done, bytes - done, &cpu, &n)) {
+            if (!read_guest(cpu, out + done, n))
+                return false;
+            done += n;
+        } else {
+            uint64_t step = 0x10000 - ((va + done) & 0xffff);
+            if (step > bytes - done)
+                step = bytes - done;
+            if (!read_guest(va + done, out + done, step))
+                return false;
+            done += step;
+        }
+    }
+    return true;
+}
+
 void refuse(const char* why, uint64_t a = 0, uint64_t b = 0) {
     static constinit uint64_t n = 0;
     stats::add(stats::kRdnaDrawsRefused);
@@ -1152,6 +1202,7 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     }
     stats::add(stats::kRdnaDrawsRecorded);
     trace_target(d.owner, d.width, d.height, index != nullptr);
+    video_note_draw(s->pso, table_va);
     if (const void* logged_pso = nullptr; const uint64_t seq = draw_log_take(&logged_pso)) {
         Line ln;
         ln.str("d3d12_xs.dll: draw-log").kv("seq", seq);
@@ -1232,7 +1283,50 @@ void rdna_pipeline_bound(CommandList* l, const void* final_pipeline) {
         s->pso = final_pipeline;
 }
 
+__attribute__((noinline)) void rdna_video_dump() {
+    const uint64_t table = __atomic_load_n(&g_vdump_table, __ATOMIC_ACQUIRE);
+    if (video_dump_ps() == 0 || table == 0)
+        return;
+    uint32_t t[64] = {};
+    if (!read_guest(table, t, sizeof t))
+        return;
+    Line ln;
+    ln.str("d3d12_xs.dll: video capture").kv("table", table);
+    const uint32_t offs[3] = {0x20u, 0x40u, 0x60u};
+    for (uint32_t off : offs) {
+        TextureView v{};
+        char why[96] = {};
+        if (!describe_texture(t + off / 4, &v, why, sizeof why)) {
+            ln.str(" T#").hex(off).str("=undescribed");
+            continue;
+        }
+        const uint64_t bytes = uint64_t{v.width} * v.height * (v.texel_bytes ? v.texel_bytes : 1);
+        auto* buf = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+        if (buf == nullptr)
+            continue;
+        char kind[48] = "txplane-";
+        kind[8] = static_cast<char>('0' + off / 0x20);
+        kind[9] = 0;
+        const uint64_t h = read_gpu_view(v.address, buf, bytes) ? dump_blob(kind, buf, bytes) : 0;
+        HeapFree(GetProcessHeap(), 0, buf);
+        ln.str(" T#").hex(off).str("=").hex(v.address).str(":").dec(v.width).str("x").dec(v.height)
+            .str(":vk").dec(v.format).str(":blob").hex(h);
+    }
+    ln.emit();
+    // The CB of the V# at table + 0xc0 (36 dwords: the matrix, offsets, 0x70 LUT switch, 0x80 Y floor).
+    const uint64_t cb = t[0xc0 / 4] | (uint64_t{t[0xc0 / 4 + 1] & 0xffff} << 32);
+    uint32_t c[36] = {};
+    if (read_guest(cb, c, sizeof c)) {
+        Line l2;
+        l2.str("d3d12_xs.dll: video capture cb").kv("address", cb).str(":");
+        for (uint32_t i = 0; i < 36; ++i)
+            l2.str(" ").hex_digits(c[i], 8);
+        l2.emit();
+    }
+}
+
 void rdna_trace_dump(const void* presented) {
+    rdna_video_dump();
     TracedTarget taken[16];
     AcquireSRWLockExclusive(&g_targets_lock);
     for (uint32_t i = 0; i < 16; ++i) {
