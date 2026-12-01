@@ -17,6 +17,16 @@ with only xg_xs.dll / xgameruntime.dll rebuilt from nexus-int + these commits.
 | t14-feature | + c72b908 feature query absent | feature query answered (297.5 s); **int3 exe+0x144ffd879 at 300.5 s**: ttdb_peds_3_3 record 3616, 4x2048 BC1 single mip, 1 tile read of an 8-tile chunk |
 | t15-singlemip | + 4515dd5 no tail for a single mip | no int3; 2 handled title AVs at 302 s (run went on); dark navy until **stub d3d12_xs ClearDepthStencilView(unsupported form) at 322.5 s** (list slot 51, flags 2 = stencil only, no rects, the title's first DSV clear, caller exe+0x1450a64b3): Vulkan's |
 
+**t15 stop decoded (2026-12-01, resumed session): Vulkan's, requested as RAI-22.** The DSV of the
+clear (index 0x435) is on a 256x256 R32G8X24_TYPELESS (19) texture: `texture has no image backing:
+DXGI format has no Vulkan mapping yet ... format=0x13` right before the stub. d3d12_xs maps only
+39/40 to D32_SFLOAT; the title's DSVs are format 20 (D32_FLOAT_S8X24_UINT, on its 2560x1440 and
+3840x2160 depth buffers too, SRV'd as 21) and 55 (D16_UNORM), all unmapped. The 2 AVs at 302 s
+were both `xmem: access inside a remap window retried` (handled by design, not a defect). CPU suite
+at 28df936: 58/58 (ttdb skipped). With HARNESS_TTDB_DIR on this branch alone the oracle fails
+sizes (3403 stops: vulkan's resource_size fix isn't on this branch), level reads 0 stops: the
+contract passes only on the integration tree, as intended.
+
 1. **t11 AV (exe+0x14325936e) = our XG computer ABI.** The title releases computers through slot 1
    (exe+0x14034428d, 0x1416f7233, 0x145121a8f) and calls slot 2 = GetResourceLayout with a
    0x1b40-byte XG_RESOURCE_LAYOUT (lock exe+0x145121a84; readback object exe+0x140979c9f; both
@@ -200,7 +210,10 @@ GPU lock. Last full suite: 116/116 at the start (needs DISPLAY=:1 for the swapch
 
 ## Next
 
-1. After the size fix: boot (GPU, once allowed and disk above the 12 GiB guard) and look for the
+0. When RAI-22 (Vulkan: depth-stencil formats + stencil DSV clear) lands: rebuild the scratch
+   combination on vulkan/compat head (8af6398 or later) + nexus 28df936, boot the t15 route, find
+   the stop after 322 s; then the >= 5 consecutive cold runs to the main loading screen (RAI-18).
+1. (done) After the size fix: boot (GPU, once allowed and disk above the 12 GiB guard) and look for the
    next stop; then the progression items (stuck title states, platform services).
 2. The remaining xmem split case (different page into a slot of a multi-page view). Host
    limits measured with out/scratch/host_window.c (Proton 10, CPU only): the plain split reads
