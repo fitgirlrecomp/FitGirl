@@ -387,6 +387,29 @@ void start(void) {
                     ((gs_close1_fn)gs->vtable[24])(gs, u);
                     g_blobs = 0;
                     pass &= ok("s5 no blob left", ((gs_enum_blobs_fn)gs->vtable[18])(gs, c, 0, on_blob) == 0 && g_blobs == 0);
+                    {
+                        /* s6: the title's blob name has spaces ("Save Game Header", written to its
+                           "Player" container after the legal terms, boot t9-terms). */
+                        static unsigned long long buf[16];
+                        const char* names[1] = {"Save Game Header"};
+                        unsigned count = 1;
+                        gs_blob* b = (gs_blob*)buf;
+                        pass &= ok("s6 blob name with spaces written",
+                                   ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 &&
+                                   ((gs_write_fn)gs->vtable[25])(gs, u, "Save Game Header", "hdr", 3) == 0 &&
+                                   ((gs_submit_fn)gs->vtable[27])(gs, u) == 0);
+                        ((gs_close1_fn)gs->vtable[24])(gs, u);
+                        g_blobs = 0;
+                        pass &= ok("s6 it is enumerated and reads back",
+                                   ((gs_blobs_fn)gs->vtable[19])(gs, c, "Save ", 0, on_blob) == 0 && g_blobs == 1 &&
+                                   g_blob_size == 3 && ((gs_read_fn)gs->vtable[20])(gs, c, names, &count, sizeof buf, b) == 0 &&
+                                   b[0].size == 3 && b[0].data[0] == 'h' && streq(b[0].name, "Save Game Header"));
+                        pass &= ok("s6 deleted again",
+                                   ((gs_update_fn)gs->vtable[23])(gs, c, "Slot 2", &u) == 0 &&
+                                   ((gs_delete_fn)gs->vtable[26])(gs, u, "Save Game Header") == 0 &&
+                                   ((gs_submit_fn)gs->vtable[27])(gs, u) == 0);
+                        ((gs_close1_fn)gs->vtable[24])(gs, u);
+                    }
                     ((gs_close1_fn)gs->vtable[17])(gs, c);
                     ((gs_close_fn)gs->vtable[6])(gs, save);
                 }

@@ -204,6 +204,7 @@ HRESULT open_file(const Object* self, const wchar_t* path, const void* iid, void
 }
 
 void setup() {
+    setup_title_diag();
     init_vtable(g_vt_factory);
     setup_queues(g_vt_factory);
     g_vt_factory[4] = reinterpret_cast<void*>(&open_file);

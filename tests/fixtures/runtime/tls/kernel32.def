@@ -30,3 +30,6 @@ EXPORTS
     SetEnvironmentVariableA
     GetCurrentThreadId
     CreateDirectoryW
+    AddVectoredExceptionHandler
+    GetEnvironmentVariableA
+    VirtualProtect

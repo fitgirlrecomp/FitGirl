@@ -231,6 +231,22 @@ bool valid_container_name(const char* n) {
     return len != 0 && !(len <= 2 && n[0] == '.'); // not "." or ".."
 }
 
+// Blob names: the container set plus inner spaces. The title writes "Save Game Header" (exe
+// .rdata 0x14677e1da) into its "Player" container once the legal terms are confirmed (boot
+// t9-terms); blobs are files here, so no leading or trailing space or dot (Windows drops those
+// from file names, and the name would not read back).
+bool valid_blob_name(const char* n) {
+    uint32_t len = 0;
+    for (; n[len] != 0; ++len) {
+        const char c = n[len];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-' || c == ' ';
+        if (!ok || len >= 255)
+            return false;
+    }
+    return len != 0 && n[0] != ' ' && n[0] != '.' && n[len - 1] != ' ' && n[len - 1] != '.';
+}
+
 // FILETIME (100 ns since 1601) to time_t.
 int64_t to_time_t(uint32_t low, uint32_t high) {
     const uint64_t ft = (uint64_t{high} << 32) | low;
@@ -344,8 +360,9 @@ bool valid_update(const SaveUpdate* u) {
     return u != nullptr && u->magic == kUpdateMagic;
 }
 
-// ASCII name from a UTF-16 file name; false when it is not plain ASCII of the safe set.
-bool narrow_name(const wchar_t* w, char* out, uint32_t cap) {
+// ASCII name from a UTF-16 file name; false when it is not plain ASCII of the safe set (the
+// container set, or with `blob` the blob set).
+bool narrow_name(const wchar_t* w, char* out, uint32_t cap, bool blob = false) {
     uint32_t i = 0;
     for (; w[i] != 0; ++i) {
         if (i + 1 >= cap || w[i] > 0x7e)
@@ -353,7 +370,7 @@ bool narrow_name(const wchar_t* w, char* out, uint32_t cap) {
         out[i] = static_cast<char>(w[i]);
     }
     out[i] = 0;
-    return valid_container_name(out);
+    return blob ? valid_blob_name(out) : valid_container_name(out);
 }
 
 bool starts_with(const char* s, const char* prefix) {
@@ -522,7 +539,7 @@ HRESULT enumerate_blobs(const SaveContainer* c, const char* prefix, void* contex
     if (find != reinterpret_cast<void*>(-1)) {
         do {
             char name[256];
-            if ((fd.attributes & 0x10) != 0 || !narrow_name(fd.name, name, sizeof name))
+            if ((fd.attributes & 0x10) != 0 || !narrow_name(fd.name, name, sizeof name, true))
                 continue;
             uint32_t n = 0;
             while (name[n] != 0)
@@ -591,7 +608,7 @@ HRESULT read_blobs(const SaveContainer* c, const char* const* names, uint32_t co
         return kInvalidArg;
     size_t at = sizeof(Blob) * count;
     for (uint32_t i = 0; i < count; ++i) {
-        if (names[i] == nullptr || !valid_container_name(names[i]))
+        if (names[i] == nullptr || !valid_blob_name(names[i]))
             return kInvalidArg;
         uint32_t bytes = 0;
         void* h = open_blob(c, names[i], &bytes);
@@ -781,7 +798,7 @@ HRESULT add_op(SaveUpdate* u, const char* name, const uint8_t* data, size_t size
                void* caller) {
     if (!valid_update(u) || name == nullptr || (!remove && data == nullptr && size != 0))
         return kInvalidArg;
-    if (!valid_container_name(name))
+    if (!valid_blob_name(name))
         rt::stub("xgameruntime.dll", "XGameSave blob name outside the safe set", caller,
                  reinterpret_cast<uint64_t>(name), 0, 0, 0);
     if (u->count == kMaxOps || size > 0xffffffffu) {
