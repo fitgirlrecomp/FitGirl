@@ -63,6 +63,8 @@ TEST_CASE("RDNA draws: A8_UNORM targets are drawn as A8 and sampled through thei
     CHECK(rt::color_target_format(rt::kVkA8Unorm));
     CHECK(rt::color_target_format(83)); // R16G16_SFLOAT (boot a3)
     CHECK(rt::color_target_format(16)); // R8G8_UNORM (boot a4)
+    CHECK(rt::color_target_format(8));  // A1R5G5B5_UNORM_PACK16 (boot a10)
+    CHECK(rt::color_target_format(4));  // R5G6B5_UNORM_PACK16
     // The console's T# of an A8 resource: 8-bit format, dst_sel 0,0,0,R (ZERO ZERO ZERO R).
     uint32_t sw[4] = {1, 1, 1, 3};
     CHECK(rt::render_target_sampled_view(rt::kVkA8Unorm, rt::kVkR8Unorm, sw) == rt::kVkA8Unorm);

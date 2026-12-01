@@ -30,7 +30,7 @@ inline constexpr uint32_t kVkA8Unorm = 1000470001, kVkR8Unorm = 9;
 
 // Color render targets of the RDNA draw path. VkFormat numbers (vulkan_core.h) so the rules stay
 // freestanding: 37 R8G8B8A8_UNORM, 43 R8G8B8A8_SRGB, 44 B8G8R8A8_UNORM, 50 B8G8R8A8_SRGB,
-// 64 A2B10G10R10_UNORM_PACK32, 97 R16G16B16A16_SFLOAT, 76 R16_SFLOAT, 83 R16G16_SFLOAT, 16 R8G8_UNORM, 100 R32_SFLOAT,
+// 64 A2B10G10R10_UNORM_PACK32, 97 R16G16B16A16_SFLOAT, 76 R16_SFLOAT, 83 R16G16_SFLOAT, 16 R8G8_UNORM, 4 R5G6B5_UNORM_PACK16, 8 A1R5G5B5_UNORM_PACK16, 100 R32_SFLOAT,
 // 103 R32G32_SFLOAT, 109 R32G32B32A32_SFLOAT, 122 B10G11R11_UFLOAT_PACK32, 9 R8_UNORM,
 // 1000470001 A8_UNORM_KHR. Every one is a mandatory COLOR_ATTACHMENT + BLEND format in Vulkan 1.3
 // except the 32-bit float ones (blend optional: checked by the backend when the draw blends),
@@ -38,7 +38,7 @@ inline constexpr uint32_t kVkA8Unorm = 1000470001, kVkR8Unorm = 9;
 // the backend only creates such images when the device has it as an attachment).
 constexpr bool color_target_format(uint32_t vk) {
     switch (vk) {
-    case 9: case 16: case 37: case 43: case 44: case 50: case 64: case 76: case 83: case 97: case 100: case 103:
+    case 4: case 8: case 9: case 16: case 37: case 43: case 44: case 50: case 64: case 76: case 83: case 97: case 100: case 103:
     case 109: case 122: case kVkA8Unorm:
         return true;
     default:
