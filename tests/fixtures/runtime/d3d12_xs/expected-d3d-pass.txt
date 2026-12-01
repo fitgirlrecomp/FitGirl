@@ -26,11 +26,13 @@ v12 allocator Release -> 0 observed=1 expected=1 ok
 v15 placed resource at a test-owned address observed=1 expected=1 ok
 v15 GetGPUVirtualAddress is the address observed=1 expected=1 ok
 v15 Map returns the address observed=1 expected=1 ok
-v15 GetDesc (return buffer first) copies the desc observed=1 expected=1 ok
+v15 GetDesc (this, return buffer) copies the desc observed=1 expected=1 ok
+v15 the resource is intact after GetDesc observed=1 expected=1 ok
 v15 resource Release -> 0 observed=1 expected=1 ok
 v16 CreateDescriptorHeap(1024 views) observed=1 expected=1 ok
 v16 CPU and GPU handles are the same address observed=1 expected=1 ok
 v16 GetDesc copies the desc observed=1 expected=1 ok
+v16 GetDesc in the other order copies it too, heap intact observed=1 expected=1 ok
 v16 heap Release -> 0 observed=1 expected=1 ok
 v17 heap over title memory observed=1 expected=1 ok
 v17 heap start is the title's address observed=1 expected=1 ok
@@ -42,17 +44,30 @@ v18 null SRV: destination slot bytes are zero observed=1 expected=1 ok
 v18 null SRV: neighbouring slots unchanged observed=1 expected=1 ok
 v18 null UAV: destination slot zero, neighbours unchanged observed=1 expected=1 ok
 v18 SRV at address (slot 70): guest slot zero, neighbours unchanged observed=1 expected=1 ok
+v18 slot 70 structured buffer: V# observed=1 expected=1 ok
+v18 slot 70 aligned Texture2D: T# observed=1 expected=1 ok
 v18 placed buffer for a UAV observed=1 expected=1 ok
-v18 raw buffer UAV: guest slot zero, neighbours unchanged observed=1 expected=1 ok
+v18 raw buffer UAV: guest slot holds its V#, neighbours unchanged observed=1 expected=1 ok
+v18 typed buffer UAV: V# with the element stride observed=1 expected=1 ok
 v18 placed buffer Release -> 0 observed=1 expected=1 ok
 v18 view heap Release -> 0 observed=1 expected=1 ok
 v19 allocation info returns the buffer observed=1 expected=1 ok
 v19 buffer: 128 KiB, 64 KiB aligned observed=1 expected=1 ok
-v19 256x256 RGBA8: 256 KiB, 64 KiB aligned observed=1 expected=1 ok
+v19 256x256 RGBA8 asked with Alignment 4096 (small resource, 64 tiles): 256 KiB, 64 KiB aligned observed=1 expected=1 ok
+v19 64x64 RGBA8 asked with Alignment 4096 (4 tiles): 16 KiB, 4 KiB aligned observed=1 expected=1 ok
+v19 the same with Alignment 0: 64 KiB aligned observed=1 expected=1 ok
+v19 a render target asking for 4096 still gets 64 KiB observed=1 expected=1 ok
 v19 invalid desc: SizeInBytes = UINT64_MAX observed=1 expected=1 ok
 v20 committed 256x256 RGBA8 texture observed=1 expected=1 ok
 v20 committed memory is 64 KiB aligned and writable observed=1 expected=1 ok
-v20 Texture2D SRV of the committed texture: slot written, neighbour kept observed=1 expected=1 ok
+v20 Texture2D SRV of the committed texture: slot holds its T# observed=1 expected=1 ok
+v20 integer SRV (not encodable): null T#; neighbour slot kept observed=1 expected=1 ok
+v20b Texture3D UAV of a 32x32x8 R32_UINT texture: slot holds its storage T# observed=1 expected=1 ok
+v20b Texture2D UAV of the RGBA8 texture: the SRV's T# words observed=1 expected=1 ok
+v20b Texture1DArray UAV (outside the encoder): null T# observed=1 expected=1 ok
+v20 SRV from mip 2: T# of the 16x16 texture at mip 2's offset, 2 levels observed=1 expected=1 ok
+v20 2DArray SRV from slice 2: T# at slice 2's offset, 2 layers, 7 levels observed=1 expected=1 ok
+v20 array SRV of part of the mip chain from slice 1: refused (null T#) observed=1 expected=1 ok
 v20 RTV of the committed texture and a null RTV observed=1 expected=1 ok
 v20 committed resource Release -> 0 observed=1 expected=1 ok
 v21 serialize 1.1 root signature observed=1 expected=1 ok

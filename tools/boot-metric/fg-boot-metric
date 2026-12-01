@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""fg-boot-metric: how far a title boot got, and why it stopped (ADR-0001 section 3.6).
+
+    fg-boot-metric RUN_DIR...                         one JSON object per run (a list for several)
+    fg-boot-metric RUN_DIR... --compare BASELINE.json  exit 1 when a run got less far than the baseline
+    fg-boot-metric RUN_DIR... --make-baseline          a baseline from these runs (stdout)
+
+RUN_DIR is a boot run directory (boot-nexus.sh / boot-v2.sh: stderr.txt, optional
+stderr-stamped.txt with millisecond stamps, exit.txt, dllset-README.txt) or a single log file.
+Only the layer's own log lines are read (d3d12_xs, xgameruntime, XCRDAPI, GameInput, Wine +seh);
+milestones and stop signatures are defined in MILESTONES / stop_signature() below and documented
+in docs/decisions/boot-milestones.md.
+
+--compare exit status: 0 the same or further than the baseline milestone (a changed stop
+signature at the same milestone is reported, not failed); 1 some run is worse; 3 a run is worse
+but showed frames no rule classifies (new rendering: classify them, docs/decisions/boot-milestones.md);
+2 usage or unreadable input.
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import sys
+
+# Furthest-milestone ladder, in order. "frames" are frame-dump hashes (d3d12_xs
+# D3D12XS_FRAME_DUMP_EVERY) of screens identified from their images; they change when the
+# rendering changes, which is why unknown frames make a comparison UNCERTAIN instead of worse.
+MILESTONES = [
+    ('none', 'no title log line'),
+    ('title_started', 'the title initialized the platform runtime (xgameruntime InitializeApiImpl*)'),
+    ('device_created', 'the title created its D3D12 device (D3D12XboxCreateDevice)'),
+    ('first_frame', 'a frame was presented (present or frame-dump line), possibly black'),
+    ('first_image', 'a presented frame has non-black pixels'),
+    ('account_picker', 'a non-black frame after XUserAddAsync: the start screen with ACCOUNT PICKER / PLAYER (A)'),
+    ('signed_in', 'past the picker: the title enumerates the user\'s saves (XGameSaveEnumerateContainerInfo)'),
+    ('boot_loading', 'after sign-in, the uniform gray loading frame (every pixel non-black)'),
+    ('first_run_setup', 'a first-run setup screen: NAVIGATION EXPERIENCE, UI TEXT SIZE, SUBTITLES, BRIGHTNESS, FINISH SETUP?'),
+    ('legal_notices', 'the LEGAL NOTICES screen (copyright, photosensitivity warning, NEXT)'),
+    ('legal_terms', 'ROCKSTAR GAMES LEGAL TERMS & POLICIES (privacy policy, terms of service, confirm): after NEXT'),
+    ('main_loading', 'the main loading screen after the legal screens: not observed yet, no rule yet'),
+]
+RANK = {name: i for i, (name, _) in enumerate(MILESTONES)}
+
+KNOWN_FRAMES = {  # hash -> (milestone, screen); verified on the images of s16-readahead (2026-11-30)
+    '0x5f13370e8ef3b6d1': ('boot_loading', 'gray loading (17,17,17)'),
+    '0x0d74c8f5807b0377': ('first_run_setup', 'NAVIGATION EXPERIENCE'),
+    '0xf88391b4b44989b3': ('first_run_setup', 'UI TEXT SIZE'),
+    '0x044847dbe21ccc5f': ('first_run_setup', 'SUBTITLES'),
+    '0x126b75916fe87827': ('first_run_setup', 'BRIGHTNESS'),
+    '0xb6e5b612a1fff2a7': ('first_run_setup', 'FINISH SETUP?'),
+    '0x3323f36b86b41299': ('legal_notices', 'LEGAL NOTICES: COPYRIGHT'),
+    '0x47d244208e581836': ('legal_notices', 'LEGAL NOTICES: PHOTOSENSITIVITY HEALTH WARNING'),
+    '0xbc827cb79cb040f4': ('legal_notices', 'LEGAL NOTICES: PHOTOSENSITIVITY HEALTH WARNING (s16-black)'),
+    '0x078802a40cb9c6fa': ('legal_notices', 'LEGAL NOTICES: NEXT (s16-black)'),
+    '0x8d10066574a1fa44': ('legal_notices', 'LEGAL NOTICES: NEXT selected (t8-next)'),
+    '0xa227205d5f88d07e': ('legal_terms', 'ROCKSTAR GAMES LEGAL TERMS & POLICIES (t8-next)'),
+}
+
+TITLE_LO, TITLE_HI = 0x140000000, 0x150000000  # the executable's fixed image range
+TIMEOUT_EXITS = {124, 137, 143}                # timeout(1) / SIGKILL / SIGTERM of the boot launcher
+HANG_QUIET_MS = 30000                          # no frame for this long before a timeout kill: hang
+
+STAMP = re.compile(r'^\[ *(\d+)\] ')
+R_INIT = re.compile(r'xgameruntime: InitializeApiImpl')
+R_DEVICE = re.compile(r'D3D12XboxCreateDevice')
+R_PRESENT = re.compile(r'd3d12_xs\.dll: render target presented')
+R_FRAME = re.compile(r'd3d12_xs\.dll: frame dump width=(0x[0-9a-f]+) height=(0x[0-9a-f]+) .*'
+                     r'nonblack_pixels=(0x[0-9a-f]+) hash=(0x[0-9a-f]+)')
+R_USER_ADD = re.compile(r'xgameruntime\.dll: user\[\d+\] XUserAddAsync')
+R_SIGNED_IN = re.compile(r'xgameruntime\.dll: game-save\[\d+\] XGameSaveEnumerateContainerInfo')
+R_INT3 = re.compile(r'(?:crash-diag title breakpoint|int3-dump title int3) rip=(0x[0-9a-f]+)')
+R_SEH_INT3 = re.compile(r'code=80000003 \(EXCEPTION_BREAKPOINT\) flags=\S+ addr=([0-9A-Fa-f]+)')
+R_WATCHDOG = re.compile(r"the title's hang watchdog fired \(exe\+(0x[0-9a-f]+)\)")
+R_AV = re.compile(r'crash-diag access violation rip=(0x[0-9a-f]+) kind=(0x[0-9a-f]+) address=(0x[0-9a-f]+)')
+R_STUB_STOP = re.compile(r'harness-stub: (.+?) called \(unimplemented\)')  # rt::stub / COM slots, exit 86
+R_SLOT_OFFSET = re.compile(r' offset 0x[0-9a-f]+')
+R_CRASH_REPORT = re.compile(r"Added file 'crashcontext\.log'")
+R_EXIT = re.compile(r'exit=(\d+)')
+R_HEAD = re.compile(r'HEAD: ([0-9a-f]{7,40})')
+
+
+def hexnorm(s):
+    return hex(int(s, 16))
+
+
+def in_title(addr):
+    return TITLE_LO <= addr < TITLE_HI
+
+
+def read_text(path):
+    with open(path, 'rb') as f:
+        return f.read().decode('utf-8', 'replace')
+
+
+def parse_run(path):
+    """Returns the metric of one run (dict)."""
+    if os.path.isdir(path):
+        stamped = os.path.join(path, 'stderr-stamped.txt')
+        plain = os.path.join(path, 'stderr.txt')
+        log = stamped if os.path.exists(stamped) else plain
+    else:
+        log = path
+    lines = read_text(log).splitlines()
+
+    reached = {}       # milestone -> {'line': n, 'ms': t, 'evidence': text}, first occurrence
+    frames = []        # (line, ms, hash, nonblack, full)
+    stop_events = []   # (line, ms, kind, signature, detail)
+    last_frame_ms = None
+    last_ms = None
+    crash_report = None
+    user_add_line = signed_in_line = None
+
+    def reach(name, n, ms, why):
+        if name not in reached:
+            reached[name] = {'line': n, 'ms': ms, 'evidence': why}
+
+    for n, raw in enumerate(lines, 1):
+        m = STAMP.match(raw)
+        ms = int(m.group(1)) if m else None
+        line = raw[m.end():] if m else raw
+        if ms is not None:
+            last_ms = ms
+        if R_INIT.search(line):
+            reach('title_started', n, ms, 'InitializeApiImpl')
+        elif R_DEVICE.search(line):
+            reach('device_created', n, ms, 'D3D12XboxCreateDevice')
+        elif R_PRESENT.search(line):
+            reach('first_frame', n, ms, 'present')
+            last_frame_ms = ms
+        elif R_USER_ADD.search(line):
+            user_add_line = user_add_line or n
+        elif R_SIGNED_IN.search(line):
+            if signed_in_line is None:
+                signed_in_line = n
+                reach('signed_in', n, ms, 'XGameSaveEnumerateContainerInfo')
+        elif (m := R_FRAME.search(line)):
+            w, h, nonblack, hsh = int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16), m.group(4)
+            hsh = '0x%016x' % int(hsh, 16)
+            full = nonblack == w * h
+            frames.append((n, ms, hsh, nonblack, full))
+            last_frame_ms = ms
+            reach('first_frame', n, ms, 'frame dump')
+            if nonblack:
+                reach('first_image', n, ms, 'frame dump %s non-black' % hsh)
+                if user_add_line and not signed_in_line:
+                    reach('account_picker', n, ms, 'frame %s after XUserAddAsync' % hsh)
+            known = KNOWN_FRAMES.get(hsh)
+            if known and signed_in_line:
+                reach(known[0], n, ms, 'frame %s (%s)' % (hsh, known[1]))
+            elif full and signed_in_line:
+                reach('boot_loading', n, ms, 'frame %s, every pixel non-black, after sign-in' % hsh)
+        elif (m := R_INT3.search(line)):
+            stop_events.append((n, ms, 'int3', 'int3 rip=%s' % hexnorm(m.group(1)), line.strip()))
+        elif (m := R_SEH_INT3.search(line)):
+            addr = int(m.group(1), 16)
+            if in_title(addr):
+                stop_events.append((n, ms, 'int3', 'int3 rip=%s' % hex(addr), line.strip()))
+        elif (m := R_WATCHDOG.search(line)):
+            stop_events.append((n, ms, 'watchdog', 'watchdog rip=%s' % hexnorm(m.group(1)), line.strip()))
+        elif (m := R_AV.search(line)):
+            rip = int(m.group(1), 16)
+            if in_title(rip):  # host-module faults (xmem, Wine, the crash reporter) are not the stop
+                stop_events.append((n, ms, 'access_violation',
+                                    'av rip=%s kind=%d' % (hex(rip), int(m.group(2), 16)), line.strip()))
+        elif (m := R_STUB_STOP.search(line)):
+            stop_events.append((n, ms, 'stub_stop', 'stub_stop %s' % R_SLOT_OFFSET.sub('', m.group(1)),
+                                line.strip()))
+        elif R_CRASH_REPORT.search(line):
+            crash_report = crash_report or n
+
+    exit_code = None
+    commit = None
+    if os.path.isdir(path):
+        try:
+            m = R_EXIT.search(read_text(os.path.join(path, 'exit.txt')))
+            exit_code = int(m.group(1)) if m else None
+        except FileNotFoundError:
+            pass
+        readmes = [os.path.join(path, 'dllset-README.txt')]
+        try:  # boot-v2.sh runs: the README of the DLL set named in stub-dir.txt
+            readmes.append(os.path.join(read_text(os.path.join(path, 'stub-dir.txt')).strip(), 'README.txt'))
+        except FileNotFoundError:
+            pass
+        for readme in readmes:
+            try:
+                m = R_HEAD.search(read_text(readme))
+            except FileNotFoundError:
+                continue
+            if m:
+                commit = m.group(1)[:12]
+                break
+
+    # Stop: the first fatal title event (an int3, the watchdog or a stub that exits); a title access
+    # violation can be handled and the title go on (an xmem remap-window retry: Atlas, boot
+    # 20261130T161442Z-v1, a write fault at 9.1 s, the int3 at 31.9 s), so access violations count
+    # only when nothing fatal follows and the process did not outlive them (a run that ends by the
+    # timeout survived its access violations: boot t4-s62, alive on a setup screen at 200 s), and
+    # then the last one; else what the end of the run looked like.
+    fatal = [e for e in stop_events if e[2] != 'access_violation']
+    survived = exit_code in TIMEOUT_EXITS or exit_code is None
+    if fatal or (stop_events and not survived):
+        n, ms, kind, sig, detail = fatal[0] if fatal else stop_events[-1]
+        stop = {'kind': kind, 'signature': sig, 'line': n, 'ms': ms, 'detail': detail[:200]}
+    elif survived:
+        tail = frames[-5:]
+        if last_ms is not None and (last_frame_ms is None or last_ms - last_frame_ms > HANG_QUIET_MS):
+            kind = 'hang'
+        elif len(tail) == 5 and not any(f[3] for f in tail) and 'first_image' in reached:
+            kind = 'black_screen'
+        else:
+            kind = 'alive_at_end'
+        stop = {'kind': kind, 'signature': kind, 'line': len(lines), 'ms': last_ms, 'detail': 'exit=%s' % exit_code}
+    elif crash_report:
+        stop = {'kind': 'crash', 'signature': 'crash (title crash report, no signature)', 'line': crash_report,
+                'ms': None, 'detail': 'exit=%s' % exit_code}
+    else:
+        stop = {'kind': 'exit', 'signature': 'exit=%s' % exit_code, 'line': len(lines), 'ms': last_ms, 'detail': ''}
+
+    furthest = max(reached, key=lambda k: RANK[k]) if reached else 'none'
+    after = reached[furthest]['line'] if reached else 0
+    unclassified = collections.OrderedDict()
+    for n, ms, hsh, nonblack, full in frames:
+        if n > after and nonblack and hsh not in KNOWN_FRAMES and signed_in_line and n > signed_in_line \
+                and not full:
+            unclassified.setdefault(hsh, {'hash': hsh, 'line': n, 'nonblack_pixels': nonblack})
+    return {
+        'run': os.path.basename(os.path.normpath(path)),
+        'log': os.path.basename(log),
+        'commit': commit,
+        'exit': exit_code,
+        'milestone': furthest,
+        'rank': RANK[furthest],
+        'reached': {k: reached[k] for k in sorted(reached, key=lambda k: RANK[k])},
+        'stop': stop,
+        'frames': len(frames),
+        'unclassified_frames': list(unclassified.values()),
+    }
+
+
+def make_baseline(results):
+    floor = min(results, key=lambda r: r['rank'])['milestone']
+    sigs = collections.Counter(r['stop']['signature'] for r in results)
+    sig, count = sigs.most_common(1)[0]
+    return {
+        'schema': 'fg-boot-metric.baseline.v1',
+        'milestone': floor,
+        'stop_signature': sig,
+        'stop_signature_count': '%d/%d' % (count, len(results)),
+        'runs': [{'run': r['run'], 'commit': r['commit'], 'exit': r['exit'], 'milestone': r['milestone'],
+                  'stop': r['stop']['signature']} for r in results],
+    }
+
+
+def compare(results, baseline):
+    want = baseline['milestone']
+    worse = uncertain = False
+    for r in results:
+        verdict = 'SAME'
+        if r['stop']['signature'] == baseline.get('stop_signature'):
+            pass  # stopped at the same point; frame dumps are sampled, the milestone may differ by one
+        elif r['rank'] > RANK[want]:
+            verdict = 'BETTER'
+        elif r['rank'] < RANK[want]:
+            verdict = 'UNCERTAIN' if r['unclassified_frames'] else 'WORSE'
+        note = ''
+        if verdict == 'SAME' and r['stop']['signature'] != baseline.get('stop_signature'):
+            note = ' (stop signature changed)'
+        elif verdict == 'SAME' and r['milestone'] != want:
+            note = ' (same stop; milestone %s from sampled frames)' % r['milestone']
+        print('%s: %s: reached %s, stop %s; baseline %s, stop %s%s' % (
+            r['run'], verdict, r['milestone'], r['stop']['signature'], want, baseline.get('stop_signature'), note))
+        if verdict == 'UNCERTAIN':
+            print('  unclassified frames: %s' % ', '.join(f['hash'] for f in r['unclassified_frames']))
+        worse |= verdict == 'WORSE'
+        uncertain |= verdict == 'UNCERTAIN'
+    return 3 if uncertain else 1 if worse else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('runs', nargs='+', help='boot run directories or log files')
+    ap.add_argument('--compare', metavar='BASELINE', help='baseline JSON (fg-boot-metric --make-baseline)')
+    ap.add_argument('--make-baseline', action='store_true', help='print a baseline made from the runs')
+    args = ap.parse_args()
+    try:
+        results = [parse_run(p) for p in args.runs]
+    except OSError as e:
+        print('fg-boot-metric: %s' % e, file=sys.stderr)
+        return 2
+    if args.make_baseline:
+        json.dump(make_baseline(results), sys.stdout, indent=2)
+        print()
+        return 0
+    if args.compare:
+        try:
+            with open(args.compare) as f:
+                baseline = json.load(f)
+            RANK[baseline['milestone']]
+        except (OSError, ValueError, KeyError) as e:
+            print('fg-boot-metric: bad baseline %s: %s' % (args.compare, e), file=sys.stderr)
+            return 2
+        return compare(results, baseline)
+    json.dump(results[0] if len(results) == 1 else results, sys.stdout, indent=2)
+    print()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

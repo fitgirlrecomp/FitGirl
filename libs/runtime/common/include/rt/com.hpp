@@ -41,6 +41,10 @@ struct Object {
 // Fills `vt` with the diagnostic slots and the three IUnknown methods.
 void init_vtable(void** vt, const char* name = nullptr);
 
+// The diagnostic slot of index `slot` (what init_vtable puts in every non-IUnknown slot), for
+// interfaces that do not derive from IUnknown (their slots 0..2 are ordinary methods).
+void* diagnostic_slot(unsigned slot);
+
 // Name of a vtable registered through init_vtable, or null. Lets a diagnostic slot identify an
 // object whose layout does not start with `Object` (it only has the vtable pointer first).
 const char* vtable_name(const void* vt);

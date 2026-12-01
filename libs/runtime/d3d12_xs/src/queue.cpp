@@ -14,6 +14,11 @@
 #include "stats.hpp"
 #include "vk_backend.hpp"
 
+extern "C" __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
+extern "C" __declspec(dllimport) void* GetProcessHeap();
+extern "C" __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+extern "C" __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+
 namespace d3d {
 namespace {
 
@@ -29,11 +34,27 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
              reinterpret_cast<uint64_t>(lists));
     if (count == 0 || lists == nullptr)
         return;
-    VkCommandBufferSubmitInfo cbs[kMaxLists];
-    Recording* ownership[kMaxLists];
     if (count > kMaxLists)
         rt::stub("d3d12_xs.dll", "ID3D12CommandQueue::ExecuteCommandLists(more than 256 lists)",
                  __builtin_return_address(0), count, 0, 0, 0);
+    // Runs on the title's submitting threads: up to 8 lists on the stack (about 0.6 KiB), more
+    // from the heap. The former 19 KiB of fixed arrays sat on every submit's stack.
+    constexpr uint32_t kInline = 8;
+    VkCommandBufferSubmitInfo cbs_inline[2 * kInline];
+    Recording* ownership_inline[kInline];
+    VkCommandBufferSubmitInfo* cbs = cbs_inline;
+    Recording** ownership = ownership_inline;
+    void* heap_block = nullptr;
+    if (count > kInline) {
+        heap_block = HeapAlloc(GetProcessHeap(), 0, count * (2 * sizeof(VkCommandBufferSubmitInfo) + sizeof(Recording*)));
+        if (heap_block == nullptr) {
+            Line().str("d3d12_xs.dll: ExecuteCommandLists: out of memory for the submit").kv("lists", count).emit();
+            return;
+        }
+        cbs = static_cast<VkCommandBufferSubmitInfo*>(heap_block);
+        ownership = reinterpret_cast<Recording**>(cbs + 2 * count);
+    }
+    uint32_t total = 0;
     for (uint32_t i = 0; i < count; ++i) {
         CommandList* l = lists[i];
         if (l == nullptr || l->meta.magic != kObjectMagic || l->recording)
@@ -41,16 +62,23 @@ void execute_command_lists(Object* self, uint32_t count, CommandList* const* lis
                      "ID3D12CommandQueue::ExecuteCommandLists(open or foreign list)",
                      __builtin_return_address(0), i, reinterpret_cast<uint64_t>(l), 0, 0);
         ownership[i] = l->ownership;
-        cbs[i] = VkCommandBufferSubmitInfo{};
-        cbs[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-        cbs[i].commandBuffer = l->cb;
+        if (const VkCommandBuffer prologue = rdna_refresh_descriptors(l)) {
+            cbs[total] = VkCommandBufferSubmitInfo{};
+            cbs[total].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbs[total++].commandBuffer = prologue;
+        }
+        cbs[total] = VkCommandBufferSubmitInfo{};
+        cbs[total].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cbs[total++].commandBuffer = l->cb;
     }
     VkSubmitInfo2 si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    si.commandBufferInfoCount = count;
+    si.commandBufferInfoCount = total;
     si.pCommandBufferInfos = cbs;
     stats::add(stats::kQueueSubmits);
     const VkResult r = submit_recordings(si, ownership, count);
+    if (heap_block != nullptr)
+        HeapFree(GetProcessHeap(), 0, heap_block);
     if (r != VK_SUCCESS)
         Line()
             .str("d3d12_xs.dll: ExecuteCommandLists vkQueueSubmit2")
@@ -65,6 +93,17 @@ HRESULT semaphore_op(Object* self, unsigned slot, void* fence, uint64_t value, b
     const VkSemaphore sem = fence_semaphore(fence);
     if (sem == VK_NULL_HANDLE)
         return kInvalidArg;
+    if (!signal) {
+        uint64_t gpu = 0, now = 0;
+        if (!fence_value_promised(fence, value, &gpu, &now)) {
+            static constinit uint64_t early = 0;
+            if (rt::should_log(rt::bump(&early), 16))
+                rt::Line().str("d3d12_xs.dll: GPU Wait before any Signal of that value")
+                    .kv("fence", reinterpret_cast<uint64_t>(fence)).kv("value", value)
+                    .kv("gpu_signaled", gpu).kv("now", now)
+                    .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
+        }
+    }
     VkSemaphoreSubmitInfo ss{};
     ss.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     ss.semaphore = sem;
@@ -143,16 +182,6 @@ void execute_command_lists_x(Object* self, uint32_t count, CommandList* const* l
             .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
             .emit();
     execute_command_lists(self, count, lists);
-    // Diagnostic frame output (D3D12XS_SHADER_DUMP set): after a submission that follows recorded RDNA
-    // draws, read the draw's render target back (waits for the queue) and write it as a PPM, at most
-    // 6 times, so title-originated draws are observable without presentation.
-    static constinit uint64_t drawn_seen = 0, dumps = 0;
-    const uint64_t drawn = stats::get(stats::kRdnaDrawsRecorded);
-    if (drawn != drawn_seen && dumps < 6 && rdna_last_render_target() != nullptr) {
-        drawn_seen = drawn;
-        ++dumps;
-        resource_dump_ppm(rdna_last_render_target(), "draw-frame");
-    }
 }
 
 // Queue slot 32 (count, entries, extra) -> HRESULT, error-checked by the title (exe+0x1424824c1),
@@ -161,8 +190,8 @@ void execute_command_lists_x(Object* self, uint32_t count, CommandList* const* l
 // The plane description the first call reached holds the 3840 x 2160 (0xf00 x 0x870) render
 // target resource (the one the barrier on list slot 146 transitions to RENDER_TARGET), scale
 // (1.0, 1.0) and the same extent. There is no swapchain or window yet: this RECORDS the request
-// (stats `presents`, log) and returns S_OK without producing output; no presented frame is
-// claimed anywhere.
+// and then presents the render target (presentation.cpp); `presents` counts requests,
+// `presents_shown` what reached a swapchain.
 HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, const void* extra) {
     static constinit uint64_t calls = 0;
     stats::add(stats::kPresents);
@@ -188,11 +217,44 @@ HRESULT queue_present_x(Object* self, uint32_t count, const uint64_t* entries, c
     }
     // Frame output: the first presents are read back and written as PPM files (the GPU work
     // submitted so far is waited for), so a frame is observable without a window.
-    if (n <= 3 && entries != nullptr && count != 0) {
+    // D3D12XS_FRAME_DUMP_EVERY=N (diagnostic): every Nth present is read back too.
+    static constinit uint32_t every = 0xffffffffu;
+    if (every == 0xffffffffu) {
+        char v[12] = {};
+        const rt::DWORD len = GetEnvironmentVariableA("D3D12XS_FRAME_DUMP_EVERY", v, sizeof v);
+        uint32_t e = 0;
+        for (rt::DWORD i = 0; i < len && v[i] >= '0' && v[i] <= '9'; ++i)
+            e = e * 10 + static_cast<uint32_t>(v[i] - '0');
+        every = e;
+    }
+    if ((n <= 3 || (every != 0 && n % every == 0)) && entries != nullptr && count != 0) {
         const auto* plane = reinterpret_cast<const uint64_t*>(entries[2]);
         if (plane != nullptr)
             resource_dump_ppm(reinterpret_cast<const void*>(plane[0]), "frame");
+        if (every != 0 && n % every == 0) { // not at presents 1-3: the boot frames are near the
+                                            // title's watchdog (rdna_draw.cpp, target dumps)
+            stats::print_summary(); // runs ended by a timeout never reach the detach summary
+            rdna_trace_dump(plane != nullptr ? reinterpret_cast<const void*>(plane[0]) : nullptr);
+            srv_census_dump();
+        }
     }
+    // D3D12XS_CENSUS_EVERY=N (diagnostic): the SRV census every Nth present, without a readback.
+    static constinit uint32_t census_every = 0xffffffffu;
+    if (census_every == 0xffffffffu) {
+        char v[12] = {};
+        const rt::DWORD len = GetEnvironmentVariableA("D3D12XS_CENSUS_EVERY", v, sizeof v);
+        uint32_t e = 0;
+        for (rt::DWORD i = 0; i < len && v[i] >= '0' && v[i] <= '9'; ++i)
+            e = e * 10 + static_cast<uint32_t>(v[i] - '0');
+        census_every = e;
+    }
+    if (census_every != 0 && n % census_every == 0)
+        srv_census_dump();
+    note_present();
+    // Show the first plane's render target (the plane description starts with the resource).
+    if (entries != nullptr && count != 0 && entries[2] != 0)
+        present_render_target(
+            reinterpret_cast<const void*>(*reinterpret_cast<const uint64_t*>(entries[2])));
     (void)self;
     return kOk;
 }
@@ -213,7 +275,95 @@ HRESULT queue_wait_x(Object* self, void* fence, uint64_t value) {
 
 } // namespace
 
+// Console slot 31 (boot s12, exe+0x140f2cc7f): (count, entries, pool, a, 0), made by the title
+// next to its own XMemMapPhysicalPagesScatter calls. `pool` is the address registered through
+// device slot 74 (the 6.5 GB page pool). Each 24-byte entry is {VA, runs, runs*}; a run is
+// {kind, pool page, pages} in 64 KiB pages (layout read from the title's code and its data):
+// kind 1 maps `pages` pool pages from `pool page` at VA, kind 2 (pool page 0) unmaps `pages` pages
+// at VA. A GPU page-mapping update (ASSUMED; no public reference); the VAs seen are GPU-only (not
+// the CPU views the title maps itself).
+// This layer's GPU sees title memory only through on-demand imports of CPU mappings. The pool is
+// the title's CPU view of the same physical pages, so each mapped run is recorded as an alias of
+// pool + pool page * 64 KiB (gpu_alias_map, rt/page_alias.hpp) and unmapped runs are dropped: an
+// access to the GPU address imports and uses the alias (va_to_buffer / va_to_device /
+// va_import_guest). A range whose pool pages are not consecutive is still refused ("not
+// importable"). Shader-side raw addresses (the VA table) do not see aliases yet. A range a live
+// import already covers stops with a diagnostic (the import would keep the old pages).
+struct PageRun {
+    uint32_t kind, pool_page, pages;
+};
+struct PageMapping {
+    uint64_t va;
+    uint32_t runs, pad;
+    const PageRun* run;
+};
+static_assert(sizeof(PageRun) == 12 && sizeof(PageMapping) == 24);
+constinit uint64_t g_gpu_pages_mapped = 0, g_gpu_pages_unmapped = 0;
+
+HRESULT queue_update_page_mappings(Object* self, uint32_t count, const PageMapping* entries,
+                                   uint64_t pool, uint32_t a, uint32_t b) {
+    void* caller = __builtin_return_address(0);
+    static constinit uint64_t calls = 0;
+    if (count != 0 && entries == nullptr)
+        rt::stub("d3d12_xs.dll", "ID3D12CommandQueue slot 31 (null entries)", caller, count, 0, pool, a);
+    uint64_t mapped = 0, unmapped = 0, unaliased = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const PageMapping& e = entries[i];
+        if (e.runs == 0 || e.run == nullptr)
+            rt::stub("d3d12_xs.dll", "ID3D12CommandQueue slot 31 (entry without runs)", caller, i,
+                     e.va, e.runs, 0);
+        uint64_t va = e.va;
+        for (uint32_t r = 0; r < e.runs; ++r) {
+            const PageRun& run = e.run[r];
+            if (run.kind != 1 && run.kind != 2)
+                rt::stub("d3d12_xs.dll", "ID3D12CommandQueue slot 31 (run kind not examined)",
+                         caller, va, run.kind, run.pool_page, run.pages);
+            const uint64_t bytes = uint64_t{run.pages} << 16;
+            if (allocation_overlaps(va, bytes))
+                rt::stub("d3d12_xs.dll",
+                         "ID3D12CommandQueue slot 31 (remaps pages a GPU import still holds)",
+                         caller, va, bytes, run.kind, run.pool_page);
+            if (run.kind == 1) {
+                if (!gpu_alias_map(pool, run.pool_page, va, run.pages))
+                    ++unaliased;
+                mapped += run.pages;
+            } else {
+                gpu_alias_unmap(va, run.pages);
+                unmapped += run.pages;
+            }
+            va += bytes;
+        }
+    }
+    __atomic_add_fetch(&g_gpu_pages_mapped, mapped, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_gpu_pages_unmapped, unmapped, __ATOMIC_RELAXED);
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: ID3D12CommandQueue[31] GPU page mapping update #")
+            .dec(n)
+            .kv("entries", count)
+            .kv("mapped", mapped)
+            .kv("unmapped", unmapped)
+            .kv("first_va", count != 0 ? entries[0].va : 0)
+            .kv("pool", pool)
+            .kv("a", a)
+            .kv("b", b)
+            .kv("caller", reinterpret_cast<uint64_t>(caller))
+            .kv("runs_not_aliased", unaliased)
+            .str(" (aliased to the pool's CPU view)")
+            .emit();
+    if (unaliased != 0) {
+        static constinit uint64_t failed = 0;
+        if (rt::should_log(rt::bump(&failed), 16))
+            Line().str("d3d12_xs.dll: GPU page mapping runs NOT aliased (pool not registered, pages outside it, or "
+                       "the alias table full)").kv("runs", unaliased).kv("pool", pool).emit();
+    }
+    (void)self;
+    return kOk;
+}
+
 void queue_setup(void** vt) {
+    vt[31] = reinterpret_cast<void*>(&queue_update_page_mappings);
     vt[18] = reinterpret_cast<void*>(&queue_timestamp_frequency);
     vt[10] = reinterpret_cast<void*>(&execute_command_lists);
     vt[14] = reinterpret_cast<void*>(&queue_signal);

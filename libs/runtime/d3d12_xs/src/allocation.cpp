@@ -6,14 +6,25 @@
 // then places the resource in memory it allocates itself, so the size bounds what the title may
 // write there.
 //
-// The console answers with the size of the AMD tiled layout. This layer does not compute that
-// layout; it estimates it:
+// The console answers with the size of the AMD tiled layout, which this layer computes as GFX10
+// addrlib does (rt/resource_size.hpp):
 //   buffers: width rounded up to 64 KiB;
-//   textures: every subresource on its own, each dimension rounded up to a power of two when
-//     the resource has mips, then up to the 64 KiB swizzle block of its element size (2D or 3D
-//     block shapes), times samples; depth formats count 8 bytes per element (depth plus a
-//     stencil plane); the total rounded up to 64 KiB.
-// Alignment: 64 KiB for everything (so the title's small-resource request falls back to 0).
+//   textures: the levels padded to whole swizzle blocks of their element size (thin blocks for
+//     2D, thick for 3D), the small levels packed into one block (the mip tail), times slices
+//     and samples; depth formats count a depth plane plus a stencil plane; the total rounded up
+//     to the alignment. The title reads a pack texture of exactly this many bytes, and its read
+//     planner stops (int3 exe+0x144ffd879) when that is not the pack's footprint: the sizes
+//     equal the footprints of all 87993 resources of its ttdb packs (tools/ttdb-resource-sizes).
+// Alignment: 64 KiB, except a small-resource request (rt::small_resource: Alignment 4096 on a
+// single-sample texture that is no render target or depth buffer) whose mip 0 of one slice fits
+// 16 4 KiB tiles (rt::resource_alignment), answered with 4 KiB and sized with 4 KiB blocks; the
+// title then keeps the answer, and asks again with Alignment 0 for a 64 KiB one. A desc whose
+// Layout names a 4 KiB or 64 KiB AMD swizzle mode (0x100 + mode, rt::explicit_swizzle) gets that
+// block size and alignment whatever it asked: the title's 3D LUTs come with 0x105 (SW_4KB_S) and
+// Alignment 0, and their pack footprints are 4 KiB thick blocks (ttdb_graphics record 901,
+// 256x32x8 R16_FLOAT: 0x40000; 64 KiB blocks answered 0x80000). Answering
+// 64 KiB to all small requests made the title's group of 642 resources need 0x2d2d0000 bytes
+// against its 0x2c600000 budget (assert at exe+0x142473e86, boot s13).
 // The size must be neither small nor large: the title sub-allocates committed render targets
 // from a fixed budget and asserts on the result (exe+0x14247ad10: 64 MiB, or 82 MiB when the
 // registry ConsoleMode is 0x60, for its full-screen targets; at most 2 MiB may stay unused, and
@@ -35,6 +46,8 @@
 #include <rt/diag.hpp>
 
 #include <rt/resource_size.hpp>
+
+extern "C" __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, char*, rt::DWORD);
 #include "objects.hpp"
 
 namespace d3d {
@@ -42,10 +55,13 @@ namespace {
 
 using rt::Line;
 
+rt::ResourceShape shape(const ResourceDesc& d) {
+    return {d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.sample_count,
+            rt::small_resource(d.dimension, d.alignment, d.flags, d.sample_count), d.layout};
+}
+
 uint64_t bound_bytes(const ResourceDesc& d, bool* unknown_format) {
-    return rt::resource_bound_bytes(rt::ResourceShape{d.dimension, d.width, d.height, d.depth_or_array_size,
-                                                      d.mip_levels, d.format, d.sample_count},
-                                    unknown_format);
+    return rt::resource_bound_bytes(shape(d), unknown_format);
 }
 
 constexpr uint64_t k64K = 64 << 10;
@@ -74,7 +90,7 @@ void* get_resource_allocation_info(void* ret, uint32_t visible_mask, uint32_t co
     auto* out = static_cast<AllocationInfo*>(ret);
     static constinit uint64_t calls = 0;
     const uint64_t n = rt::bump(&calls);
-    uint64_t total = 0;
+    uint64_t total = 0, max_align = 4096;
     bool invalid = descs == nullptr || count == 0;
     for (uint32_t i = 0; !invalid && i < count; ++i) {
         bool unknown = false;
@@ -88,13 +104,22 @@ void* get_resource_allocation_info(void* ret, uint32_t visible_mask, uint32_t co
                      descs[i].format, descs[i].dimension, descs[i].width, descs[i].height);
         }
         invalid = b == 0;
-        const uint64_t offset = align_up(total, k64K);
+        const uint64_t align = invalid ? k64K : rt::resource_alignment(shape(descs[i]));
+        if (align > max_align)
+            max_align = align;
+        const uint64_t offset = align_up(total, align);
         if (infos1 != nullptr)
-            infos1[i] = invalid ? Info1{~0ull, 0, ~0ull} : Info1{offset, k64K, b};
+            infos1[i] = invalid ? Info1{~0ull, 0, ~0ull} : Info1{offset, align, b};
         total = offset + b;
     }
-    *out = invalid ? AllocationInfo{~0ull, 0} : AllocationInfo{total, k64K};
-    if (rt::should_log(n, 32)) {
+    *out = invalid ? AllocationInfo{~0ull, 0} : AllocationInfo{align_up(total, max_align), max_align};
+    // D3D12XS_ALLOCINFO_LOG=1 (diagnostic): every call, for memory-accounting analysis.
+    static constinit int log_all = 0;
+    if (log_all == 0) {
+        char v[4] = {};
+        log_all = GetEnvironmentVariableA("D3D12XS_ALLOCINFO_LOG", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+    }
+    if (log_all == 2 || rt::should_log(n, 32)) {
         Line l;
         l.str(infos1 != nullptr ? "d3d12_xs.dll: GetResourceAllocationInfo1 #"
                                 : "d3d12_xs.dll: GetResourceAllocationInfo #")

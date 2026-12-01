@@ -1,0 +1,2 @@
+w1 reader survived every fault while page 1 changed 4000 times (2000 whole-view, 2000 split) observed=1 expected=1 ok
+result PASS

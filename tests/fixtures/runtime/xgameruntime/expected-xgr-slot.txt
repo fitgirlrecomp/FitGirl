@@ -9,6 +9,68 @@ t2 QueryInterface(other) is E_NOINTERFACE observed=1 expected=1 ok
 t3 XTaskQueueCreate(ThreadPool, Manual) observed=1 expected=1 ok
 t3 invalid dispatch mode is E_INVALIDARG observed=1 expected=1 ok
 t3 null out pointer is E_POINTER observed=1 expected=1 ok
+t4 process task queue exists observed=1 expected=1 ok
+t5 XTaskQueueDuplicateHandle gives the same queue observed=1 expected=1 ok
+t5 duplicating a non-queue is E_INVALIDARG observed=1 expected=1 ok
+t6 XTaskQueueGetPort work and completion are distinct observed=1 expected=1 ok
+t6 port 2 is E_INVALIDARG observed=1 expected=1 ok
+t7 composite over one work port (the title's call) observed=1 expected=1 ok
+t7 composite over a non-port is E_INVALIDARG observed=1 expected=1 ok
+t8 a queue a composite holds survives its handles' close observed=1 expected=1 ok
+x1 XAsyncRun on a manual queue: pending until dispatched observed=1 expected=1 ok
+x1 dispatching the completion port first runs nothing observed=1 expected=1 ok
+x1 work dispatched: done, callback queued not run observed=1 expected=1 ok
+x1 completion dispatched: callback runs once observed=1 expected=1 ok
+x2 provider pends on its first DoWork observed=1 expected=1 ok
+x2 second DoWork completes with a 4-byte result observed=1 expected=1 ok
+x2 small buffer: E_NOT_SUFFICIENT_BUFFER observed=1 expected=1 ok
+x2 wrong identity: E_INVALIDARG observed=1 expected=1 ok
+x2 result read, then cleaned up once observed=1 expected=1 ok
+x2 status still readable after cleanup observed=1 expected=1 ok
+x3 failed Begin: returned, cleaned up, no callback queued observed=1 expected=1 ok
+x4 cancel: E_ABORT, cleaned up, callback still delivered observed=1 expected=1 ok
+x5 thread pool: XAsyncGetStatus(wait) returns after the work ran on another thread observed=1 expected=1 ok
+x5 dispatch on a thread-pool port is refused observed=1 expected=1 ok
+x6 serialized port: 64 callbacks one at a time, in order observed=1 expected=1 ok
+x7 immediate port: the callback runs inside submit observed=1 expected=1 ok
+u1 user provider served observed=1 expected=1 ok
+u1 XUserAddAsync(AddDefaultUserSilently) completes at once observed=1 expected=1 ok
+u1 XUserAddResult gives the local user observed=1 expected=1 ok
+u1 completion callback queued on the completion port observed=1 expected=1 ok
+u3 XUserGetId: the layer's default id observed=1 expected=1 ok
+u3 XUserGetLocalId: 1 observed=1 expected=1 ok
+u3 a foreign handle is E_INVALIDARG observed=1 expected=1 ok
+u4 XUserDuplicateHandle gives the same user observed=1 expected=1 ok
+u5 gamertag interface served observed=1 expected=1 ok
+u5 classic gamertag observed=1 expected=1 ok
+u5 small buffer: E_NOT_SUFFICIENT_BUFFER with the size observed=1 expected=1 ok
+u6 not a guest, adult observed=1 expected=1 ok
+u6 privilege granted (no account policy) observed=1 expected=1 ok
+s1 game-save provider served observed=1 expected=1 ok
+q1 absent service {0dd112ac-...}: REGDB_E_CLASSNOTREG, null out observed=1 expected=1 ok
+s2 a config id with a path separator is refused observed=1 expected=1 ok
+s2 a foreign user is refused observed=1 expected=1 ok
+s3 initialize: pending until the work port is dispatched observed=1 expected=1 ok
+s3 folder created by DoWork, provider handed out observed=1 expected=1 ok
+s4 missing container: S_OK, callback not called observed=1 expected=1 ok
+s4 existing container: one callback with its blob count and size observed=1 expected=1 ok
+s4 null callback: E_INVALIDARG observed=1 expected=1 ok
+s5 enumerate containers: Slot1 among them observed=1 expected=1 ok
+s5 create container and update observed=1 expected=1 ok
+s5 blob write queued observed=1 expected=1 ok
+s5 submit writes the container folder and blob observed=1 expected=1 ok
+s5 the blob is enumerated with its size observed=1 expected=1 ok
+s5 sync read returns the data observed=1 expected=1 ok
+s5 reading a missing blob: E_GS_BLOB_NOT_FOUND (negative control) observed=1 expected=1 ok
+s5 async read: begun, then done after dispatch observed=1 expected=1 ok
+s5 async result: one blob with the data observed=1 expected=1 ok
+s5 async delete submit observed=1 expected=1 ok
+s5 delete applied after dispatch observed=1 expected=1 ok
+s5 no blob left observed=1 expected=1 ok
+s6 blob name with spaces written observed=1 expected=1 ok
+s6 it is enumerated and reads back observed=1 expected=1 ok
+s6 deleted again observed=1 expected=1 ok
+u2 XUserAddResult on a block never begun: E_INVALIDARG observed=1 expected=1 ok
 p1 title id read from MicrosoftGame.Config observed=1 expected=1 ok
 p2 package identifier is the title id in hex observed=1 expected=1 ok
 p2 small buffer is E_NOT_SUFFICIENT_BUFFER observed=1 expected=1 ok
@@ -20,4 +82,14 @@ p5 another monitor cannot unregister this token observed=1 expected=1 ok
 p5 owner unregisters exactly once observed=1 expected=1 ok
 p5 close reclaims notification registrations observed=1 expected=1 ok
 p6 persistent storage path from XGR_PERSISTENT_LOCAL_STORAGE observed=1 expected=1 ok
+a1 accessibility provider served observed=1 expected=1 ok
+a2 XSpeechSynthesizerCreate gives a handle observed=1 expected=1 ok
+a2 null out pointer is E_POINTER observed=1 expected=1 ok
+a3 no installed voice: callback not called observed=1 expected=1 ok
+a3 null callback is E_INVALIDARG observed=1 expected=1 ok
+a4 SetDefaultVoice on our synthesizer observed=1 expected=1 ok
+a4 SetDefaultVoice on a foreign handle is E_INVALIDARG observed=1 expected=1 ok
+a5 SSML stream: a 44-byte WAVE file with no samples observed=1 expected=1 ok
+a5 small buffer: E_NOT_SUFFICIENT_BUFFER observed=1 expected=1 ok
+a5 close the stream observed=1 expected=1 ok
 calling an unimplemented slot

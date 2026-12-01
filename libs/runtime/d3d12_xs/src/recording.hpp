@@ -5,6 +5,7 @@
 
 namespace d3d {
 struct RetainedObject;
+struct LateBinding; // textured draws re-checked at submission (rdna_draw.cpp)
 struct Recording {
     uint32_t refs;
     CommandAllocator* allocator;
@@ -13,8 +14,13 @@ struct Recording {
     bool valid;
     bool indirect_addresses;
     RetainedObject* objects;
+    // Current descriptor-arena chunk of this recording (also in `objects`, which owns it).
+    void* arena_chunk;
+    uint32_t arena_used;
+    LateBinding* late; // singly linked, HeapAlloc'd, freed with the recording
 };
 bool allocator_busy(CommandAllocator* allocator);
+void late_bindings_free(LateBinding* head); // rdna_draw.cpp
 Recording* recording_create(CommandAllocator* allocator);
 void recording_retain(Recording* recording);
 void recording_release(Recording* recording);

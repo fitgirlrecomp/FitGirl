@@ -42,7 +42,34 @@ constexpr FormatInfo format_info(uint32_t f) {
         return {2, 1, false}; // B5G6R5, B5G5R5A1, B4G4R4A4
     if (f >= 87 && f <= 93)
         return {4, 1, false}; // B8G8R8A8/X8 family, R10G10B10_XR_BIAS_A2
+    // Xbox extensions (DirectXTex, MIT: XBOX_DXGI_FORMAT_*): 116 R10G10B10_7E3_A2_FLOAT and
+    // 117 R10G10B10_6E4_A2_FLOAT (32-bit packed); 118 D16_UNORM_S8_UINT and its views 119
+    // R16_UNORM_X8_TYPELESS / 120 X16_TYPELESS_G8_UINT. On the console the depth and stencil
+    // are separate planes (2 + 1 bytes); 4 bytes per element is an upper bound used for sizes
+    // here (HYPOTHESIS for the console's own size).
+    if (f == 116 || f == 117)
+        return {4, 1, false};
+    if (f >= 118 && f <= 120)
+        return {4, 1, f == 118};
     return {0, 0, false};
+}
+
+// Depth-stencil formats as AMD stores them: a depth plane and, when the format has stencil, a
+// separate 8-bit stencil plane (Mesa radv / AMD addrlib, MIT: depth and stencil are distinct
+// surfaces; D24 is kept in a 32-bit depth word). depth_bytes 0: not a depth-stencil format.
+struct DepthPlanes {
+    uint8_t depth_bytes;
+    bool stencil;
+};
+constexpr DepthPlanes depth_planes(uint32_t f) {
+    switch (f) {
+    case 19: case 20: return {4, true};  // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT
+    case 40: return {4, false};          // D32_FLOAT
+    case 44: case 45: return {4, true};  // R24G8_TYPELESS, D24_UNORM_S8_UINT
+    case 55: return {2, false};          // D16_UNORM
+    case 118: return {2, true};          // D16_UNORM_S8_UINT (Xbox)
+    default: return {0, false};
+    }
 }
 
 } // namespace rt

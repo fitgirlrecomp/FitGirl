@@ -4,16 +4,22 @@
 #include <rt/diag.hpp>
 
 extern "C" {
+__declspec(dllimport) void* GetProcessHeap();
+__declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+__declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 __declspec(dllimport) void* LoadLibraryA(const char*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void*);
 }
 
+extern "C" __declspec(dllimport) rt::DWORD GetCurrentThreadId();
+
 namespace vkb {
 namespace {
 
 constinit Backend g_backend{};
+constinit volatile uint32_t g_queue_owner = 0; // thread id holding queue_lock (hang dump)
 constinit int g_state = 0; // 0 not tried, 1 ready, 2 failed
 constinit void* g_lock = nullptr;
 
@@ -32,20 +38,22 @@ bool same_name(const char* a, const char* b) {
     return *a == *b;
 }
 
-bool has_device_extension(PFN_vkEnumerateDeviceExtensionProperties enumerate, VkPhysicalDevice p,
-                          const char* name) {
+// The extension list comes from the heap: 512 VkExtensionProperties are 133 KiB, and this used
+// to be inlined into vkb::init (a 152 KiB frame on whichever title thread creates the device).
+__attribute__((noinline)) bool has_device_extension(PFN_vkEnumerateDeviceExtensionProperties enumerate,
+                                                    VkPhysicalDevice p, const char* name) {
     uint32_t n = 0;
-    if (enumerate(p, nullptr, &n, nullptr) != VK_SUCCESS)
+    if (enumerate(p, nullptr, &n, nullptr) != VK_SUCCESS || n == 0)
         return false;
-    VkExtensionProperties props[512];
-    if (n > 512)
-        n = 512;
-    if (enumerate(p, nullptr, &n, props) < 0)
+    auto* props = static_cast<VkExtensionProperties*>(HeapAlloc(GetProcessHeap(), 0, n * sizeof(VkExtensionProperties)));
+    if (props == nullptr)
         return false;
-    for (uint32_t i = 0; i < n; ++i)
-        if (same_name(props[i].extensionName, name))
-            return true;
-    return false;
+    bool found = false;
+    if (enumerate(p, nullptr, &n, props) >= 0)
+        for (uint32_t i = 0; i < n && !found; ++i)
+            found = same_name(props[i].extensionName, name);
+    HeapFree(GetProcessHeap(), 0, props);
+    return found;
 }
 
 bool create() {
@@ -160,9 +168,12 @@ bool create() {
         b.limits = p.limits;
         b.max_push_constants = p.limits.maxPushConstantsSize;
         b.max_image_dimension_2d = p.limits.maxImageDimension2D;
+        b.max_image_array_layers = p.limits.maxImageArrayLayers;
+        b.max_image_dimension_3d = p.limits.maxImageDimension3D;
         b.storage_buffer_alignment = p.limits.minStorageBufferOffsetAlignment;
         b.max_storage_buffer_range = p.limits.maxStorageBufferRange;
         b.timestamp_period = p.limits.timestampPeriod;
+        b.max_sampler_anisotropy = p.limits.maxSamplerAnisotropy;
     }
 
     VkQueueFamilyProperties families[32];
@@ -210,6 +221,10 @@ bool create() {
     VkPhysicalDeviceVulkan12Features enable12{};
     enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enable12.timelineSemaphore = f12.timelineSemaphore;
+    // Textured draws rewrite their descriptor set at submission when the title changed the
+    // descriptors after recording.
+    enable12.descriptorBindingSampledImageUpdateAfterBind = f12.descriptorBindingSampledImageUpdateAfterBind;
+    b.update_after_bind = f12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
     enable12.bufferDeviceAddress = f12.bufferDeviceAddress;
     // Translated shaders declare the VulkanMemoryModel capability (dxil-spirv) and use 8/16-bit
     // storage and int64 for raw addressing: enable what the device has.
@@ -240,11 +255,23 @@ bool create() {
     b.pipeline_statistics = f2.features.pipelineStatisticsQuery == VK_TRUE;
     enable2.features.pipelineStatisticsQuery = f2.features.pipelineStatisticsQuery;
     enable2.features.shaderInt64 = f2.features.shaderInt64;
+    enable2.features.samplerAnisotropy = f2.features.samplerAnisotropy;
+    b.sampler_anisotropy = f2.features.samplerAnisotropy == VK_TRUE;
     enable2.features.geometryShader = f2.features.geometryShader;
     b.geometry_shader = f2.features.geometryShader == VK_TRUE;
     enable2.features.shaderInt16 = f2.features.shaderInt16;
     enable2.features.robustBufferAccess = f2.features.robustBufferAccess;
 
+    if (auto fmt = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+            gip(b.instance, "vkGetPhysicalDeviceFormatProperties"))) {
+        b.blend_32bit_float = true;
+        const VkFormat floats[] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+        for (VkFormat f : floats) {
+            VkFormatProperties p{};
+            fmt(b.physical, f, &p);
+            b.blend_32bit_float &= (p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+        }
+    }
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =
         has_device_extension(enum_dev_ext, b.physical, "VK_EXT_external_memory_host");
@@ -373,6 +400,8 @@ bool create() {
     LOAD(cmd_end_rendering, PFN_vkCmdEndRendering, "vkCmdEndRendering");
     LOAD(cmd_set_viewport, PFN_vkCmdSetViewport, "vkCmdSetViewport");
     LOAD(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
+    LOAD(cmd_set_blend_constants, PFN_vkCmdSetBlendConstants, "vkCmdSetBlendConstants");
+    LOAD(cmd_set_primitive_topology, PFN_vkCmdSetPrimitiveTopology, "vkCmdSetPrimitiveTopology");
     LOAD(cmd_bind_vertex_buffers2, PFN_vkCmdBindVertexBuffers2, "vkCmdBindVertexBuffers2");
     LOAD(cmd_bind_index_buffer, PFN_vkCmdBindIndexBuffer, "vkCmdBindIndexBuffer");
     LOAD(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");
@@ -391,6 +420,7 @@ bool create() {
          "vkGetImageMemoryRequirements");
     LOAD(bind_image_memory, PFN_vkBindImageMemory, "vkBindImageMemory");
     LOAD(cmd_clear_color_image, PFN_vkCmdClearColorImage, "vkCmdClearColorImage");
+    LOAD(cmd_clear_depth_image, PFN_vkCmdClearDepthStencilImage, "vkCmdClearDepthStencilImage");
     LOAD(queue_wait_idle, PFN_vkQueueWaitIdle, "vkQueueWaitIdle");
     LOAD(unmap_memory, PFN_vkUnmapMemory, "vkUnmapMemory");
     LOAD(invalidate_mapped_memory, PFN_vkInvalidateMappedMemoryRanges,
@@ -442,22 +472,30 @@ bool init() {
     return ok;
 }
 
+uint32_t queue_lock_owner() {
+    return g_queue_owner;
+}
+
 const Backend& get() {
     return g_backend;
 }
 
 VkResult submit(const VkSubmitInfo2* infos, uint32_t count) {
     AcquireSRWLockExclusive(&g_backend.queue_lock);
+    g_queue_owner = GetCurrentThreadId();
     const VkResult r = g_backend.queue_submit2(g_backend.queue, count, infos, VK_NULL_HANDLE);
+    g_queue_owner = 0;
     ReleaseSRWLockExclusive(&g_backend.queue_lock);
     return r;
 }
 
 VkResult submit_and_wait(const VkSubmitInfo2* infos, uint32_t count) {
     AcquireSRWLockExclusive(&g_backend.queue_lock);
+    g_queue_owner = GetCurrentThreadId();
     VkResult r = g_backend.queue_submit2(g_backend.queue, count, infos, VK_NULL_HANDLE);
     if (r == VK_SUCCESS)
         r = g_backend.queue_wait_idle(g_backend.queue);
+    g_queue_owner = 0;
     ReleaseSRWLockExclusive(&g_backend.queue_lock);
     return r;
 }

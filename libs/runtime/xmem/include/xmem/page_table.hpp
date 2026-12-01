@@ -63,6 +63,15 @@ public:
         return true;
     }
 
+    // True when `number` is a page that is allocated now (not released).
+    bool is_live(uint64_t number) const {
+        const Allocation* a = find(number);
+        if (a == nullptr)
+            return false;
+        const uint64_t index = (number - a->first) / kFramesPerPage;
+        return index < a->count && (a->bits[index / 64] >> (index % 64)) & 1;
+    }
+
     struct Released {
         bool known = false;
         uintptr_t close_section = 0;   // nonzero: the allocation's last page went, close it

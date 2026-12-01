@@ -63,6 +63,12 @@ struct Inst {
     uint32_t literal = 0;
     bool dpp = false, sdwa = false;
     uint32_t extra = 0; // the DPP / SDWA dword
+    // SDWA of VOP1 / VOP2 (resolved from `extra`; src[0] / src[1] then name the real operands, and
+    // neg / abs / clamp / omod hold its modifiers): operand select 0..3 BYTE_n, 4/5 WORD_0/1,
+    // 6 DWORD; sign extension; destination select and unused bits (0 zero, 1 sign, 2 preserve).
+    uint8_t sdwa_sel[2] = {6, 6};
+    bool sdwa_sext[2] = {false, false};
+    uint8_t dst_sel = 6, dst_unused = 0;
 
     // ALU fields (SOP*, VOP*): sdst/vdst as operand codes (a VGPR destination is 256 + n).
     uint16_t dst = 0, sdst = 0, src[3] = {0, 0, 0};
@@ -74,13 +80,25 @@ struct Inst {
     // SMEM: sdata, sbase (SGPR pair index * 2), offset (21-bit signed), soffset (operand or 125)
     // GLOBAL / FLAT / SCRATCH: vdst, data, addr (VGPR numbers), saddr (operand code, 125 = off),
     //   offset (12-bit signed); MUBUF / MTBUF: vdata, vaddr, srsrc (SGPR / 4), soffset, offset,
-    //   offen, idxen; MIMG: vdata, vaddr, srsrc, ssamp, dmask, dim.
+    //   offen, idxen; MIMG: vdata, vaddr, srsrc, ssamp, dmask, dim. DS: vaddr (addr), vdata (data0),
+//   src[1] (data1, VGPR number), dst (256 + vdst), offset (offset1 << 8 | offset0), gds.
     uint16_t sdata = 0, sbase = 0, soffset = 0, vdata = 0, vaddr = 0, saddr = 0, srsrc = 0,
              ssamp = 0;
+    // MIMG NSA (word 0 bits 2:1 extra dwords): address VGPR k >= 1 is byte k - 1 of those dwords
+    // instead of vaddr + k (use mimg_address).
+    uint8_t nsa_dwords = 0;
+    uint8_t nsa[12] = {};
     int32_t mem_offset = 0;
     bool glc = false, slc = false, dlc = false, offen = false, idxen = false;
+    bool gds = false; // DS: the global data share instead of LDS
     uint8_t dmask = 0, dim = 0;
 };
+// Address VGPR k (0-based, without the 256 operand offset) of a MIMG instruction.
+inline uint16_t mimg_address(const Inst& in, unsigned k) {
+    return k == 0 || in.nsa_dwords == 0 ? static_cast<uint16_t>(in.vaddr + k)
+                                        : static_cast<uint16_t>(in.nsa[k - 1]);
+}
+
 
 struct DecodeError {
     uint32_t offset;

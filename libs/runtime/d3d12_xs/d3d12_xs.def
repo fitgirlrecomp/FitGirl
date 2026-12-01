@@ -22,3 +22,7 @@ EXPORTS
     XRuntimeGetBufferAllocation
     XRuntimeAttachAllocationOwner
     XRuntimeProbeTexture
+    XRuntimeLastPresent
+    XRuntimePresentInfo
+    XRuntimePresentFlush
+    XRuntimeSetPipelineDepthState

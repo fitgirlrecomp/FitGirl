@@ -222,6 +222,59 @@ harness_xmem_program("${_xm_ctl}" xmem_test.exe "${_xm_fault}")
 harness_xmem_program("${_rt_out}/xmem-stub" xmem_stub.exe "${_xm_dll}" -DXMEM_CALL_STUB)
 list(APPEND _xm_outputs "${_xm_out}/xmem_test.exe" "${_xm_ctl}/xmem_test.exe"
      "${_rt_out}/xmem-stub/xmem_stub.exe")
+# xmem_model: random scatter / single maps against a model (strict: every slot exact; loose:
+# only the slots the test mapped, since read-ahead may show pages early by design).
+set(_xm_model "${_rt_out}/xmem-model")
+foreach(variant strict loose)
+    set(flags)
+    if(variant STREQUAL "loose")
+        set(flags -DLOOSE)
+    endif()
+    add_custom_command(
+        OUTPUT "${_xm_model}/xmem_model_${variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+        COMMAND ${_rt_cc} ${flags} -o "${_xm_model}/xmem_model_${variant}.exe" "${_xm_src}/xmem_model.c"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_xm_src}/xmem_model.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture xmem-model/xmem_model_${variant}.exe"
+        VERBATIM)
+    list(APPEND _xm_outputs "${_xm_model}/xmem_model_${variant}.exe")
+endforeach()
+add_custom_command(
+    OUTPUT "${_xm_model}/xmem_window.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_xm_model}/xmem_window.exe" "${_xm_src}/xmem_window.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_xm_src}/xmem_window.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xmem-model/xmem_window.exe"
+    VERBATIM)
+list(APPEND _xm_outputs "${_xm_model}/xmem_window.exe")
+add_custom_command(
+    OUTPUT "${_xm_model}/xmem_window_late.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_xm_model}/xmem_window_late.exe" "${_xm_src}/xmem_window_late.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_xm_src}/xmem_window_late.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xmem-model/xmem_window_late.exe"
+    VERBATIM)
+list(APPEND _xm_outputs "${_xm_model}/xmem_window_late.exe")
+add_custom_command(
+    OUTPUT "${_xm_model}/xmem_hidden.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_xm_model}/xmem_hidden.exe" "${_xm_src}/xmem_hidden.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_xm_src}/xmem_hidden.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xmem-model/xmem_hidden.exe"
+    VERBATIM)
+list(APPEND _xm_outputs "${_xm_model}/xmem_hidden.exe")
 add_custom_target(xmem_fixtures ALL DEPENDS ${_xm_outputs})
 add_dependencies(xmem_fixtures xmem_dll xmem_dll_fault)
 
@@ -233,12 +286,59 @@ add_test(NAME wine_placeholder_control_plain_fails
 add_test(NAME wine_xmem_dll
          COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-pass.txt"
                  "${_xm_out}/xmem_test.exe" "debug-output: xmem-test debug string 42")
+add_test(NAME wine_xmem_model_strict
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-model.txt"
+                 "${_xm_model}/xmem_model_strict.exe")
+add_test(NAME wine_xmem_model_loose
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-model.txt"
+                 "${_xm_model}/xmem_model_loose.exe")
+# Negative control: with read-ahead on, the strict model must see the early pages.
+add_test(NAME wine_xmem_model_strict_sees_read_ahead
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_model}/xmem_model_strict.exe")
+add_test(NAME wine_xmem_remap_window
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-window.txt"
+                 "${_xm_model}/xmem_window.exe")
+# Negative control: without the window handler the reader faults during the remaps (5: the exit
+# status of a process ended by an unhandled access violation under this Wine).
+add_test(NAME wine_xmem_remap_window_control_faults
+         COMMAND "${_run_wine}" "${_wine_prefix}" 5 - "${_xm_model}/xmem_window.exe")
+# Late handler (boot n1): another handler ahead of xmem's delays every fault while later windows
+# follow the split's; the readers must still never fault. Control: without the window handler.
+add_test(NAME wine_xmem_remap_window_late
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-window-late.txt"
+                 "${_xm_model}/xmem_window_late.exe")
+add_test(NAME wine_xmem_remap_window_late_control_faults
+         COMMAND "${_run_wine}" "${_wine_prefix}" 5 - "${_xm_model}/xmem_window_late.exe")
+# Hidden pages (boot n1): unmapping a page inside a view and mapping the same page again never
+# maps its neighbours again. Control: XMEM_HIDE=0 (always split) makes the readers fault.
+add_test(NAME wine_xmem_hidden_pages
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-hidden.txt"
+                 "${_xm_model}/xmem_hidden.exe")
+add_test(NAME wine_xmem_hidden_pages_control_split
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_model}/xmem_hidden.exe")
+set(_xm_model_tests wine_xmem_hidden_pages wine_xmem_hidden_pages_control_split wine_xmem_model_strict wine_xmem_model_loose wine_xmem_model_strict_sees_read_ahead
+    wine_xmem_remap_window wine_xmem_remap_window_control_faults wine_xmem_remap_window_late
+    wine_xmem_remap_window_late_control_faults)
+set_tests_properties(${_xm_model_tests} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 900)
+set(_xm_model_env)
+if(HARNESS_PE_WINE)
+    list(APPEND _xm_model_env "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+if(_xm_model_env)
+    set_tests_properties(wine_xmem_model_loose wine_xmem_model_strict_sees_read_ahead
+                         wine_xmem_remap_window wine_xmem_remap_window_late wine_xmem_hidden_pages
+                         PROPERTIES ENVIRONMENT "${_xm_model_env}")
+endif()
+set_tests_properties(wine_xmem_hidden_pages_control_split PROPERTIES ENVIRONMENT "${_xm_model_env};XMEM_HIDE=0")
+set_tests_properties(wine_xmem_remap_window_control_faults wine_xmem_remap_window_late_control_faults PROPERTIES
+                     ENVIRONMENT "${_xm_model_env};XMEM_REMAP_WINDOW=0")
+set_tests_properties(wine_xmem_model_strict PROPERTIES ENVIRONMENT "${_xm_model_env};XMEM_PREFETCH=0")
 add_test(NAME wine_xmem_dll_control_fault_fails
          COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_ctl}/xmem_test.exe")
 add_test(NAME wine_xmem_dll_stub_exits
          COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
                  "${_xm_src}/expected-xmem-stub.txt" "${_rt_out}/xmem-stub/xmem_stub.exe"
-                 "harness-stub: xmem.dll!XMemAlloc called (unimplemented), return address 0x")
+                 "harness-stub: xmem.dll!XMemVirtualQuery called (unimplemented), return address 0x")
 set(_xm_tests wine_placeholder_contract wine_placeholder_control_plain_fails wine_xmem_dll
     wine_xmem_dll_control_fault_fails wine_xmem_dll_stub_exits)
 set_tests_properties(${_xm_tests} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix
@@ -284,9 +384,9 @@ add_test(NAME wine_xgameruntime_stop
 add_test(NAME wine_xgameruntime_slot_stub
          COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
                  "${_rt_src}/xgameruntime/expected-xgr-slot.txt" "${_xg_out}/xgr_slot.exe"
-                 "harness-stub: xgameruntime.dll!task-queue[slot 13 offset 0x0000000000000068] called (unimplemented)")
-set(_xg_env_refuse "XGR_QUERY=refuse" "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture")
-set(_xg_env_stop "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture")
+                 "harness-stub: xgameruntime.dll!task-queue[slot 20 offset 0x00000000000000a0] called (unimplemented)")
+set(_xg_env_refuse "XGR_QUERY=refuse" "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture" "XGR_GAMESAVE_ROOT=C:\\windows\\temp")
+set(_xg_env_stop "XGR_PERSISTENT_LOCAL_STORAGE=S:\\fixture" "XGR_GAMESAVE_ROOT=C:\\windows\\temp")
 if(HARNESS_PE_WINE)
     list(APPEND _xg_env_refuse "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
     list(APPEND _xg_env_stop "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
@@ -296,6 +396,74 @@ set_tests_properties(wine_xgameruntime_refuse wine_xgameruntime_stop wine_xgamer
 set_tests_properties(wine_xgameruntime_refuse PROPERTIES ENVIRONMENT "${_xg_env_refuse}")
 set_tests_properties(wine_xgameruntime_stop wine_xgameruntime_slot_stub PROPERTIES
                      ENVIRONMENT "${_xg_env_stop}")
+
+# --- Our AcpHal.dll (libs/runtime/acphal) ---------------------------------------------------
+# The title's sequence (heap, SHAPE contexts, IAcpHal Connect / SubmitCommand) with positive and
+# negative controls; a command type not examined yet must stop with exit 86.
+set(_ah_out "${_rt_out}/acphal")
+set(_ah_dll "${CMAKE_BINARY_DIR}/runtime/acphal/AcpHal.dll")
+foreach(_ah_variant test unexamined)
+    set(_ah_flags)
+    if(_ah_variant STREQUAL "unexamined")
+        set(_ah_flags -DACPHAL_UNEXAMINED_COMMAND)
+    endif()
+    add_custom_command(
+        OUTPUT "${_ah_out}/acphal_${_ah_variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ah_out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ah_dll}" "${_ah_out}/AcpHal.dll"
+        COMMAND ${_rt_cc} ${_ah_flags} -o "${_ah_out}/acphal_${_ah_variant}.exe" "${_rt_src}/acphal/acphal_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/acphal/acphal_test.c" "${_rt_src}/tls/common.h" "${_ah_dll}" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture acphal/acphal_${_ah_variant}.exe"
+        VERBATIM)
+endforeach()
+add_custom_target(acphal_fixtures ALL DEPENDS "${_ah_out}/acphal_test.exe" "${_ah_out}/acphal_unexamined.exe")
+add_dependencies(acphal_fixtures acphal_dll)
+add_test(NAME wine_acphal
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/acphal/expected-acphal.txt" "${_ah_out}/acphal_test.exe")
+add_test(NAME wine_acphal_unexamined_command_stops
+         COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE} - "${_ah_out}/acphal_unexamined.exe"
+                 "harness-stub: AcpHal.dll!IAcpHal::SubmitCommand (command type not examined)")
+set_tests_properties(wine_acphal wine_acphal_unexamined_command_stops PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_acphal wine_acphal_unexamined_command_stops PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
+
+# --- Our xapu.dll and chad.dll (libs/runtime/xapu, libs/runtime/chad) -----------------------
+# The title's connection arguments; control: a write past XApu's shared region must fault.
+set(_au_out "${_rt_out}/audio")
+foreach(_au_variant test past)
+    set(_au_flags)
+    if(_au_variant STREQUAL "past")
+        set(_au_flags -DAUDIO_PAST_REGION)
+    endif()
+    add_custom_command(
+        OUTPUT "${_au_out}/audio_${_au_variant}.exe"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_au_out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/runtime/xapu/xapu.dll" "${_au_out}/xapu.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/runtime/chad/chad.dll" "${_au_out}/chad.dll"
+        COMMAND ${_rt_cc} ${_au_flags} -o "${_au_out}/audio_${_au_variant}.exe" "${_rt_src}/audio/audio_test.c"
+                "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_rt_src}/audio/audio_test.c" "${_rt_src}/tls/common.h" "${_rt_out}/kernel32.lib"
+                "${CMAKE_BINARY_DIR}/runtime/xapu/xapu.dll" "${CMAKE_BINARY_DIR}/runtime/chad/chad.dll"
+        COMMENT "Runtime fixture audio/audio_${_au_variant}.exe"
+        VERBATIM)
+endforeach()
+add_custom_target(audio_fixtures ALL DEPENDS "${_au_out}/audio_test.exe" "${_au_out}/audio_past.exe")
+add_dependencies(audio_fixtures xapu_dll chad_dll)
+add_test(NAME wine_audio_xapu_chad
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_rt_src}/audio/expected-audio.txt" "${_au_out}/audio_test.exe")
+add_test(NAME wine_audio_past_region_faults
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 - "${_au_out}/audio_past.exe")
+set_tests_properties(wine_audio_past_region_faults PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(wine_audio_xapu_chad wine_audio_past_region_faults PROPERTIES
+                     SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+if(HARNESS_PE_WINE)
+    set_tests_properties(wine_audio_xapu_chad wine_audio_past_region_faults PROPERTIES
+                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+endif()
 
 # --- Our GameInput.dll (libs/runtime/gameinput) ---------------------------------------------
 # The test imports GameInputCreate by ordinal 1 through its own import library, as the title
@@ -312,10 +480,12 @@ add_custom_command(
     COMMENT "Import library GameInput (ordinal 1) for the GameInput test"
     VERBATIM)
 set(_gi_outputs)
-foreach(variant test slot)
+foreach(variant test slot nopad)
     set(flags)
     if(variant STREQUAL "slot")
         set(flags -DGI_CALL_SLOT)
+    elseif(variant STREQUAL "nopad")
+        set(flags -DGI_NO_PAD)
     endif()
     add_custom_command(
         OUTPUT "${_gi_out}/gi_${variant}.exe"
@@ -337,13 +507,22 @@ add_test(NAME wine_gameinput_dll
 add_test(NAME wine_gameinput_slot_stub
          COMMAND "${_run_wine}" "${_wine_prefix}" ${HARNESS_STUB_EXIT_CODE}
                  "${_gi_src}/expected-gi-slot.txt" "${_gi_out}/gi_slot.exe"
-                 "harness-stub: GameInput.dll!IGameInput[slot 3 offset 0x0000000000000018] called (unimplemented)")
-set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
+                 "harness-stub: GameInput.dll!IGameInput[slot 7 offset 0x0000000000000038] called (unimplemented)")
+# Negative control: GAMEINPUT_PAD=0 leaves no device (the layer before the virtual pad).
+add_test(NAME wine_gameinput_nopad
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_gi_src}/expected-gi-nopad.txt"
+                 "${_gi_out}/gi_nopad.exe")
+set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub wine_gameinput_nopad PROPERTIES
                      SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 600)
+set(_gi_env)
 if(HARNESS_PE_WINE)
-    set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
-                         ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
+    list(APPEND _gi_env "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+if(_gi_env)
+    set_tests_properties(wine_gameinput_dll wine_gameinput_slot_stub PROPERTIES
+                         ENVIRONMENT "${_gi_env}")
+endif()
+set_tests_properties(wine_gameinput_nopad PROPERTIES ENVIRONMENT "${_gi_env};GAMEINPUT_PAD=0")
 
 # --- Our XCRDAPI.dll (libs/runtime/xcrdapi) -------------------------------------------------
 set(_ds_src "${_rt_src}/xcrdapi")
@@ -394,8 +573,58 @@ foreach(variant IN LISTS _ds_variants)
         VERBATIM)
     list(APPEND _ds_outputs "${out}/ds_${variant}.exe")
 endforeach()
+# Physical-page destinations (option bit 21, boot t1-tiling): XCRDAPI.dll writes into xmem.dll's
+# physical pages by number. Control: the same requests without bit 21 never reach the pages.
+foreach(variant pages pages-control)
+    set(out "${_ds_out}/${variant}")
+    set(flags)
+    if(variant STREQUAL "pages-control")
+        set(flags -DCONTROL_PLAIN)
+    endif()
+    add_custom_command(
+        OUTPUT "${out}/ds_${variant}.exe"
+        BYPRODUCTS "${out}/XCRDAPI.dll" "${out}/xmem.dll"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${out}/XCRDAPI.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${out}/xmem.dll"
+        COMMAND ${_rt_cc} ${flags} -o "${out}/ds_${variant}.exe" "${_ds_src}/pages_test.c"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_ds_src}/pages_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_xm_dll}/xmem.dll"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture xcrdapi/ds_${variant}.exe"
+        VERBATIM)
+    list(APPEND _ds_outputs "${out}/ds_${variant}.exe")
+endforeach()
+add_test(NAME wine_xcrdapi_physical_pages
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-pages.txt"
+                 "${_ds_out}/pages/ds_pages.exe")
+add_test(NAME wine_xcrdapi_physical_pages_control_plain
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_ds_out}/pages-control/ds_pages-control.exe")
+list(APPEND _ds_tests wine_xcrdapi_physical_pages wine_xcrdapi_physical_pages_control_plain)
+# Block codec (BCPack) modes, options bits 1..4 (RAI-16): refused while no decoder is linked; the
+# DLL's test-only identity codec (XCRDAPI_TEST_BLOCK_CODEC=identity) checks the decode path.
+add_custom_command(
+    OUTPUT "${_ds_out}/block/ds_block.exe"
+    BYPRODUCTS "${_ds_out}/block/XCRDAPI.dll" "${_ds_out}/block/xmem.dll"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ds_out}/block"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${_ds_out}/block/XCRDAPI.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_ds_out}/block/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_ds_out}/block/ds_block.exe" "${_ds_src}/block_codec_test.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_ds_src}/block_codec_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xcrdapi/ds_block.exe"
+    VERBATIM)
+list(APPEND _ds_outputs "${_ds_out}/block/ds_block.exe")
+add_test(NAME wine_xcrdapi_block_codec_refused
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-block-codec-refused.txt"
+                 "${_ds_out}/block/ds_block.exe")
+add_test(NAME wine_xcrdapi_block_codec_identity
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-block-codec-identity.txt"
+                 "${_ds_out}/block/ds_block.exe")
+list(APPEND _ds_tests wine_xcrdapi_block_codec_refused wine_xcrdapi_block_codec_identity)
 add_custom_target(xcrdapi_fixtures ALL DEPENDS ${_ds_outputs})
-add_dependencies(xcrdapi_fixtures xcrdapi_dll)
+add_dependencies(xcrdapi_fixtures xcrdapi_dll xmem_dll)
 add_test(NAME wine_xcrdapi_factory
          COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-ds-pass.txt"
                  "${_ds_out}/test/ds_test.exe")
@@ -409,6 +638,8 @@ if(HARNESS_PE_WINE)
     set_tests_properties(${_ds_tests} PROPERTIES
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+set_tests_properties(wine_xcrdapi_block_codec_identity PROPERTIES
+                     ENVIRONMENT "XCRDAPI_TEST_BLOCK_CODEC=identity;HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 
 # --- Our d3d12_xs.dll (libs/runtime/d3d12_xs), through Wine's Vulkan to the host GPU -------
 set(_d3_out "${_rt_out}/d3d12_xs")
@@ -838,7 +1069,7 @@ if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_PYTHON3 AND HARNESS_HAVE
     set(_rd_out "${_rt_out}/d3d12_xs-rdna")
     set(_rd_src "${_rt_src}/d3d12_xs")
     set(_rd_cmds)
-    foreach(st vs ps)
+    foreach(st vs ps tex_ps multi_ps arr_ps sgpr_ps vol_ps)
         add_custom_command(OUTPUT "${_rd_out}/rdna_${st}.bin"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${_rd_out}"
             COMMAND "${HARNESS_LLVM_MC}" -triple=amdgcn -mcpu=gfx1030 -mattr=+wavefrontsize64 -filetype=obj
@@ -848,14 +1079,22 @@ if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_PYTHON3 AND HARNESS_HAVE
     endforeach()
     add_custom_command(OUTPUT "${_rd_out}/rdna_bytes.h"
         COMMAND "${HARNESS_PYTHON3}" -I "${CMAKE_SOURCE_DIR}/tests/runtime/rdna_bytes_h.py" "${_rd_out}/rdna_bytes.h" "${_rd_out}"
-        DEPENDS "${_rd_out}/rdna_vs.bin" "${_rd_out}/rdna_ps.bin" VERBATIM)
+        DEPENDS "${_rd_out}/rdna_vs.bin" "${_rd_out}/rdna_ps.bin" "${_rd_out}/rdna_tex_ps.bin"
+                "${_rd_out}/rdna_multi_ps.bin" "${_rd_out}/rdna_arr_ps.bin" "${_rd_out}/rdna_sgpr_ps.bin"
+                "${_rd_out}/rdna_vol_ps.bin"
+                "${CMAKE_SOURCE_DIR}/tests/runtime/rdna_bytes_h.py" VERBATIM)
     set(_rd_outputs)
-    foreach(variant test control)
+    foreach(variant test control texture_control)
         set(_rd_flags)
         set(_rd_verdict 0)
         set(_rd_expected "${_rd_src}/expected-rdna-draw.txt")
         if(variant STREQUAL "control")
             set(_rd_flags -DRDNA_CONTROL_WRONG_CB)
+            set(_rd_verdict fail-verdict)
+            set(_rd_expected -)
+        endif()
+        if(variant STREQUAL "texture_control")
+            set(_rd_flags -DRDNA_CONTROL_TEXTURE)
             set(_rd_verdict fail-verdict)
             set(_rd_expected -)
         endif()
@@ -874,6 +1113,10 @@ if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_PYTHON3 AND HARNESS_HAVE
     endforeach()
     add_custom_target(d3d12_xs_rdna_fixture ALL DEPENDS ${_rd_outputs})
     add_dependencies(d3d12_xs_rdna_fixture d3d12_xs_dll)
+    add_test(NAME wine_d3d12_xs_rdna_draw_validation COMMAND "${_vkval}" "${_wine_prefix}" clean
+             "${_rd_out}/rdna_draw_test.exe")
+    set_tests_properties(wine_d3d12_xs_rdna_draw_validation PROPERTIES SKIP_RETURN_CODE 77
+        RESOURCE_LOCK wineprefix TIMEOUT 300 ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
 
 find_program(HARNESS_MINGW_CC NAMES x86_64-w64-mingw32-gcc-posix x86_64-w64-mingw32-gcc)

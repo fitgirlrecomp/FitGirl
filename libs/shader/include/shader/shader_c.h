@@ -18,7 +18,7 @@ extern "C" {
 #define XSH_API
 #endif
 
-#define XSH_ABI_VERSION 5u /* 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
+#define XSH_ABI_VERSION 13u /* 13: compute workgroups (xsh_rdna_options.tg_size_sgpr / lds_bytes), 3D textures (xsh_rdna_texture.dim, xsh_texture_view.depth / view_type, xsh_describe_texture_sized); 12: xsh_rdna_options.param_copies, xsh_rdna_result.flat_copies; 11: xsh_rdna_result.user_sgpr_reads; 10: xsh_sampler_state.max_anisotropy; 9: 2D array textures (xsh_rdna_texture.arrayed, xsh_texture_view.layers / arrayed); 8: xsh_texture_view.levels (mipmaps); 7: descriptor expressions, several texture pairs (xsh_rdna_result layout changed), xsh_rdna_evaluate; 6: xsh_describe_texture / xsh_describe_sampler; 5: xsh_translate_rdna (RDNA2 stages); 4: checked graphics stage contract; 1-3 unchanged */
 
 enum xsh_status {
     XSH_OK = 0,
@@ -101,24 +101,32 @@ typedef struct xsh_rdna_options {
     uint32_t local_size[3];  /* compute */
     uint32_t local_id_vgprs; /* compute */
     uint32_t va_table_spec_id; /* SpecId of the 64-bit guest-VA page table address (0: identity) */
+    uint32_t param_copies; /* ABI 12, vertex: EXP PARAMn with bit n also writes location 16 + n */
+    int32_t tg_size_sgpr;  /* ABI 13, compute: SGPR of the thread-group word (RSRC2.TG_SIZE_EN;
+                              -1: none): wave index << 6 | waves in the workgroup */
+    uint32_t lds_bytes;    /* ABI 13, compute: LDS of a workgroup (RSRC2.LDS_SIZE * 512) */
 } xsh_rdna_options;
+/* An ABI 12 caller passes size == XSH_RDNA_OPTIONS_SIZE_12: tg_size_sgpr is -1, lds_bytes 0, its
+ * result's textures have the ABI 12 layout (no dim), and pairs sampled as 3D are refused. */
+#define XSH_RDNA_OPTIONS_SIZE_12 64u
 
-/* Where a descriptor comes from, in terms of the stage's user SGPRs (rdna::DescriptorSource). */
-enum xsh_rdna_desc_kind {
-    XSH_DESC_USER_SGPRS = 0,
-    XSH_DESC_TABLE32 = 1,
-    XSH_DESC_TABLE64 = 2,
-    XSH_DESC_LITERAL = 3 /* built by the code from constants: `literal` holds the dwords */
-};
-typedef struct xsh_rdna_source {
-    uint32_t kind; /* enum xsh_rdna_desc_kind */
-    uint32_t sgpr, offset;
-    int32_t index_sgpr; /* -1: none */
-    uint32_t index_shift, dwords;
-    uint32_t literal[8]; /* XSH_DESC_LITERAL: the descriptor's dwords */
-} xsh_rdna_source;
+/* A value a stage computes from its user SGPRs, constants and memory (rdna::ExprNode): `a`..`d`
+ * are indices of earlier nodes (-1: unused). */
+typedef struct xsh_rdna_node {
+    uint32_t op;
+    int32_t a, b, c, d;
+    uint32_t imm;
+} xsh_rdna_node;
+/* One (image, sampler) pair: the nodes of the T#'s 8 dwords and the S#'s 4. Pair i is set 0
+ * bindings 2 i (sampled image) and 2 i + 1 (sampler). The array stride is sizeof of the caller's
+ * ABI: 52 bytes for an ABI 12 caller (see XSH_RDNA_OPTIONS_SIZE_12), 56 from ABI 13. */
+#define XSH_MAX_TEXTURES 8
 typedef struct xsh_rdna_texture {
-    xsh_rdna_source image, sampler;
+    int32_t image[8];
+    int32_t sampler[4];
+    uint32_t arrayed; /* ABI 9: sampled as a 2D array (bind a 2D array view) */
+    uint32_t dim;     /* ABI 13: MIMG dim the pair is sampled with: 1 2D, 2 3D (OpTypeImage Dim3D:
+                         bind a VK_IMAGE_VIEW_TYPE_3D view), 5 2D array */
 } xsh_rdna_texture;
 
 typedef struct xsh_rdna_result {
@@ -132,11 +140,55 @@ typedef struct xsh_rdna_result {
     uint32_t push_words;  /* push constant words read */
     uint32_t texture_count;
     const xsh_rdna_texture* textures;
+    uint32_t node_count;
+    const xsh_rdna_node* nodes;
+    uint32_t user_sgpr_reads; /* ABI 11: user SGPRs s0..s31 read before written (mask) */
+    uint32_t flat_copies; /* ABI 12, fragment: attributes whose flat reads use location 16 + n */
 } xsh_rdna_result;
 
 XSH_API xsh_rdna_result* xsh_translate_rdna(const void* code, size_t bytes,
                                             const xsh_rdna_options* options);
 XSH_API void xsh_rdna_result_free(xsh_rdna_result* result);
+
+/* ABI 7: the values of the nodes `roots` (at most 16) for the given user SGPRs. `read` returns
+ * non-zero and the dword at a guest address, or zero when it cannot. XSH_OK, or an error status
+ * (bad node list, missing user SGPR, failed read). */
+typedef int (*xsh_read_dword)(void* context, uint64_t address, uint32_t* out);
+XSH_API uint32_t xsh_rdna_evaluate(const xsh_rdna_node* nodes, uint32_t node_count,
+                                   const int32_t* roots, uint32_t root_count,
+                                   const uint32_t* user_sgprs, uint32_t user_count,
+                                   xsh_read_dword read, void* context, uint32_t* out);
+
+/* ABI 6: RDNA2 image (T#, 8 dwords) and sampler (S#, 4 dwords) descriptors as what a Vulkan image
+ * view and sampler need (libs/shader/src/rdna/resource.hpp: the supported subset). Values are
+ * Vulkan enum values. Return XSH_OK, or an error status with the refused field named in
+ * `message` (truncated to message_bytes; may be null). */
+typedef struct xsh_texture_view {
+    uint64_t address; /* texel data of mip 0: linear rows of `width` texels */
+    uint32_t format, texel_bytes, width, height;
+    uint32_t swizzle[4]; /* VkComponentSwizzle for R, G, B, A */
+    uint32_t levels;     /* mip levels from 0 */
+    uint32_t layers, arrayed; /* ABI 9: array layers from 0; T# type 2D array */
+    uint32_t depth;     /* ABI 13: slices of a 3D T# (type 10); 1 otherwise */
+    uint32_t view_type; /* ABI 13: VkImageViewType: 1 2D, 2 3D, 5 2D array */
+} xsh_texture_view;
+#define XSH_TEXTURE_VIEW_SIZE_12 56u /* xsh_texture_view up to `arrayed` (ABIs 9..12) */
+typedef struct xsh_sampler_state {
+    uint32_t mag_filter, min_filter, mipmap_mode;
+    uint32_t address[3]; /* VkSamplerAddressMode u, v, w */
+    float min_lod, max_lod, lod_bias;
+    uint32_t base_level_only;
+    float max_anisotropy; /* ABI 10: 1 = no anisotropic filtering, else 2, 4, 8 or 16 */
+} xsh_sampler_state;
+XSH_API uint32_t xsh_describe_texture(const uint32_t* descriptor, xsh_texture_view* out,
+                                      char* message, size_t message_bytes);
+/* ABI 13: as xsh_describe_texture, writing `view_bytes` of *out (XSH_TEXTURE_VIEW_SIZE_12 or
+ * sizeof(xsh_texture_view)). 3D T#s need the ABI 13 size. xsh_describe_texture itself keeps
+ * writing XSH_TEXTURE_VIEW_SIZE_12 bytes and refuses 3D T#s, so ABI 9..12 callers stay safe. */
+XSH_API uint32_t xsh_describe_texture_sized(const uint32_t* descriptor, xsh_texture_view* out,
+                                            size_t view_bytes, char* message, size_t message_bytes);
+XSH_API uint32_t xsh_describe_sampler(const uint32_t* descriptor, xsh_sampler_state* out,
+                                      char* message, size_t message_bytes);
 
 #ifdef __cplusplus
 }

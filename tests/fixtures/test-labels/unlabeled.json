@@ -1,0 +1,16 @@
+{
+  "kind": "ctestInfo",
+  "version": {"major": 1, "minor": 0},
+  "tests": [
+    {"name": "cpu_probe", "command": ["/bin/true"],
+     "properties": [{"name": "LABELS", "value": ["cpu"]}]},
+    {"name": "gpu_probe", "command": ["/home/raineri/fitgirl-work/bin/gpu-run", "--label", "ctest", "--", "/bin/true"],
+     "properties": [{"name": "LABELS", "value": ["gpu"]}, {"name": "RESOURCE_LOCK", "value": ["gpu"]}]},
+    {"name": "unlabeled_probe", "command": ["/bin/true"],
+     "properties": [{"name": "TIMEOUT", "value": 60}]},
+    {"name": "both_probe", "command": ["/bin/true"],
+     "properties": [{"name": "LABELS", "value": ["cpu", "gpu"]}]},
+    {"name": "locked_probe", "command": ["/bin/true"],
+     "properties": [{"name": "LABELS", "value": ["cpu", "contract"]}, {"name": "RESOURCE_LOCK", "value": ["gpu"]}]}
+  ]
+}

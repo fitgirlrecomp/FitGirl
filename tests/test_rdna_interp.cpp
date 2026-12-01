@@ -140,7 +140,7 @@ TEST_CASE("rdna interp: wave64 masks, saveexec_b64, readlane from the upper half
 }
 
 TEST_CASE("rdna interp: unsupported instructions stop with their name") {
-    auto p = program("v_sin_f32 v1, v0\ns_endpgm\n");
+    auto p = program("s_movrels_b32 s0, s1\ns_endpgm\n");
     if (!p) {
         MESSAGE("llvm-mc-19 not available: skipped");
         return;
@@ -149,7 +149,7 @@ TEST_CASE("rdna interp: unsupported instructions stop with their name") {
     Wave w = fresh();
     auto r = run(*p, w, buf.memory());
     REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().message.find("v_sin_f32") != std::string::npos);
+    CHECK(r.error().message.find("s_movrels_b32") != std::string::npos);
 }
 
 #include <filesystem>
@@ -185,12 +185,12 @@ TEST_CASE("rdna translate: the shared program translates to valid SPIR-V (spirv-
 }
 
 TEST_CASE("rdna translate: unsupported instructions fail translation with their name") {
-    auto p = program("v_sin_f32 v1, v0\ns_endpgm\n");
+    auto p = program("s_movrels_b32 s0, s1\ns_endpgm\n");
     if (!p)
         return;
     auto spv = translate_compute(*p, ComputeOptions{});
     REQUIRE_FALSE(spv.has_value());
-    CHECK(spv.error().find("v_sin_f32") != std::string::npos);
+    CHECK(spv.error().find("s_movrels_b32") != std::string::npos);
 }
 
 TEST_CASE(
@@ -231,6 +231,37 @@ TEST_CASE("rdna translate: interpolation outside the supported pair pattern is r
     auto r = translate_stage(*bad, o);
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().find("barycentric") != std::string::npos);
+}
+
+TEST_CASE("rdna translate: flat reads between a p1 and its p2 are no use of the p1 result") {
+    // The shape of the title's f39fabe063eda276 (boot s14): v_interp_mov with P0 (VSRC field 2)
+    // between p1 v2 and p2 v2. The P0 selector was taken for a read of v2 and the program refused.
+    auto ok = program("s_mov_b32 m0, s12\n"
+                      "v_interp_p1_f32 v2, v0, attr0.x\n"
+                      "v_interp_mov_f32 v3, p0, attr1.y\n"
+                      "v_interp_mov_f32 v4, p0, attr1.z\n"
+                      "v_interp_p2_f32 v2, v1, attr0.x\n"
+                      "exp mrt0 v2, v3, v4, v2 done vm\ns_endpgm\n",
+                      true);
+    // Control: a real read of the p1 result before its p2 stays refused.
+    auto bad = program("s_mov_b32 m0, s12\n"
+                       "v_interp_p1_f32 v2, v0, attr0.x\n"
+                       "v_add_f32 v3, v2, v2\n"
+                       "v_interp_p2_f32 v2, v1, attr0.x\n"
+                       "exp mrt0 v2, v3, v3, v2 done vm\ns_endpgm\n",
+                       true);
+    if (!ok || !bad) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    ComputeOptions o;
+    o.stage = Stage::fragment;
+    o.wave_size = 64;
+    auto r = translate_stage(*ok, o);
+    CHECK_MESSAGE(r.has_value(), (r ? "" : r.error()));
+    auto b = translate_stage(*bad, o);
+    REQUIRE_FALSE(b.has_value());
+    CHECK(b.error().find("used before its p2") != std::string::npos);
 }
 
 TEST_CASE("rdna interp: v_cvt_pkrtz_f16_f32 rounds toward zero (independent expected values)") {
@@ -436,4 +467,168 @@ TEST_CASE("rdna interp: s_buffer_load range with and without a stride") {
             CHECK(w.s[12] == 0u);
         }
     }
+}
+
+// Closed-form values (from the ISA descriptions, computed by hand) for the ops the title uses most:
+// fmamk / fmaak literals, SDWA byte and word selection with sign extension and preserve, negated
+// and unordered compares on NaN, the 64-bit shift, fract, ubyte conversion, med3.
+TEST_CASE("rdna interp: fmamk, SDWA, negated compares, 64-bit shift, fract, med3 (closed form)") {
+    auto p = program(R"(
+  v_fmamk_f32 v4, v1, 0x40000000, v2
+  v_fmaak_f32 v5, v1, v2, 0x3f800000
+  v_cvt_f32_i32_sdwa v6, sext(v3) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1
+  v_mov_b32 v7, 0x11223344
+  v_and_b32_sdwa v7, v3, v3 dst_sel:BYTE_2 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_0 src1_sel:BYTE_0
+  v_cmp_nge_f32 vcc_lo, v1, v8
+  v_cndmask_b32_e64 v9, 0, 1, vcc_lo
+  v_cmp_u_f32 vcc_lo, v1, v8
+  v_cndmask_b32_e64 v10, 0, 1, vcc_lo
+  v_cmp_nge_f32 vcc_lo, v1, v2
+  v_cndmask_b32_e64 v11, 0, 1, vcc_lo
+  v_lshrrev_b64 v[12:13], 36, v[14:15]
+  v_fract_f32 v16, -0.25
+  v_cvt_f32_ubyte3 v17, v3
+  v_med3_f32 v18, v1, v2, 0.5
+  s_endpgm
+)");
+    if (!p) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Wave w = fresh();
+    auto fb = [](float x) {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        return u;
+    };
+    for (unsigned l = 0; l < 32; ++l) {
+        w.v[1][l] = fb(3.0f);
+        w.v[2][l] = fb(0.25f);
+        w.v[3][l] = 0x80f0a5c3u;         // bytes c3, a5, f0, 80
+        w.v[8][l] = 0x7fc00000u;         // NaN
+        w.v[14][l] = 0x89abcdefu;
+        w.v[15][l] = 0x01234567u;
+    }
+    Buffer buf{std::vector<uint8_t>(64, 0)};
+    auto r = run(*p, w, buf.memory());
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error().message));
+    for (unsigned l = 0; l < 32; ++l) {
+        CHECK(w.v[4][l] == fb(6.25f));                  // 3 * 2 + 0.25
+        CHECK(w.v[5][l] == fb(1.75f));                  // 3 * 0.25 + 1
+        CHECK(w.v[6][l] == fb(-91.0f));                 // byte 1 = 0xa5 = -91 sign-extended
+        CHECK(w.v[7][l] == 0x11c33344u);                // byte 2 <- 0xc3 & 0xc3, rest preserved
+        CHECK(w.v[9][l] == 1u);                         // !(3 >= NaN)
+        CHECK(w.v[10][l] == 1u);                        // unordered
+        CHECK(w.v[11][l] == 0u);                        // 3 >= 0.25
+        CHECK(w.v[12][l] == 0x00123456u);               // 0x0123456789abcdef >> 36
+        CHECK(w.v[13][l] == 0u);
+        CHECK(w.v[16][l] == fb(0.75f));                 // -0.25 - floor(-0.25)
+        CHECK(w.v[17][l] == fb(128.0f));                // byte 3 = 0x80
+        CHECK(w.v[18][l] == fb(0.5f));                  // median of 3, 0.25, 0.5
+    }
+}
+
+TEST_CASE("rdna translate: user SGPRs read before written (root-argument checks of the draw path)") {
+    using shader::rdna::user_sgpr_reads;
+    // The title's VS efc741a5: s8 (table) and s[0:1] (vertex table), s2 (base vertex); s9 is
+    // written before its read by the s_load.
+    auto vs = program("s_mov_b32 s9, 0\ns_mov_b64 s[12:13], s[0:1]\ns_load_dwordx4 s[8:11], s[8:9], 0x0\n"
+                      "v_add_nc_u32 v0, s2, v0\ns_endpgm\n");
+    // The title's PS c4ec50ad: s9 only feeds M0 through s10; s8 is the table.
+    auto ps = program("s_mov_b32 s10, s9\ns_mov_b32 s9, 0\ns_load_dwordx4 s[20:23], s[8:9], 0x0\n"
+                      "s_mov_b32 m0, s10\ns_endpgm\n");
+    // The fixtures' and the title's shape: s10 copies s9 for M0, then s[8:11] is reloaded and the
+    // new s9 / s10 are read: s9's first value only fed M0.
+    auto reuse = program("s_mov_b32 s10, s9\ns_mov_b32 s9, 0\ns_load_dwordx4 s[20:23], s[8:9], 0x0\n"
+                         "s_mov_b32 m0, s10\ns_buffer_load_dwordx4 s[8:11], s[20:23], 0x0\n"
+                         "v_mul_f32 v5, s9, v5\nv_mul_f32 v6, s10, v6\ns_endpgm\n");
+    // Control: the copy is read before M0 takes it: s9 is a real input.
+    auto used = program("s_mov_b32 s10, s9\nv_mov_b32 v1, s10\ns_mov_b32 m0, s10\ns_endpgm\n");
+    // A root constant in s11 read after a branch: the write before it does not shield it.
+    auto br = program("s_cbranch_scc1 1\ns_mov_b32 s11, 0\nv_mov_b32 v1, s11\ns_endpgm\n");
+    // Control: s11 read in straight-line code, then written.
+    auto rw = program("v_mov_b32 v1, s11\ns_mov_b32 s11, 0\ns_endpgm\n");
+    if (!vs || !ps || !br || !rw || !reuse || !used) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*vs) == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 8)));
+    CHECK(user_sgpr_reads(*ps) == (1u << 8));
+    CHECK((user_sgpr_reads(*br) & (1u << 11)) != 0);
+    CHECK(user_sgpr_reads(*rw) == (1u << 11));
+    CHECK(user_sgpr_reads(*reuse) == (1u << 8));
+    CHECK(user_sgpr_reads(*used) == (1u << 9));
+}
+
+TEST_CASE("rdna translate: image_load / image_store and ds_* read no sampler or s0 (title compute 311b9e5f)") {
+    using shader::rdna::user_sgpr_reads;
+    // The shape of the title's dispatched 311b9e5f / 69d96b2f: s5 is the table pointer; the T#s
+    // come from it; image_load / image_store have SSAMP 0 (no sampler), ds_* no SGPR operand.
+    auto st = program("s_mov_b32 s10, s5\ns_mov_b32 s11, 0\ns_load_dwordx8 s[16:23], s[10:11], 0x20\n"
+                      "s_waitcnt lgkmcnt(0)\nds_write_b32 v1, v2\n"
+                      "image_load v[8:9], v[0:1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D\n"
+                      "image_store v[8:11], v[2:4], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D\ns_endpgm\n");
+    // Control: a sample reads its S# (here s[0:3], user SGPRs).
+    auto sample = program("s_mov_b32 s10, s5\ns_mov_b32 s11, 0\ns_load_dwordx8 s[16:23], s[10:11], 0x20\n"
+                          "s_waitcnt lgkmcnt(0)\n"
+                          "image_sample v[8:11], v[0:1], s[16:23], s[0:3] dmask:0xf dim:SQ_RSRC_IMG_2D\ns_endpgm\n");
+    if (!st || !sample) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*st) == (1u << 5));
+    CHECK(user_sgpr_reads(*sample) == ((1u << 5) | 0xfu));
+}
+
+TEST_CASE("rdna translate: a write shields reads after it in its basic block (title PS a2f907d8)") {
+    using shader::rdna::user_sgpr_reads;
+    // a2f907d8: after a branch, s[8:15] is loaded from the table at s[8:9] and sampled in the same
+    // block: only s8 (and s9, the table's high half, here written first) is a user input.
+    auto same = program("s_mov_b32 s9, 0\ns_cbranch_scc1 1\ns_nop 0\n"
+                        "s_load_dwordx8 s[8:15], s[8:9], 0x80\ns_waitcnt lgkmcnt(0)\n"
+                        "image_sample_lz v[10:12], v[10:12], s[8:15], s[44:47] dmask:0x7 dim:SQ_RSRC_IMG_3D\n"
+                        "s_endpgm\n");
+    // Control: the read sits at a branch target, so a path skips the write: s15 is an input.
+    auto target = program("s_mov_b32 s9, 0\ns_cbranch_scc1 2\n" // over the 2-dword s_load
+                          "s_load_dwordx8 s[8:15], s[8:9], 0x80\n"
+                          "v_mov_b32 v1, s15\ns_endpgm\n");
+    if (!same || !target) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*same) == (1u << 8));
+    CHECK(user_sgpr_reads(*target) == ((1u << 8) | (1u << 15)));
+}
+
+TEST_CASE("rdna translate: an attribute read flat and interpolated uses a flat copy at 16 + n") {
+    // The shape of the title's f39fabe063eda276 (boot s14): attr1.x interpolated, attr1.y flat.
+    auto ps = program("s_mov_b32 m0, s12\n"
+                      "v_interp_p1_f32 v2, v0, attr1.x\n"
+                      "v_interp_mov_f32 v3, p0, attr1.y\n"
+                      "v_interp_p2_f32 v2, v1, attr1.x\n"
+                      "exp mrt0 v2, v3, v2, v3 done vm\ns_endpgm\n",
+                      true);
+    auto vs = program("exp pos0 v0, v0, v0, v0 done\nexp param1 v1, v1, v1, v1\ns_endpgm\n", true);
+    if (!ps || !vs) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    ComputeOptions o;
+    o.stage = Stage::fragment;
+    o.wave_size = 64;
+    auto f = translate_stage(*ps, o);
+    REQUIRE_MESSAGE(f.has_value(), (f ? "" : f.error()));
+    CHECK(f->io.flat_copies == (1u << 1));
+    CHECK(f->io.smooth == (1u << 1));
+    CHECK(f->io.flat == (1u << 17));
+    ComputeOptions v;
+    v.stage = Stage::vertex;
+    v.wave_size = 64;
+    auto plain = translate_stage(*vs, v);
+    REQUIRE_MESSAGE(plain.has_value(), (plain ? "" : plain.error()));
+    CHECK(plain->io.params == (1u << 1)); // control: no copy without the option
+    v.param_copies = f->io.flat_copies;
+    auto copied = translate_stage(*vs, v);
+    REQUIRE_MESSAGE(copied.has_value(), (copied ? "" : copied.error()));
+    CHECK(copied->io.params == ((1u << 1) | (1u << 17)));
 }

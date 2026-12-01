@@ -189,6 +189,7 @@ HRESULT open_file(const Object* self, const wchar_t* path, const void* iid, void
     *f = File{
         {g_vt_file, "XCRDAPI.dll", "dstorage-file", &kFileIid}, h, 1, nullptr, nullptr, 0, false};
     register_storage_object(false);
+    ds::trace_note_open(n, f);
     if (rt::should_log(n, 64))
         Line()
             .str("XCRDAPI.dll: OpenFile #")
@@ -204,6 +205,7 @@ HRESULT open_file(const Object* self, const wchar_t* path, const void* iid, void
 }
 
 void setup() {
+    setup_title_diag();
     init_vtable(g_vt_factory);
     setup_queues(g_vt_factory);
     g_vt_factory[4] = reinterpret_cast<void*>(&open_file);
