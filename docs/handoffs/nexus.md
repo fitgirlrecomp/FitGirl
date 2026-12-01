@@ -14,7 +14,8 @@ with only xg_xs.dll / xgameruntime.dll rebuilt from nexus-int + these commits.
 |---|---|---|
 | t12-xglayout | f305a17 xg_xs slot 2 = GetResourceLayout | no AV; the lock at exe+0x145121894 maps; **int3 exe+0x144ffd879 at 291.9 s** |
 | t13-tiling | + 7ed242b blob names, 7dfad66 addrlib mip tail | no int3; saves "Player", "SettingsProfileSettings", "Player" (285.5 s); dark navy `447da810` from 288 s; **stub QueryApiImpl {8836fe87-...} at 297.1 s** |
-| t14-feature | + c72b908 feature query absent | (running) |
+| t14-feature | + c72b908 feature query absent | feature query answered (297.5 s); **int3 exe+0x144ffd879 at 300.5 s**: ttdb_peds_3_3 record 3616, 4x2048 BC1 single mip, 1 tile read of an 8-tile chunk |
+| t15-singlemip | + 4515dd5 no tail for a single mip | no int3; 2 handled title AVs at 302 s (run went on); dark navy until **stub d3d12_xs ClearDepthStencilView(unsupported form) at 322.5 s** (list slot 51, flags 2 = stencil only, no rects, the title's first DSV clear, caller exe+0x1450a64b3): Vulkan's |
 
 1. **t11 AV (exe+0x14325936e) = our XG computer ABI.** The title releases computers through slot 1
    (exe+0x14034428d, 0x1416f7233, 0x145121a8f) and calls slot 2 = GetResourceLayout with a
