@@ -94,6 +94,8 @@ p5 another monitor cannot unregister this token observed=1 expected=1 ok
 p5 owner unregisters exactly once observed=1 expected=1 ok
 p5 close reclaims notification registrations observed=1 expected=1 ok
 p6 persistent storage path from XGR_PERSISTENT_LOCAL_STORAGE observed=1 expected=1 ok
+y1 app-specific device id: 44 characters + NUL in the title's 45-byte buffer observed=1 expected=1 ok
+y1 a 44-byte buffer is E_NOT_SUFFICIENT_BUFFER observed=1 expected=1 ok
 a1 accessibility provider served observed=1 expected=1 ok
 a2 XSpeechSynthesizerCreate gives a handle observed=1 expected=1 ok
 a2 null out pointer is E_POINTER observed=1 expected=1 ok
