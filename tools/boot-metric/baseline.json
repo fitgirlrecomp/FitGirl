@@ -1,0 +1,43 @@
+{
+  "schema": "fg-boot-metric.baseline.v1",
+  "milestone": "boot_loading",
+  "stop_signature": "int3 rip=0x144ffd879",
+  "stop_signature_count": "5/5",
+  "runs": [
+    {
+      "run": "boot-20261130T122911Z-n2-hide",
+      "commit": "74b85dd61a88",
+      "exit": 3,
+      "milestone": "boot_loading",
+      "stop": "int3 rip=0x144ffd879"
+    },
+    {
+      "run": "boot-20261130T123352Z-n4-noprefetch",
+      "commit": "76aee2e133a8",
+      "exit": 3,
+      "milestone": "boot_loading",
+      "stop": "int3 rip=0x144ffd879"
+    },
+    {
+      "run": "boot-20261130T124521Z-b1-1",
+      "commit": "76aee2e133a8",
+      "exit": 3,
+      "milestone": "boot_loading",
+      "stop": "int3 rip=0x144ffd879"
+    },
+    {
+      "run": "boot-20261130T124646Z-b1-2",
+      "commit": "76aee2e133a8",
+      "exit": 3,
+      "milestone": "boot_loading",
+      "stop": "int3 rip=0x144ffd879"
+    },
+    {
+      "run": "boot-20261130T124819Z-b1-3",
+      "commit": "76aee2e133a8",
+      "exit": 3,
+      "milestone": "boot_loading",
+      "stop": "int3 rip=0x144ffd879"
+    }
+  ]
+}

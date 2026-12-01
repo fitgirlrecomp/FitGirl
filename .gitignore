@@ -19,6 +19,9 @@ __pycache__/
 
 # Markdown files ignored
 *.md
+# ... except handoffs and decision records (ADR-0001 3.7): versioned, not lost with a worktree.
+!/docs/handoffs/*.md
+!/docs/decisions/*.md
 !tests/
 !tests/**/*.md
 /third_party/dxil-spirv/
