@@ -47,6 +47,8 @@
 #include "objects.hpp"
 #include "stats.hpp"
 #include <rt/rdna_descriptors.hpp>
+#include <rt/resource_size.hpp>
+#include <rt/texture_swizzle.hpp>
 
 extern "C" {
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
@@ -184,6 +186,7 @@ struct CensusEntry {
 };
 constexpr const char* kEncoded = "encoded";
 constexpr const char* kEncodedRebased = "encoded, rebased at the first mip / slice";
+constexpr const char* kEncodedTiled = "encoded, console tiled layout";
 constexpr const char* kUavEncoded = "UAV: storage T# (linear)"; // texture UAVs share the census
 constexpr unsigned kCensus = 128;
 constinit CensusEntry g_census[kCensus] = {};
@@ -319,7 +322,8 @@ void srv_census_dump() {
         if (e.why == nullptr)
             break;
         Line()
-            .str(e.why == kEncoded || e.why == kEncodedRebased || e.why == kUavEncoded
+            .str(e.why == kEncodedTiled ? "d3d12_xs.dll: srv census: T# (tiled)"
+                 : e.why == kEncoded || e.why == kEncodedRebased || e.why == kUavEncoded
                      ? "d3d12_xs.dll: srv census: T# (linear)"
                      : "d3d12_xs.dll: srv census: no T#")
             .kv("format", e.format)
@@ -337,6 +341,27 @@ void srv_census_dump() {
 }
 
 namespace {
+
+// D3D12XS_TILED_TEXTURES=0: every texture SRV in the layer's linear layout, as before the console's
+// tiled layouts were modelled (the negative control of RAI-26: streamed textures sample as stripes).
+bool tiled_textures_enabled() {
+    static constinit int on = -1;
+    if (on < 0) {
+        char v[4] = {};
+        on = !(GetEnvironmentVariableA("D3D12XS_TILED_TEXTURES", v, sizeof v) == 1 && v[0] == '0');
+    }
+    return on == 1;
+}
+
+// The swizzle mode of a resource's memory on the console (rt::console_swizzle_mode), from its desc
+// and the placement this layer grants it (rt::resource_alignment, as GetResourceAllocationInfo).
+uint32_t resource_swizzle_mode(const ResourceDesc& rd) {
+    const rt::ResourceShape shape{rd.dimension, rd.width, rd.height, rd.depth_or_array_size, rd.mip_levels,
+                                  rd.format, rd.sample_count,
+                                  rt::small_resource(rd.dimension, rd.alignment, rd.flags, rd.sample_count), rd.layout};
+    return rt::console_swizzle_mode(rd.dimension, rd.layout, rt::resource_alignment(shape), rd.flags,
+                                    rd.sample_count);
+}
 
 // The guest bytes of a texture SRV: the RDNA2 T# the console GPU would read (rt/rdna_descriptors.hpp)
 // when the view is in the encoder's subset; otherwise they stay zero (a null T#), counted and
@@ -363,6 +388,20 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
             ? "array range"
         : slot.increment < 32 ? "descriptor slot smaller than a T#"
                               : nullptr;
+    // Resources in the console's tiled layout (rt/texture_swizzle.hpp: what the title's packs hold
+    // and it reads unchanged into their memory): the T# carries the swizzle mode and the
+    // resource's mip count. Such views start at mip 0 / slice 0: a later start needs BASE_LEVEL /
+    // BASE_ARRAY, which the draw path does not take yet (counted).
+    const uint32_t sw = why == nullptr && tiled_textures_enabled() ? resource_swizzle_mode(rd) : rt::kSwLinear;
+    rt::TiledLayout tiled{};
+    if (sw != rt::kSwLinear) {
+        const rt::TextureShape shape{3, rd.width, rd.height, static_cast<uint16_t>(resource_slices), rd.mip_levels,
+                                     rd.format};
+        if (first_mip != 0 || first_slice != 0)
+            why = "console tiled layout: most detailed mip / first slice not 0";
+        else if (!rt::tiled_layout(shape, sw, &tiled) || tiled.mips < levels)
+            why = "console tiled layout: shape or format not modelled";
+    }
     // A view from a later mip / slice is the standalone texture at its first subresource
     // (rt::rebase_texture_view: exact in the linear layout, or refused).
     uint64_t base = address;
@@ -388,7 +427,8 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
     }
     uint32_t t[8] = {};
     if (why == nullptr) {
-        const rt::TextureSrv s{base, format, width, height, levels, slices, array, mapping};
+        const rt::TextureSrv s{base, format, width, height, levels, slices, array, mapping, sw,
+                               sw != rt::kSwLinear ? tiled.mips : 0};
         if (!rt::encode_texture_srv(s, t))
             why = "format, address or size outside the T# encoder";
     }
@@ -403,7 +443,7 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
         return;
     }
     __builtin_memcpy(slot.guest, t, sizeof t);
-    srv_census_note(rebased ? kEncodedRebased : kEncoded, format, dim, rd.layout);
+    srv_census_note(sw != rt::kSwLinear ? kEncodedTiled : rebased ? kEncodedRebased : kEncoded, format, dim, rd.layout);
     stats::add(stats::kSrvEncoded);
 }
 

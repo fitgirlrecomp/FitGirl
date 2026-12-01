@@ -1,0 +1,70 @@
+#version 450
+// Detiling of one level of one array slice of a texture held in the console's AMD tiled layout
+// (rt/texture_swizzle.hpp: XOR-free GFX10 swizzle modes) into rows of elements, which the texel
+// copy (graphics.cpp texture_image) then uploads like the layer's linear layout. One invocation
+// per output dword: (x = dword in the row, y = row of elements). Elements of 4 bytes or more are
+// copied a dword at a time; 1- and 2-byte elements are gathered 4 / 2 to a dword. Rows are
+// `dst_pitch` dwords; elements past the level's width (the row's padding) are written as zero.
+// Addresses are buffer device addresses (the imported guest memory, a staging buffer), both
+// 4-byte aligned. An element's offset: rt::tiled_offset, which this mirrors (tests compare them).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Src { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Dst { uint w[]; };
+layout(push_constant) uniform Params {
+    uint64_t src;      // the level's first block (tail: the tail block) of this slice
+    uint64_t dst;      // the level's first output row
+    uint width;        // elements
+    uint height;       // rows of elements
+    uint dst_pitch;    // dwords per output row
+    uint element_log2; // 0..4
+    uint log2_block;   // 12 or 16
+    uint block_w_log2, block_h_log2;
+    uint pitch_blocks; // blocks per row of the level's grid
+    uint tail;         // 1: the level is in the mip tail
+    uint tail_x, tail_y;
+    uint pattern[4];   // 16 address bit sources, 4 per uint, byte b = bit b (0, 0x10|k x, 0x20|k y)
+} p;
+
+uint element_offset(uint x, uint y) {
+    uint cx = x, cy = y, block = 0u;
+    if (p.tail != 0u) {
+        cx += p.tail_x;
+        cy += p.tail_y;
+    } else {
+        block = (y >> p.block_h_log2) * p.pitch_blocks + (x >> p.block_w_log2);
+    }
+    uint in_block = 0u;
+    for (uint b = 0u; b < p.log2_block; ++b) {
+        const uint s = (p.pattern[b >> 2] >> ((b & 3u) * 8u)) & 0xffu;
+        if (s != 0u)
+            in_block |= ((((s >> 4) == 1u ? cx : cy) >> (s & 15u)) & 1u) << b;
+    }
+    return (block << p.log2_block) + in_block; // < 4 GiB: a level of one slice
+}
+
+void main() {
+    const uint gx = gl_GlobalInvocationID.x, gy = gl_GlobalInvocationID.y;
+    if (gx >= p.dst_pitch || gy >= p.height)
+        return;
+    Src src = Src(p.src);
+    uint value = 0u;
+    if (p.element_log2 >= 2u) {
+        const uint per = p.element_log2 - 2u; // log2 dwords per element
+        const uint x = gx >> per;
+        if (x < p.width)
+            value = src.w[(element_offset(x, gy) >> 2) + (gx & ((1u << per) - 1u))];
+    } else {
+        const uint per = 4u >> p.element_log2, bits = 8u << p.element_log2;
+        const uint mask = (1u << bits) - 1u;
+        for (uint j = 0u; j < per; ++j) {
+            const uint x = gx * per + j;
+            if (x >= p.width)
+                break;
+            const uint at = element_offset(x, gy);
+            value |= ((src.w[at >> 2] >> ((at & 3u) * 8u)) & mask) << (j * bits);
+        }
+    }
+    Dst(p.dst).w[gy * p.dst_pitch + gx] = value;
+}

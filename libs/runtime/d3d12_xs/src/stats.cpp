@@ -52,7 +52,8 @@ constexpr const char* kNames[kCount] = {"lists_created",
                                         "srv_tsharp_encoded",
                                         "srv_tsharp_not_encoded",
                                         "buffer_vsharp_encoded",
-                                        "buffer_vsharp_not_encoded"};
+                                        "buffer_vsharp_not_encoded",
+                                        "textures_detiled"};
 static_assert(sizeof(kNames) / sizeof(kNames[0]) == kCount, "one name per counter, in enum order");
 
 // Refusal reasons are copied (the decoders' messages live in the caller's stack buffer) and

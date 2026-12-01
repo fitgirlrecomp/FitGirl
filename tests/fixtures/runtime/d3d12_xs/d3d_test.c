@@ -236,13 +236,21 @@ void start(void) {
                 pass &= ok("v18 slot 70 structured buffer: V#",
                            w0[0] == (unsigned)b0 && w0[1] == ((unsigned)((b0 >> 32) & 0xffff) | (64u << 16)) &&
                            w0[2] == 30 && w0[3] == 0x0002403cu);
-                unsigned long long trd[7] = {3, 0, 64, 64 | (1ull << 32) | (1ull << 48), 28 | (1ull << 32), 0, 0};
+                /* Layout 0x100 (linear): the layer's linear layout, SW_MODE 0. */
+                unsigned long long trd[7] = {3, 0, 64, 64 | (1ull << 32) | (1ull << 48), 28 | (1ull << 32), 0x100ull << 32, 0};
                 unsigned long long tvx[8] = {28 | (4ull << 32), 0x1688, 1ull << 32 /* MipLevels 1 */, 0, 0, al, 0, 3ull << 32};
                 ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[70])(dev, trd, tvx, at3 + 2 * 32);
                 const unsigned* w2 = (const unsigned*)(views + 2 * 32);
                 pass &= ok("v18 slot 70 aligned Texture2D: T#",
                            w2[0] == (unsigned)(al >> 8) && w2[1] == ((unsigned)((al >> 40) & 0xff) | (56u << 20) | (3u << 30)) &&
                            w2[2] == ((63u >> 2) | (63u << 14) | (1u << 31)) && w2[3] == (0xfacu | (9u << 28)));
+                /* Layout 0 (UNKNOWN), a 64 KiB placement: the console's SW_64KB_D (rt/texture_swizzle.hpp,
+                   RAI-26), MAX_MIP 0 (one mip). */
+                trd[5] = 0;
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[70])(dev, trd, tvx, at3 + 3 * 32);
+                const unsigned* w3 = (const unsigned*)(views + 3 * 32);
+                pass &= ok("v18 slot 70 Texture2D of a layout-0 resource: tiled T# (SW_64KB_D)",
+                           w3[0] == (unsigned)(al >> 8) && w3[3] == (0xfacu | (10u << 20) | (9u << 28)) && w3[5] == 0);
             }
             /* Raw UAV of a placed buffer resource (the boot's first resource view). */
             res_desc brd = {1, 0, sizeof backing, 1, 1, 1, 0, 1, 0, 1, 0};
@@ -392,7 +400,7 @@ void start(void) {
                20480 and the slice stride is 22528 (computed by hand: 16384, 4096, 1024, 256, 64, 16,
                4 bytes per mip). Such a view is the standalone texture at its first subresource;
                an array view of part of the mip chain is refused (null T#). */
-            res_desc mt = {3, 0, 64, 64, 4, 7, 28, 1, 0, 0, 0};
+            res_desc mt = {3, 0, 64, 64, 4, 7, 28, 1, 0, 0x100, 0}; /* Layout 0x100: linear */
             object* mr = 0;
             static unsigned char mv[32 * 4] __attribute__((aligned(64))); /* heap addresses are 64-byte aligned */
             unsigned mh[8] = {0, 4, 1, 1, (unsigned)(unsigned long long)mv, (unsigned)((unsigned long long)mv >> 32), sizeof mv, 0};
@@ -425,6 +433,32 @@ void start(void) {
                 pass &= ok("v20 SRV from mip 2: T# of the 16x16 texture at mip 2's offset, 2 levels", m_ok);
                 pass &= ok("v20 2DArray SRV from slice 2: T# at slice 2's offset, 2 layers, 7 levels", s_ok);
                 pass &= ok("v20 array SRV of part of the mip chain from slice 1: refused (null T#)", null_ok);
+                /* The same texture with Layout 0 (UNKNOWN): the console's tiled layout (SW_64KB_D in a
+                   64 KiB placement). A whole-resource 2DArray view: SW_MODE 10, LAST_LEVEL 6, MAX_MIP 6,
+                   DEPTH 3, at the resource's base. A view from mip 2: refused (null T#; tiled views start
+                   at mip 0 / slice 0). */
+                res_desc mt0 = mt;
+                mt0.layout = 0;
+                object* mr0 = 0;
+                if (((committed_fn)dev->vtable[127])(dev, props, 8, &mt0, 0, 0, 0, 0, 0, resource_iid, (void**)&mr0) == 0 && mr0) {
+                    const unsigned long long mp0 = ((gpuva_fn)mr0->vtable[11])(mr0);
+                    unsigned whole[10] = {28, 5, 0x1688, 0, 0, 0xffffffffu, 0, 4, 0, 0};
+                    for (unsigned i = 0; i < 64; ++i)
+                        mv[i] = 0xAB;
+                    ((srv_fn)dev->vtable[18])(dev, mr0, whole, (unsigned long long)mv);
+                    ((srv_fn)dev->vtable[18])(dev, mr0, mip2, (unsigned long long)mv + 32);
+                    const unsigned* gt = (const unsigned*)mv;
+                    int t_ok = gt[0] == (unsigned)(mp0 >> 8) && gt[3] == (0xfacu | (6u << 16) | (10u << 20) | (13u << 28)) &&
+                               gt[4] == 3 && gt[5] == (6u << 4);
+                    int n_ok = 1;
+                    for (unsigned i = 32; i < 64; ++i)
+                        n_ok &= mv[i] == 0;
+                    pass &= ok("v20 layout-0 texture: whole 2DArray SRV is a tiled T# (SW_64KB_D, MAX_MIP 6)", t_ok);
+                    pass &= ok("v20 layout-0 texture: SRV from mip 2 refused (null T#)", n_ok);
+                    ((refcount_fn)mr0->vtable[2])(mr0);
+                } else {
+                    pass &= ok("v20 layout-0 texture", 0);
+                }
                 ((refcount_fn)mheap->vtable[2])(mheap);
                 ((refcount_fn)mr->vtable[2])(mr);
             } else {
