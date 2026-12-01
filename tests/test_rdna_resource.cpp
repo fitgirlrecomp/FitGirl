@@ -370,6 +370,44 @@ TEST_CASE("rdna resource: descriptor expressions equal the interpreter's registe
         user, guest, 1);
 }
 
+TEST_CASE("rdna resource: folded scalar constants and composed index ops equal the interpreter's registers") {
+    if (!rdna_test::assemble("s_endpgm\n", true)) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    Guest guest;
+    std::vector<uint32_t> user(13, 0);
+    user[8] = static_cast<uint32_t>(Guest::kBase);
+    user[12] = 0x00070002u; // two 16-bit table indices in one user SGPR
+    // The title's static S#s (PS ab93ace0): s_bfm_b64 and a 64-bit literal; s_brev_b32.
+    const std::string t = "s_mov_b32 s9, 0\ns_load_dwordx8 s[24:31], s[8:9], 0x40\n";
+    check_against_interpreter(t + "s_bfm_b64 s[16:17], 2, 54\ns_mov_b64 s[18:19], 0x14500000\n" + kSample +
+                                  "s_endpgm\n",
+                              user, guest, 1);
+    check_against_interpreter(t + "s_brev_b32 s16, 0x1b6\ns_bfm_b32 s17, 2, 22\ns_not_b32 s18, 0x7f\n"
+                                  "s_mov_b32 s19, 0\n" + kSample + "s_endpgm\n",
+                              user, guest, 1);
+    // A 64-bit fold from SGPR constants (both dwords), and one from an earlier fold.
+    check_against_interpreter(t + "s_mov_b64 s[40:41], 3\ns_lshl_b64 s[16:17], s[40:41], 33\n"
+                                  "s_bfm_b64 s[42:43], 4, 8\ns_xor_b64 s[18:19], s[42:43], -1\n" + kSample +
+                                  "s_endpgm\n",
+                              user, guest, 1);
+    // Table indices from the halves of a user SGPR (the title's s_pack_ll_b32_b16 s10, s12, 0),
+    // and the other composed ops, each feeding a load offset.
+    check_against_interpreter("s_mov_b32 s9, 0\ns_pack_ll_b32_b16 s10, s12, 0\ns_lshl_b32 s10, s10, 5\n"
+                              "s_load_dwordx8 s[24:31], s[8:9], s10\n"
+                              "s_pack_hh_b32_b16 s11, s12, 0\ns_lshl2_add_u32 s11, s11, 0x10\n"
+                              "s_load_dwordx4 s[16:19], s[8:9], s11\n" + kSample + "s_endpgm\n",
+                              user, guest, 1);
+    check_against_interpreter("s_mov_b32 s9, 0\ns_pack_lh_b32_b16 s10, s12, 0xffff0000\n"
+                              "s_andn2_b32 s10, s10, 0xffff0000\ns_lshl_b32 s10, s10, 5\n"
+                              "s_load_dwordx8 s[24:31], s[8:9], s10\n"
+                              "s_orn2_b32 s11, 0, -1\ns_lshl3_add_u32 s11, s12, s11\n"
+                              "s_and_b32 s11, s11, 0xff0\ns_load_dwordx4 s[16:19], s[8:9], s11\n" + kSample +
+                                  "s_endpgm\n",
+                              user, guest, 1);
+}
+
 TEST_CASE("rdna resource: untraceable descriptors are refused") {
     if (!rdna_test::assemble("s_endpgm\n", true)) {
         MESSAGE("llvm-mc-19 not available: skipped");
@@ -386,6 +424,12 @@ TEST_CASE("rdna resource: untraceable descriptors are refused") {
                   "T#"));
     // from a vector register: per-lane, not computable by the CPU
     CHECK(refused(loads + "v_readfirstlane_b32 s16, v4\n" + kSample + "s_endpgm\n", "S#"));
+    // not folded: a source that is not known, an instruction that reads its own destination
+    // (s_bitset1), the PC (s_getpc), SCC (s_cselect, above) or EXEC
+    CHECK(refused(loads + "s_bfm_b64 s[16:17], s40, 54\n" + kSample + "s_endpgm\n", "S#"));
+    CHECK(refused(loads + "s_mov_b32 s16, 0\ns_bitset1_b32 s16, 3\n" + kSample + "s_endpgm\n", "S#"));
+    CHECK(refused(loads + "s_getpc_b64 s[16:17]\n" + kSample + "s_endpgm\n", "S#"));
+    CHECK(refused(loads + "s_and_b64 s[16:17], exec, 3\n" + kSample + "s_endpgm\n", "S#"));
     // two paths that give different descriptors
     CHECK(refused(loads + "s_cmp_eq_u32 s10, 0\ns_cbranch_scc0 1\ns_mov_b32 s25, 7\n" + kSample +
                       "s_endpgm\n",

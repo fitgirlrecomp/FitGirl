@@ -2,7 +2,7 @@
 // translates, with the options d3d12_xs uses, and (--validate) how many of those spirv-val accepts.
 // Neither number says anything about execution: only the GPU tests verify that.
 //
-//   rdna-stage-coverage CORPUS_DIR MANIFEST_LOG [--validate] [--top N]
+//   rdna-stage-coverage CORPUS_DIR MANIFEST_LOG [--validate] [--top N] [--list] [--user-sgprs N]
 //
 // CORPUS_DIR holds isa-code-<hash>.bin; MANIFEST_LOG has the runtime's "isa-manifest gfx" lines,
 // which pair the code hashes of each pipeline (pixel stage first, then vertex). Output: aggregate
@@ -64,17 +64,23 @@ struct Totals {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: rdna-stage-coverage CORPUS_DIR MANIFEST_LOG [--validate] [--top N]\n");
+        std::fprintf(stderr, "usage: rdna-stage-coverage CORPUS_DIR MANIFEST_LOG [--validate] [--top N] [--list] [--user-sgprs N]\n");
         return 2;
     }
     bool validate = false;
     size_t top = 12;
     std::string only;
+    uint32_t gfx_user_sgprs = 13; // as d3d12_xs today (--user-sgprs N: what-if)
+    bool list = false;            // --list: one line per graphics program (hash, stage, result)
     for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--validate")
             validate = true;
         else if (std::string(argv[i]) == "--top" && i + 1 < argc)
             top = static_cast<size_t>(std::atoi(argv[++i]));
+        else if (std::string(argv[i]) == "--list")
+            list = true;
+        else if (std::string(argv[i]) == "--user-sgprs" && i + 1 < argc)
+            gfx_user_sgprs = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (std::string(argv[i]) == "--program" && i + 1 < argc)
             only = argv[++i];
     }
@@ -86,6 +92,7 @@ int main(int argc, char** argv) {
     std::set<std::string> pixel, vertex;
     std::map<std::string, std::string> compute; // code hash -> register blob hash
     const std::regex code(" code=0x([0-9a-f]{16})"), blob_a(" a=0x([0-9a-f]{16})");
+    const std::regex probe("(pixel|vertex) code_hash=0x([0-9a-f]{1,16})");
     std::string line;
     while (std::getline(log, line)) {
         std::smatch m;
@@ -95,8 +102,14 @@ int main(int argc, char** argv) {
                 compute[c] = m[1];
             continue;
         }
-        if (line.find("isa-manifest gfx") == std::string::npos)
+        if (line.find("isa-manifest gfx") == std::string::npos) {
+            if (std::regex_search(line, m, probe)) {
+                const std::string h =
+                    std::string(16 - static_cast<size_t>(m[2].length()), '0') + m[2].str();
+                (m[1] == "pixel" ? pixel : vertex).insert(h);
+            }
             continue;
+        }
         std::vector<std::string> codes;
         for (std::sregex_iterator it(line.begin(), line.end(), code), end; it != end; ++it)
             codes.push_back((*it)[1]);
@@ -131,10 +144,13 @@ int main(int argc, char** argv) {
             o.wave_size = 64;
             o.bary_i = 0;
             o.bary_j = 1;
-            o.user_sgprs = 13;
+            o.user_sgprs = gfx_user_sgprs;
             o.push_offset = stage == 0 ? 16 : 0;
             o.va_table_spec_id = 100;
             auto r = translate_stage(*program, o);
+            if (list)
+                std::printf("list %s %s %s\n", hash.c_str(), stage == 0 ? "pixel" : "vertex",
+                            r ? "translated" : normalize(r.error()).c_str());
             if (!r) {
                 ++t.failures[normalize(r.error())];
                 continue;

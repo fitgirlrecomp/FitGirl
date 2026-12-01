@@ -121,4 +121,14 @@ std::expected<void, std::string> check_partial_wave64(std::span<const Inst> prog
 // is seen only in src0 (unused source fields decode as s0).
 uint32_t user_sgpr_reads(std::span<const Inst> program);
 
+// Pixel programs: the SGPR holding the primitive mask at entry, which the hardware loads right
+// after the user SGPRs (so its number is the program's user SGPR count), found as the entry value
+// a program moves into M0 before interpolating: "s_mov_b32 m0, sP", or "s_mov_b32 sA, sP" then
+// "s_mov_b32 m0, sA", with sP (and sA in between) written by no earlier instruction. -1 when
+// there is no such move. The title's pixel programs move s8 .. s20 into M0 (boot s15 corpus; for
+// 8107 of the 9690 pipelines with a direct move, word 15 of the register blob read as
+// RSRC2_PS.USER_SGPR names the same SGPR, the hypothesis this rests on). translate_stage takes
+// max(user_sgprs, this) for pixel stages, so tables in s13 and up are inputs rather than zero.
+int prim_mask_sgpr(std::span<const Inst> program);
+
 } // namespace shader::rdna

@@ -3167,6 +3167,69 @@ uint32_t user_sgpr_reads(std::span<const Inst> program) {
     return read;
 }
 
+int prim_mask_sgpr(std::span<const Inst> program) {
+    constexpr uint16_t kM0 = 124;
+    // Whether `in` may write SGPR r (the classification user_sgpr_reads uses).
+    auto writes = [](const Inst& in, unsigned r) {
+        const unsigned w = sgpr_width(in.name);
+        switch (in.format) {
+        case Format::smem:
+            return r >= in.sdata && r < in.sdata + w;
+        case Format::sop1:
+        case Format::sop2:
+        case Format::sopk:
+            return r >= in.dst && r < in.dst + w;
+        case Format::sopc:
+        case Format::sopp:
+        case Format::vintrp:
+        case Format::exp:
+        case Format::ds:
+        case Format::mubuf:
+        case Format::mtbuf:
+        case Format::mimg:
+        case Format::global:
+        case Format::flat:
+        case Format::scratch:
+            return false;
+        default:
+            return (in.sdst < 106 && (r == in.sdst || r == in.sdst + 1u)) ||
+                   (in.dst < 106 && (r == in.dst || r == in.dst + 1u));
+        }
+    };
+    auto written_before = [&](size_t end, unsigned r) {
+        for (size_t k = 0; k < end; ++k)
+            if (writes(program[k], r))
+                return true;
+        return false;
+    };
+    auto is_mov = [](const Inst& in) {
+        return in.format == Format::sop1 && in.name != nullptr && std::string_view(in.name) == "s_mov_b32";
+    };
+    for (size_t i = 0; i < program.size(); ++i) {
+        const Inst& in = program[i];
+        if (in.format == Format::vintrp || (in.name != nullptr && std::string_view(in.name) == "s_code_end"))
+            return -1; // interpolation (or the end) before any M0 setup
+        if (!is_mov(in) || in.dst != kM0 || in.src[0] >= 32)
+            continue;
+        const unsigned a = in.src[0];
+        // The last earlier write of sA: none (sA is the entry value), or one copy of an entry
+        // value.
+        size_t copy = i;
+        for (size_t k = i; k-- > 0;)
+            if (writes(program[k], a)) {
+                copy = k;
+                break;
+            }
+        if (copy == i)
+            return static_cast<int>(a);
+        const Inst& c = program[copy];
+        if (!is_mov(c) || c.src[0] >= 32 || written_before(copy, c.src[0]))
+            return -1;
+        return c.src[0];
+    }
+    return -1;
+}
+
 std::expected<void, std::string> check_partial_wave64(std::span<const Inst> program) {
     for (const Inst& in : program) {
         if (in.name == nullptr)
@@ -3203,12 +3266,18 @@ std::expected<void, std::string> check_compute(const ComputeOptions& o) {
 } // namespace
 
 std::expected<StageResult, std::string> translate_stage(std::span<const Inst> program,
-                                                        const ComputeOptions& options) {
+                                                        const ComputeOptions& given) {
     for (size_t i = 0; i < program.size(); ++i)
         if (program[i].name != nullptr && std::string_view(program[i].name) == "s_code_end") {
             program = program.first(i);
             break;
         }
+    // Pixel programs: every SGPR below the primitive mask is a user SGPR (prim_mask_sgpr), at
+    // least the caller's count (it does not know each program's count).
+    ComputeOptions options = given;
+    if (options.stage == Stage::fragment)
+        if (const int p = prim_mask_sgpr(program); p > static_cast<int>(options.user_sgprs) && p <= 32)
+            options.user_sgprs = static_cast<uint32_t>(p);
     if (options.wave_size != 32 && options.wave_size != 64)
         return std::unexpected("wave size must be 32 or 64");
     if (options.stage == Stage::compute) {
