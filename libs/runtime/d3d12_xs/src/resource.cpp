@@ -988,6 +988,9 @@ void create_image_backing(Resource* r) {
     VkImageCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.imageType = VK_IMAGE_TYPE_2D;
+    // R8G8B8A8_TYPELESS: its views pick UNORM or sRGB (rt::rgba8_target_format).
+    if (r->desc.format == 27)
+        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     ci.format = format;
     ci.extent = {static_cast<uint32_t>(r->desc.width), r->desc.height, 1};
     ci.mipLevels = r->desc.mip_levels != 0 ? r->desc.mip_levels : 1;
@@ -1109,11 +1112,11 @@ uint8_t to_u8(float v) {
 
 // Reads `count` RGBA8 pixels (x, y pairs) of a title render target and logs them: a few
 // texels instead of a 33 MB dump, so it finishes before a boot that is about to end. Returns
-// false when the image cannot be read.
+// false when the image cannot be read. An sRGB image gives its stored (encoded) bytes.
 bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba) {
     ImageRef img{};
     if (count == 0 || count > 16 || !resource_image(resource, &img) ||
-        img.format != VK_FORMAT_R8G8B8A8_UNORM)
+        (img.format != VK_FORMAT_R8G8B8A8_UNORM && img.format != VK_FORMAT_R8G8B8A8_SRGB))
         return false;
     const auto& b = vkb::get();
     VkBufferCreateInfo bci{};

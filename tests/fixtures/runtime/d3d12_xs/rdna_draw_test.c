@@ -533,6 +533,44 @@ static int format_matches(probe_fn probe, void* res, float dec[16][4], unsigned 
     return 1;
 }
 
+/* Linear to sRGB byte (the encoding a R8G8B8A8_UNORM_SRGB target stores): 1.055 v^(5/12) - 0.055,
+ * the root by Newton on y^12 = v^5 from 1 (monotone from above). */
+static unsigned char srgb8(float v) {
+    if (!(v > 0)) return 0;
+    if (v >= 1) return 255;
+    float e = 12.92f * v;
+    if (v > 0.0031308f) {
+        const float t = v * v * v * v * v;
+        float y = 1.0f;
+        for (int k = 0; k < 96; ++k) {
+            const float y11 = y * y * y * y * y * y * y * y * y * y * y;
+            y -= (y11 * y - t) / (12.0f * y11);
+        }
+        e = 1.055f * y - 0.055f;
+    }
+    return (unsigned char)(e * 255.0f + 0.5f);
+}
+/* The first draw (interpolated colors times the constant buffer 0.2 0.4 0.6, rectangle 8..24 over
+ * a blue clear) at the 8 points: `enc` maps each linear channel to the stored byte. */
+static int rect_matches(const unsigned* px, unsigned pts[8][2], unsigned char (*enc)(float), int quiet) {
+    int good = 1;
+    for (int i = 0; i < 8; ++i) {
+        unsigned want;
+        const float fx = (float)pts[i][0] + 0.5f, fy = (float)pts[i][1] + 0.5f;
+        if (fx < 8 || fx > 24 || fy < 8 || fy > 24) want = 0xffff0000;
+        else {
+            const float b = (fx - 8) / 16, a = (fy - 8) / 16;
+            want = (unsigned)enc((1 - a) * 0.2f) | ((unsigned)enc((a - b) * 0.4f) << 8) |
+                   ((unsigned)enc(b * 0.6f) << 16) | (255u << 24);
+        }
+        if (!near_(px[i], want)) {
+            if (!quiet) { put("rect pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n"); }
+            good = 0;
+        }
+    }
+    return good;
+}
+
 /* The two-texture shader: image[i] sampled with sampler s, times the second texture (point), times
  * the constant color. */
 static int multi_matches(probe_fn probe, void* res, const unsigned* a, int a_linear, const unsigned* b) {
@@ -1327,6 +1365,52 @@ void start(void) {
     pass &= check("feedback loop: list executes", run(&second, tex), 1);
     probe(rt, a_xy, 8, px);
     pass &= check("feedback loop: draw refused", near_(px[2], 0xff00ff00), 1);
+
+    /* sRGB render targets (the title's grading pass PS a2f907d8 draws into a R8G8B8A8_UNORM_SRGB
+     * target): the first draw into an sRGB resource stores the sRGB encoding of the same linear
+     * values; so does a TYPELESS resource through an sRGB view. RTVs in heap slots 2 and 3. */
+    {
+        const vertex saved_vtx[3] = {vtx[0], vtx[1], vtx[2]};
+        float saved_cb[4];
+        for (int k = 0; k < 4; ++k) saved_cb[k] = cb[8 + k];
+        vtx[0] = v0; vtx[1] = v1; vtx[2] = v2;
+        cb[8] = 0.2f; cb[9] = 0.4f; cb[10] = 0.6f; cb[11] = 1.0f;
+        const unsigned long long saved_rtv2 = rtv2_handle;
+        res_desc sd = td, yd = td;
+        sd.format = 29; /* R8G8B8A8_UNORM_SRGB */
+        yd.format = 27; /* R8G8B8A8_TYPELESS */
+        object *srt = 0, *yrt = 0;
+        pass &= check("sRGB and TYPELESS render targets",
+                      ((committed_fn)SLOT(dev, 127))(dev, props, 8, &sd, 0, 0, 0, 0, 0, resource_iid, (void**)&srt) == 0 && srt &&
+                      ((committed_fn)SLOT(dev, 127))(dev, props, 8, &yd, 0, 0, 0, 0, 0, resource_iid, (void**)&yrt) == 0 && yrt, 1);
+        if (!srt || !yrt) finish(0, 0);
+        const unsigned srgb_rtv[6] = {29, 4, 0, 0, 0, 0}, unorm_rtv[6] = {28, 4, 0, 0, 0, 0};
+        typedef void (*rtv_fn)(object*, const void*, const void*, unsigned long long);
+        rtv2_handle = rtv_handle + 256;
+        ((rtv_fn)SLOT(dev, 20))(dev, srt, srgb_rtv, rtv2_handle);
+        job s = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+        s.second_target = 1;
+        pass &= check("sRGB target: draw executes", run(&s, fin), 1);
+        pass &= check("sRGB target: pixels readable", probe(srt, xy, 8, px) == 0, 1);
+        pass &= check("sRGB target stores the sRGB encoding of the draw's values", rect_matches(px, pts, srgb8, 0), 1);
+        pass &= check("control: the sRGB target's bytes miss the linear (UNORM) oracle", !rect_matches(px, pts, unorm, 1), 1);
+        /* A UNORM view of the sRGB resource: its image takes no other format (refused). */
+        ((rtv_fn)SLOT(dev, 20))(dev, srt, unorm_rtv, rtv2_handle);
+        s.clear_rgba[0] = 0; s.clear_rgba[1] = 1; s.clear_rgba[2] = 0;
+        pass &= check("UNORM view of an sRGB resource: list executes", run(&s, fin), 1);
+        probe(srt, xy, 8, px);
+        pass &= check("UNORM view of an sRGB resource: draw refused (clear kept)", near_(px[2], 0xff00ff00), 1);
+        /* TYPELESS resource (MUTABLE_FORMAT image) through an sRGB view. */
+        rtv2_handle = rtv_handle + 384;
+        ((rtv_fn)SLOT(dev, 20))(dev, yrt, srgb_rtv, rtv2_handle);
+        s.clear_rgba[1] = 0; s.clear_rgba[2] = 1;
+        pass &= check("TYPELESS target, sRGB view: draw executes", run(&s, fin), 1);
+        pass &= check("TYPELESS target: pixels readable", probe(yrt, xy, 8, px) == 0, 1);
+        pass &= check("TYPELESS target through an sRGB view stores the sRGB encoding", rect_matches(px, pts, srgb8, 0), 1);
+        rtv2_handle = saved_rtv2;
+        vtx[0] = saved_vtx[0]; vtx[1] = saved_vtx[1]; vtx[2] = saved_vtx[2];
+        for (int k = 0; k < 4; ++k) cb[8 + k] = saved_cb[k];
+    }
 
     /* Blend state. Source = interpolated white times the constant (0.2, 0.4, 0.6, alpha); the
      * target is cleared to a known color; every expectation is computed here. */

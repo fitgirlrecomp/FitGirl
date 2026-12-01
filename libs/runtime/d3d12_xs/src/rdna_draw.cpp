@@ -658,9 +658,18 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     HeapSlot slot{};
     ImageRef img{};
     if (!heap_locate(s->rtv[0], &slot) || slot.canonical == nullptr ||
-        slot.canonical->kind != DescriptorKind::rtv ||
-        !resource_image(slot.canonical->resource, &img) || img.format != VK_FORMAT_R8G8B8A8_UNORM)
-        return refuse("render target view does not resolve to an RGBA8 image");
+        slot.canonical->kind != DescriptorKind::rtv || !resource_image(slot.canonical->resource, &img))
+        return refuse("render target view does not resolve to an image");
+    // RGBA8, UNORM or sRGB: the title's grading pass (PS a2f907d8) writes a 3840x2160
+    // R8G8B8A8_UNORM_SRGB target, which the next pass (PS a88b2180) samples.
+    uint32_t view_dxgi = 0;
+    ResourceDesc rd{};
+    __builtin_memcpy(&view_dxgi, slot.canonical->view_desc, sizeof view_dxgi);
+    __builtin_memcpy(&rd, slot.canonical->resource_desc, sizeof rd);
+    const uint32_t target_format = rt::rgba8_target_format(rd.format, view_dxgi);
+    if (target_format == 0)
+        return refuse("render target view is not RGBA8 UNORM or sRGB (resource format a, view format b)",
+                      rd.format, view_dxgi);
     // Guest memory the shaders read: the vertex buffer, the descriptor table and the constant
     // buffer its first V# describes.
     uint32_t vsharp[4] = {};
@@ -753,7 +762,7 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         d.gs_params = static_cast<uint32_t>(__builtin_popcount(m));
     }
     d.image = reinterpret_cast<uint64_t>(img.image);
-    d.format = img.format;
+    d.format = target_format;
     d.width = img.width;
     d.height = img.height;
     d.owner = const_cast<void*>(slot.canonical->resource);
