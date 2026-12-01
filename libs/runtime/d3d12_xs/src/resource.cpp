@@ -874,10 +874,14 @@ VkFormat vk_format_of(uint32_t dxgi) {
     switch (dxgi) {
     case 2:  return VK_FORMAT_R32G32B32A32_SFLOAT;
     // Color formats the title creates as render targets / UAVs (boot a5: a 2560x1440
-    // R32G32B32A32_UINT target it clears) or views in the SRV census. Integer formats get images
+    // R32G32B32A32_UINT target it clears; a7: R32G32_UINT) or views in the SRV census. Integer formats get images
     // (clears, UAVs, copies) but are not RDNA draw targets (rt::color_target_format).
     case 3:  return VK_FORMAT_R32G32B32A32_UINT;
     case 11: return VK_FORMAT_R16G16B16A16_UNORM;
+    case 12: return VK_FORMAT_R16G16B16A16_UINT;
+    case 17: return VK_FORMAT_R32G32_UINT; // a 2560x1440 RT + UAV the title clears (boot a7)
+    case 30: return VK_FORMAT_R8G8B8A8_UINT;
+    case 36: return VK_FORMAT_R16G16_UINT;
     case 35: return VK_FORMAT_R16G16_UNORM;
     case 42: return VK_FORMAT_R32_UINT;
     case 56: return VK_FORMAT_R16_UNORM;
