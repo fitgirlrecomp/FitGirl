@@ -97,6 +97,8 @@ enum : uint16_t {
     OpReturn = 253,
     OpGroupNonUniformBallot = 339,
     OpGroupNonUniformShuffle = 345,
+    OpGroupNonUniformQuadBroadcast = 365,
+    OpGroupNonUniformQuadSwap = 366,
 };
 enum : uint32_t {
     kSCInput = 1,
@@ -528,7 +530,54 @@ private:
     uint32_t vread(uint16_t code) {
         if (code >= op::kVgpr)
             return load(m_.t_u32, vgpr(static_cast<uint16_t>(code - op::kVgpr)));
+        if (code == op::kDpp16 && in_ != nullptr && in_->dpp && dpp_src0_ != 0)
+            return dpp_src0_;
         return sread(code);
+    }
+    // DPP16 operand 0 of the current half (decode.hpp dpp_refusal: the subset). Lanes are the
+    // subgroup's invocations (wave64: the half's), so a quad of four lanes is a SPIR-V quad
+    // (SubgroupLocalInvocationId / 4; fragment: the 2x2 pixel quad, as the hardware's) and a row
+    // of 16 lanes is invocations 16r .. 16r + 15. quad_perm: the lane of quad index i reads quad
+    // index sel_i, i.e. its own value after a quad swap by sel_i ^ i (0 none, 1 horizontal,
+    // 2 vertical, 3 diagonal), or a quad broadcast when every sel_i is equal. row_mirror /
+    // row_half_mirror: a shuffle from lane ^ 15 / lane ^ 7. FI is set (dpp_refusal), so inactive
+    // lanes are read too: every invocation holds its lanes' VGPRs, active or not. HYPOTHESIS for
+    // fragment stages: helper invocations take part in the shuffle of the row forms (Vulkan
+    // guarantees it for quad operations only).
+    uint32_t dpp_operand(const Inst& in) {
+        const uint32_t T = m_.t_u32, B = m_.t_bool;
+        const uint32_t x = load(T, vgpr(in.dpp_vgpr));
+        const uint32_t scope = m_.u32(kScopeSubgroup);
+        if (in.dpp_ctrl == 0x140 || in.dpp_ctrl == 0x141) {
+            const uint32_t from =
+                op2(T, OpBitwiseXor, lane(), m_.u32(in.dpp_ctrl == 0x140 ? 15 : 7));
+            const uint32_t r = m_.id();
+            put(cur(), OpGroupNonUniformShuffle, {T, r, scope, x, from});
+            return r;
+        }
+        quad_ = true;
+        unsigned sel[4];
+        for (unsigned i = 0; i < 4; ++i)
+            sel[i] = (in.dpp_ctrl >> (2 * i)) & 3;
+        if (sel[0] == sel[1] && sel[1] == sel[2] && sel[2] == sel[3]) {
+            const uint32_t r = m_.id();
+            put(cur(), OpGroupNonUniformQuadBroadcast, {T, r, scope, x, m_.u32(sel[0])});
+            return r;
+        }
+        uint32_t value[4] = {x, 0, 0, 0}; // by sel_i ^ i
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned d = sel[i] ^ i;
+            if (value[d] == 0) {
+                value[d] = m_.id();
+                put(cur(), OpGroupNonUniformQuadSwap, {T, value[d], scope, x, m_.u32(d - 1)});
+            }
+        }
+        const uint32_t q = op2(T, OpBitwiseAnd, lane(), m_.u32(3));
+        uint32_t r = value[sel[3] ^ 3];
+        for (unsigned i = 3; i-- > 0;)
+            if (value[sel[i] ^ i] != r)
+                r = select(T, op2(B, OpIEqual, q, m_.u32(i)), value[sel[i] ^ i], r);
+        return r;
     }
     void swrite(uint16_t code, uint32_t value) {
         if (code != op::kNull && code < 128)
@@ -769,7 +818,7 @@ private:
     uint8_t image_dim_[kMaxTextureBindings] = {};
     uint32_t m31_(uint32_t v) { return op2(m_.t_u32, OpBitwiseAnd, v, m_.u32(31)); }
     uint32_t vop3_fsrc(const Inst& in, unsigned i, uint32_t x) {
-        if (in.format != Format::vop3 && !in.sdwa)
+        if (in.format != Format::vop3 && !in.sdwa && !in.dpp)
             return x;
         if ((in.abs >> i) & 1)
             x = op2(m_.t_u32, OpBitwiseAnd, x, m_.u32(0x7fffffff));
@@ -963,6 +1012,8 @@ private:
         for (uint32_t cap :
              {1u, 11u, 61u, 64u, 65u, 5347u}) // Shader Int64 GroupNonUniform Ballot Shuffle PSB
             put(w, OpCapability, {cap});
+        if (quad_)
+            put(w, OpCapability, {68u}); // GroupNonUniformQuad
         if (u8_ != 0) {
             put(w, OpCapability, {39u});   // Int8
             put(w, OpCapability, {4448u}); // StorageBuffer8BitAccess (core in SPIR-V 1.5)
@@ -1039,6 +1090,8 @@ private:
     std::vector<uint32_t> interface_;
     bool w64_ = false;
     uint32_t u8_ = 0, ch_[4] = {0, 0, 0, 0};
+    bool quad_ = false;     // GroupNonUniformQuad used (DPP quad_perm)
+    uint32_t dpp_src0_ = 0; // DPP16: operand 0 of the instruction being emitted, current half
     unsigned half_ = 0; // wave64: the half of the wave being emitted
     uint32_t local_index_ = 0;
     Stage stage_ = Stage::compute;
@@ -1061,8 +1114,11 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
     (void)block;
     if (in.name == nullptr)
         return std::unexpected("unknown opcode");
-    if (in.dpp || (in.sdwa && in.format != Format::vop1 && in.format != Format::vop2))
+    if (in.sdwa && in.format != Format::vop1 && in.format != Format::vop2)
         return std::unexpected(std::string("DPP / SDWA not supported: ") + in.name);
+    if (in.dpp)
+        if (const char* why = dpp_refusal(in))
+            return std::unexpected(std::string(why) + ": " + in.name);
     const std::string_view n = in.name;
     if (in.sdwa && (in.dst_unused == 3 || in.sdwa_sel[0] == 7 || in.sdwa_sel[1] == 7 ||
                     in.dst_sel == 7 || n.find("_co") != std::string_view::npos ||
@@ -1498,6 +1554,9 @@ std::expected<void, std::string> Translator::emit(const Inst& in, size_t block, 
 
 std::expected<void, std::string> Translator::emit_lanes(const Inst& in, std::string_view n) {
     const uint32_t T = m_.t_u32;
+    // DPP: operand 0 once per half, in the instruction's first block (subgroup operations in
+    // uniform control flow), before anything is written.
+    dpp_src0_ = in.dpp ? dpp_operand(in) : 0;
     if (in.format == Format::global) {
         const bool st = n.starts_with("global_store_dword"),
                    ld = n.starts_with("global_load_dword");
@@ -3167,6 +3226,69 @@ uint32_t user_sgpr_reads(std::span<const Inst> program) {
     return read;
 }
 
+int prim_mask_sgpr(std::span<const Inst> program) {
+    constexpr uint16_t kM0 = 124;
+    // Whether `in` may write SGPR r (the classification user_sgpr_reads uses).
+    auto writes = [](const Inst& in, unsigned r) {
+        const unsigned w = sgpr_width(in.name);
+        switch (in.format) {
+        case Format::smem:
+            return r >= in.sdata && r < in.sdata + w;
+        case Format::sop1:
+        case Format::sop2:
+        case Format::sopk:
+            return r >= in.dst && r < in.dst + w;
+        case Format::sopc:
+        case Format::sopp:
+        case Format::vintrp:
+        case Format::exp:
+        case Format::ds:
+        case Format::mubuf:
+        case Format::mtbuf:
+        case Format::mimg:
+        case Format::global:
+        case Format::flat:
+        case Format::scratch:
+            return false;
+        default:
+            return (in.sdst < 106 && (r == in.sdst || r == in.sdst + 1u)) ||
+                   (in.dst < 106 && (r == in.dst || r == in.dst + 1u));
+        }
+    };
+    auto written_before = [&](size_t end, unsigned r) {
+        for (size_t k = 0; k < end; ++k)
+            if (writes(program[k], r))
+                return true;
+        return false;
+    };
+    auto is_mov = [](const Inst& in) {
+        return in.format == Format::sop1 && in.name != nullptr && std::string_view(in.name) == "s_mov_b32";
+    };
+    for (size_t i = 0; i < program.size(); ++i) {
+        const Inst& in = program[i];
+        if (in.format == Format::vintrp || (in.name != nullptr && std::string_view(in.name) == "s_code_end"))
+            return -1; // interpolation (or the end) before any M0 setup
+        if (!is_mov(in) || in.dst != kM0 || in.src[0] >= 32)
+            continue;
+        const unsigned a = in.src[0];
+        // The last earlier write of sA: none (sA is the entry value), or one copy of an entry
+        // value.
+        size_t copy = i;
+        for (size_t k = i; k-- > 0;)
+            if (writes(program[k], a)) {
+                copy = k;
+                break;
+            }
+        if (copy == i)
+            return static_cast<int>(a);
+        const Inst& c = program[copy];
+        if (!is_mov(c) || c.src[0] >= 32 || written_before(copy, c.src[0]))
+            return -1;
+        return c.src[0];
+    }
+    return -1;
+}
+
 std::expected<void, std::string> check_partial_wave64(std::span<const Inst> program) {
     for (const Inst& in : program) {
         if (in.name == nullptr)
@@ -3203,12 +3325,18 @@ std::expected<void, std::string> check_compute(const ComputeOptions& o) {
 } // namespace
 
 std::expected<StageResult, std::string> translate_stage(std::span<const Inst> program,
-                                                        const ComputeOptions& options) {
+                                                        const ComputeOptions& given) {
     for (size_t i = 0; i < program.size(); ++i)
         if (program[i].name != nullptr && std::string_view(program[i].name) == "s_code_end") {
             program = program.first(i);
             break;
         }
+    // Pixel programs: every SGPR below the primitive mask is a user SGPR (prim_mask_sgpr), at
+    // least the caller's count (it does not know each program's count).
+    ComputeOptions options = given;
+    if (options.stage == Stage::fragment)
+        if (const int p = prim_mask_sgpr(program); p > static_cast<int>(options.user_sgprs) && p <= 32)
+            options.user_sgprs = static_cast<uint32_t>(p);
     if (options.wave_size != 32 && options.wave_size != 64)
         return std::unexpected("wave size must be 32 or 64");
     if (options.stage == Stage::compute) {

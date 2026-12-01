@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstring>
+#include <string_view>
 
 namespace shader::rdna {
 namespace {
@@ -117,7 +118,7 @@ std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> w
                                                      in.opcode == 0x37 || in.opcode == 0x38));
             if (w == 0) // the zero word (padding after s_code_end): llvm-mc's v_illegal
                 in.name = "v_illegal";
-            in.dpp = in.src[0] == op::kDpp16 || in.src[0] == op::kDpp8;
+            in.dpp = in.src[0] == op::kDpp16 || in.src[0] == op::kDpp8 || in.src[0] == op::kDpp8Fi;
             in.sdwa = in.src[0] == op::kSdwa;
         } else if ((w >> 30) == 0b10) { // scalar ALU
             if ((w >> 28) == 0b1011) {
@@ -329,6 +330,19 @@ std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> w
                 return fail("DPP / SDWA dword past the end");
             in.extra = words[at + length];
             ++length;
+            if (in.dpp && in.src[0] == op::kDpp16) { // VOP_DPP16 dword (RDNA2 ISA guide 6.2.2)
+                const uint32_t x = in.extra;
+                in.dpp_vgpr = static_cast<uint16_t>(x & 0xff);
+                in.dpp_ctrl = static_cast<uint16_t>((x >> 8) & 0x1ff);
+                in.dpp_fi = ((x >> 18) & 1) != 0;
+                in.dpp_bc = ((x >> 19) & 1) != 0;
+                in.dpp_mods = static_cast<uint8_t>((x >> 20) & 0xf);
+                // as VOP3 / SDWA modifiers: bit per source
+                in.neg = static_cast<uint8_t>(((x >> 20) & 1) | (((x >> 22) & 1) << 1));
+                in.abs = static_cast<uint8_t>(((x >> 21) & 1) | (((x >> 23) & 1) << 1));
+                in.dpp_bank_mask = static_cast<uint8_t>((x >> 24) & 0xf);
+                in.dpp_row_mask = static_cast<uint8_t>(x >> 28);
+            }
             if (in.sdwa && (in.format == Format::vop1 || in.format == Format::vop2)) {
                 const uint32_t x = in.extra;
                 in.src[0] = static_cast<uint16_t>((x & 0xff) + (((x >> 23) & 1) ? 0 : op::kVgpr));
@@ -360,6 +374,31 @@ std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> w
         at += length;
     }
     return out;
+}
+
+const char* dpp_refusal(const Inst& in) {
+    if (in.src[0] != op::kDpp16)
+        return "DPP8 not supported";
+    if (in.format != Format::vop1 && in.format != Format::vop2 && in.format != Format::vopc)
+        return "DPP outside VOP1 / VOP2 / VOPC";
+    if (in.dpp_ctrl > 0xff && in.dpp_ctrl != 0x140 && in.dpp_ctrl != 0x141)
+        return "DPP control not supported (quad_perm, row_mirror, row_half_mirror only)";
+    if (!in.dpp_fi)
+        return "DPP without fi (fetch inactive) not supported";
+    if (in.dpp_row_mask != 0xf || in.dpp_bank_mask != 0xf)
+        return "DPP row / bank mask not supported";
+    // neg / abs: only where both apply them as VOP3 float source modifiers (fmod_src /
+    // vop3_fsrc); the title uses them on v_add_f32, v_max_f32 and v_cmp(x)_gt_f32.
+    if (in.dpp_mods != 0) {
+        const std::string_view n = in.name ? in.name : "";
+        const bool f32 = n == "v_add_f32" || n == "v_sub_f32" || n == "v_subrev_f32" ||
+                         n == "v_mul_f32" || n == "v_max_f32" || n == "v_min_f32" ||
+                         ((n.starts_with("v_cmp_") || n.starts_with("v_cmpx_")) &&
+                          n.ends_with("_f32") && n.find("class") == std::string_view::npos);
+        if (!f32)
+            return "DPP neg / abs modifiers not supported on this instruction";
+    }
+    return nullptr;
 }
 
 } // namespace shader::rdna

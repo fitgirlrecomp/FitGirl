@@ -50,6 +50,9 @@ struct Ctx {
     const Memory& mem;
     const Inst* in;
     std::string error;
+    // DPP16: operand 0 of every lane, read from its source lane before the instruction writes
+    // anything (the destination may be the source VGPR).
+    std::array<uint32_t, Wave::kMaxLanes> dpp{};
 
     bool fail(const std::string& m) {
         if (error.empty())
@@ -77,6 +80,8 @@ struct Ctx {
     uint32_t read(uint16_t code, unsigned lane) {
         if (code >= op::kVgpr)
             return w.v[code - op::kVgpr][lane];
+        if (code == op::kDpp16 && in->dpp)
+            return dpp[lane];
         return sread(code);
     }
     uint64_t sread64(uint16_t code) {
@@ -698,9 +703,23 @@ uint32_t sdwa_dst(const Inst& in, uint32_t old, uint32_t r) {
     return v;
 }
 
+// DPP16 source lane of `lane` (RDNA2 ISA guide, DPP_CTRL): quad_perm (lane i of each quad of four
+// reads lane sel_i of its quad, sel_i = DPP_CTRL[2i+1:2i]), row_mirror (lane i of each row of 16
+// reads lane 15 - i) and row_half_mirror (of each half row of 8: lane 7 - i). -1: the other
+// controls (row shifts and rotates, which have lanes outside the row, row_share, row_xmask).
+int dpp_source(const Inst& in, unsigned lane) {
+    const unsigned c = in.dpp_ctrl;
+    if (c <= 0xff)
+        return static_cast<int>((lane & ~3u) | ((c >> (2 * (lane & 3))) & 3));
+    if (c == 0x140)
+        return static_cast<int>((lane & ~15u) | (15 - (lane & 15)));
+    if (c == 0x141)
+        return static_cast<int>((lane & ~7u) | (7 - (lane & 7)));
+    return -1;
+}
 // VOP3 float source modifiers: abs then neg (bit per source).
 uint32_t fmod_src(const Inst& in, unsigned i, uint32_t x) {
-    if (in.format != Format::vop3 && !in.sdwa)
+    if (in.format != Format::vop3 && !in.sdwa && !in.dpp)
         return x;
     if ((in.abs >> i) & 1)
         x &= 0x7fffffffu;
@@ -1113,8 +1132,14 @@ std::expected<RunStats, RunError> run_impl(std::span<const Inst> program, Wave& 
         const auto it = tab.find(in.name);
         if (it == tab.end())
             return err(std::string("not supported by the interpreter: ") + in.name);
-        if (in.dpp || (in.sdwa && in.format != Format::vop1 && in.format != Format::vop2))
+        if (in.sdwa && in.format != Format::vop1 && in.format != Format::vop2)
             return err(std::string("DPP / SDWA not supported: ") + in.name);
+        if (in.dpp) {
+            if (const char* why = dpp_refusal(in))
+                return err(std::string(why) + ": " + in.name);
+            for (unsigned lane = 0; lane < wave.lanes; ++lane)
+                c.dpp[lane] = wave.v[in.dpp_vgpr][static_cast<unsigned>(dpp_source(in, lane))];
+        }
         if (in.sdwa && (in.dst_unused == 3 || in.sdwa_sel[0] == 7 || in.sdwa_sel[1] == 7 ||
                         in.dst_sel == 7))
             return err(std::string("reserved SDWA field: ") + in.name);

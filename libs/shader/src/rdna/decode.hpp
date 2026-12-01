@@ -44,12 +44,12 @@ const char* format_name(Format f);
 
 // Operand codes (9 bits, as in the encodings): 0-105 SGPR, 106/107 VCC_LO/HI, 124 M0, 125 NULL,
 // 126/127 EXEC_LO/HI, 128 zero, 129-192 integers 1..64, 193-208 -1..-16, 240-248 float
-// constants, 250 DPP16, 233 DPP8, 249 SDWA, 251 VCCZ, 252 EXECZ, 253 SCC, 255 literal,
-// 256-511 VGPR 0-255.
+// constants, 250 DPP16, 233 DPP8, 234 DPP8 with FI, 249 SDWA, 251 VCCZ, 252 EXECZ, 253 SCC,
+// 255 literal, 256-511 VGPR 0-255.
 namespace op {
 inline constexpr uint16_t kVccLo = 106, kVccHi = 107, kM0 = 124, kNull = 125, kExecLo = 126,
-                          kExecHi = 127, kZero = 128, kDpp8 = 233, kSdwa = 249, kDpp16 = 250,
-                          kVccz = 251, kExecz = 252, kScc = 253, kLiteral = 255, kVgpr = 256;
+                          kExecHi = 127, kZero = 128, kDpp8 = 233, kDpp8Fi = 234, kSdwa = 249,
+                          kDpp16 = 250, kVccz = 251, kExecz = 252, kScc = 253, kLiteral = 255, kVgpr = 256;
 }
 
 struct Inst {
@@ -69,6 +69,15 @@ struct Inst {
     uint8_t sdwa_sel[2] = {6, 6};
     bool sdwa_sext[2] = {false, false};
     uint8_t dst_sel = 6, dst_unused = 0;
+    // DPP16 of VOP1 / VOP2 / VOPC (resolved from `extra`; src[0] stays op::kDpp16, so a reader
+    // of operand 0 gets the lane-permuted value while src[1] naming the same VGPR does not):
+    // the source VGPR number, DPP_CTRL (0x00-0xff quad_perm, 0x101-0x12f row shifts / rotate,
+    // 0x140 row_mirror, 0x141 row_half_mirror, 0x150-0x16f row_share / row_xmask), FI (read
+    // inactive lanes), BOUND_CTRL, the src0 / src1 neg / abs bits (bit 0 src0 neg, 1 src0 abs,
+    // 2 src1 neg, 3 src1 abs), and the row / bank write masks.
+    uint16_t dpp_vgpr = 0, dpp_ctrl = 0;
+    bool dpp_fi = false, dpp_bc = false;
+    uint8_t dpp_mods = 0, dpp_row_mask = 0xf, dpp_bank_mask = 0xf;
 
     // ALU fields (SOP*, VOP*): sdst/vdst as operand codes (a VGPR destination is 256 + n).
     uint16_t dst = 0, sdst = 0, src[3] = {0, 0, 0};
@@ -104,6 +113,13 @@ struct DecodeError {
     uint32_t offset;
     std::string message;
 };
+
+// Why a DPP instruction is outside the subset the interpreter and the translator implement
+// (nullptr: inside): DPP16 of VOP1 / VOP2 / VOPC with quad_perm, row_mirror or row_half_mirror,
+// FI set (every source lane is read whatever its EXEC bit; these controls have no lane outside
+// its row, so BOUND_CTRL never applies), full row / bank masks, no DPP neg / abs. Lane semantics
+// are implemented separately by each (the interpreter is the translator's oracle).
+const char* dpp_refusal(const Inst& in);
 
 // Decodes the whole program (byte size a multiple of 4).
 std::expected<std::vector<Inst>, DecodeError> decode(std::span<const uint32_t> words);
