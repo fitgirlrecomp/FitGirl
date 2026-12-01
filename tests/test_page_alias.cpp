@@ -74,3 +74,23 @@ TEST_CASE("page alias: a full table refuses more pages") {
     t->unmap(0, 1);
     CHECK(t->map(100 * kPage, 0, 1));
 }
+
+TEST_CASE("page alias: runs over scattered pool pages") {
+    static rt::PageAliasTable<8> t;
+    constexpr uint64_t P = 0x10000, va = 0xb98070000ull, pool = 0xe43200000ull;
+    // Pages 0, 1 -> pool 10, 11 (consecutive); page 2 -> pool 40; page 3 unmapped.
+    CHECK(t.map(va, pool + 10 * P, 2));
+    CHECK(t.map(va + 2 * P, pool + 40 * P, 1));
+    uint64_t cpu = 0, n = 0;
+    CHECK(t.run(va + 0x100, 3 * P - 0x200, &cpu, &n));
+    CHECK(cpu == pool + 10 * P + 0x100);
+    CHECK(n == 2 * P - 0x100); // up to the end of page 1
+    CHECK(t.run(va + 2 * P, 0x80, &cpu, &n));
+    CHECK(cpu == pool + 40 * P);
+    CHECK(n == 0x80); // never past the range asked for
+    // The whole range is not one run, so resolve() refuses it; run() still walks it.
+    CHECK_FALSE(t.resolve(va, 3 * P, &cpu));
+    // Negative controls: an unmapped first page; an empty range.
+    CHECK_FALSE(t.run(va + 3 * P, 0x10, &cpu, &n));
+    CHECK_FALSE(t.run(va, 0, &cpu, &n));
+}
