@@ -220,6 +220,99 @@ inline bool encode_texture_srv(const TextureSrv& v, uint32_t* t) {
     return true;
 }
 
+// Storage (UAV) image formats: the float-class formats above plus the integer ones. A UAV is read
+// and written by image_load / image_store, which the translator emulates by addressing the linear
+// texel memory itself (no sampler, no typed SPIR-V image), so integer formats need nothing more.
+// GFX10 IMG_FORMAT numbers as above (Mesa gfx10-rsrc.json): 8_UINT 5, 8_SINT 6, 16_UINT 11,
+// 16_SINT 12, 8_8_UINT 18, 32_UINT 20, 32_SINT 21, 16_16_UINT 27, 8_8_8_8_UINT 60, 8_8_8_8_SINT 61,
+// 32_32_UINT 62, 16_16_16_16_UINT 69, 32_32_32_32_UINT 75, 32_32_32_32_SINT 76.
+inline bool rdna_storage_format(uint32_t dxgi, RdnaImageFormat* out) {
+    constexpr uint8_t R = 4, G = 5, B = 6, A = 7, Z = 0, O = 1;
+    switch (dxgi) {
+    case 62:
+        *out = {5, {R, Z, Z, O}};
+        return true; // R8_UINT
+    case 64:
+        *out = {6, {R, Z, Z, O}};
+        return true; // R8_SINT
+    case 57:
+        *out = {11, {R, Z, Z, O}};
+        return true; // R16_UINT
+    case 59:
+        *out = {12, {R, Z, Z, O}};
+        return true; // R16_SINT
+    case 50:
+        *out = {18, {R, G, Z, O}};
+        return true; // R8G8_UINT
+    case 42:
+        *out = {20, {R, Z, Z, O}};
+        return true; // R32_UINT
+    case 43:
+        *out = {21, {R, Z, Z, O}};
+        return true; // R32_SINT
+    case 36:
+        *out = {27, {R, G, Z, O}};
+        return true; // R16G16_UINT
+    case 30:
+        *out = {60, {R, G, B, A}};
+        return true; // R8G8B8A8_UINT
+    case 32:
+        *out = {61, {R, G, B, A}};
+        return true; // R8G8B8A8_SINT
+    case 17:
+        *out = {62, {R, G, Z, O}};
+        return true; // R32G32_UINT
+    case 12:
+        *out = {69, {R, G, B, A}};
+        return true; // R16G16B16A16_UINT
+    case 3:
+        *out = {75, {R, G, B, A}};
+        return true; // R32G32B32A32_UINT
+    case 4:
+        *out = {76, {R, G, B, A}};
+        return true; // R32G32B32A32_SINT
+    default:
+        return rdna_image_format(dxgi, out);
+    }
+}
+
+// An unordered-access view of one mip of a texture as an RDNA2 storage T#: TYPE 8 (1D), 9 (2D),
+// 13 (2D array: DEPTH = layers - 1) or 10 (3D: DEPTH = depth - 1), BASE_LEVEL = LAST_LEVEL = 0,
+// identity channels, SW_MODE 0 (the layer's linear layout: rows packed tightly, depth slices / array
+// layers one after another, rt/texture_layout.hpp), the address being that of the view's mip.
+struct TextureUav {
+    uint64_t address;     // GPU virtual address of the view's mip, layer / depth slice 0
+    uint32_t dxgi_format;
+    uint32_t type;        // 8 1D, 9 2D, 10 3D, 13 2D array
+    uint32_t width, height, depth; // height 1 for 1D; depth: layers (2D array) or slices (3D), else 1
+};
+inline bool encode_texture_uav(const TextureUav& v, uint32_t* t) {
+    RdnaImageFormat f{};
+    if ((v.address & 0xff) != 0 || (v.address >> 48) != 0 || !rdna_storage_format(v.dxgi_format, &f) ||
+        v.width == 0 || v.height == 0 || v.depth == 0 || v.width > 0x10000 || v.height > 0x10000 ||
+        v.depth > 0x2000 || (v.type != 8 && v.type != 9 && v.type != 10 && v.type != 13) ||
+        (v.type == 8 && v.height != 1) || ((v.type == 8 || v.type == 9) && v.depth != 1))
+        return false;
+    uint32_t d[8] = {};
+    using rdna_detail::put;
+    const uint64_t a = v.address >> 8;
+    d[0] = static_cast<uint32_t>(a);
+    put(d, 32, 8, static_cast<uint32_t>(a >> 32));
+    put(d, 52, 9, f.data_format);
+    put(d, 62, 16, v.width - 1);
+    put(d, 78, 16, v.height - 1);
+    put(d, 95, 1, 1); // RESOURCE_LEVEL
+    for (unsigned i = 0; i < 4; ++i)
+        put(d, 96 + 3 * i, 3, f.channel_sel[i]);
+    put(d, 116, 5, 0); // SW_MODE: linear
+    put(d, 124, 4, v.type);
+    if (v.type == 10 || v.type == 13)
+        put(d, 128, 13, v.depth - 1);
+    for (unsigned i = 0; i < 8; ++i)
+        t[i] = d[i];
+    return true;
+}
+
 // A view of a 2D texture that starts past mip 0 or slice 0 (MostDetailedMip / FirstArraySlice),
 // encoded as a standalone texture whose mip 0 / layer 0 is the view's first subresource: the
 // decoder takes BASE_LEVEL / BASE_ARRAY 0 only. Exact in the layer's linear layout
