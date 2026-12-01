@@ -18,6 +18,7 @@ EXPECT = {
     'av-title': ('boot_loading', 'av rip=0x144e8b4b4 kind=0', None, 0),
     'handled-av-then-int3': ('boot_loading', 'int3 rip=0x144ffd879', '76aee2e133a8', 0),  # Atlas's report: not the first AV
     'legal-black': ('legal_notices', 'black_screen', None, 0),
+    'terms-saved-av': ('terms_saved', 'av rip=0x14325936e kind=1', None, 0),  # t11: Player saved, then the XG pitch AV
     'stub-stop': ('account_picker', 'stub_stop xgameruntime.dll!game-save[slot 14]', None, 0),
     'hang': ('account_picker', 'hang', None, 0),
     'unclassified': ('signed_in', 'alive_at_end', None, 1),
@@ -29,6 +30,7 @@ COMPARE = {
     'int3-after-loading': 0,      # SAME
     'int3-seh-only': 0,           # SAME stop; the gray frame was not sampled
     'legal-black': 0,             # BETTER
+    'terms-saved-av': 0,          # BETTER
     'watchdog-before-picker': 1,  # WORSE
     'stub-stop': 1,               # WORSE
     'unclassified': 3,            # UNCERTAIN: a frame no rule knows

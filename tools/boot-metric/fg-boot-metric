@@ -38,6 +38,7 @@ MILESTONES = [
     ('first_run_setup', 'a first-run setup screen: NAVIGATION EXPERIENCE, UI TEXT SIZE, SUBTITLES, BRIGHTNESS, FINISH SETUP?'),
     ('legal_notices', 'the LEGAL NOTICES screen (copyright, photosensitivity warning, NEXT)'),
     ('legal_terms', 'ROCKSTAR GAMES LEGAL TERMS & POLICIES (privacy policy, terms of service, confirm): after NEXT'),
+    ('terms_saved', 'the legal terms confirmed: the title\'s "Player" save update submitted (xgameruntime)'),
     ('main_loading', 'the main loading screen after the legal screens: not observed yet, no rule yet'),
 ]
 RANK = {name: i for i, (name, _) in enumerate(MILESTONES)}
@@ -69,6 +70,7 @@ R_FRAME = re.compile(r'd3d12_xs\.dll: frame dump width=(0x[0-9a-f]+) height=(0x[
                      r'nonblack_pixels=(0x[0-9a-f]+) hash=(0x[0-9a-f]+)')
 R_USER_ADD = re.compile(r'xgameruntime\.dll: user\[\d+\] XUserAddAsync')
 R_SIGNED_IN = re.compile(r'xgameruntime\.dll: game-save\[\d+\] XGameSaveEnumerateContainerInfo')
+R_PLAYER_SAVED = re.compile(r'xgameruntime: game-save update submitted container="Player"')
 R_INT3 = re.compile(r'(?:crash-diag title breakpoint|int3-dump title int3) rip=(0x[0-9a-f]+)')
 R_SEH_INT3 = re.compile(r'code=80000003 \(EXCEPTION_BREAKPOINT\) flags=\S+ addr=([0-9A-Fa-f]+)')
 R_WATCHDOG = re.compile(r"the title's hang watchdog fired \(exe\+(0x[0-9a-f]+)\)")
@@ -134,6 +136,9 @@ def parse_run(path):
             if signed_in_line is None:
                 signed_in_line = n
                 reach('signed_in', n, ms, 'XGameSaveEnumerateContainerInfo')
+        elif R_PLAYER_SAVED.search(line):
+            if signed_in_line:
+                reach('terms_saved', n, ms, 'game-save update submitted to "Player"')
         elif (m := R_FRAME.search(line)):
             w, h, nonblack, hsh = int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16), m.group(4)
             hsh = '0x%016x' % int(hsh, 16)

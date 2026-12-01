@@ -45,7 +45,9 @@ signature at the same milestone is printed, not failed.
 | 7 | `boot_loading` | after sign-in, frame `0x5f13370e8ef3b6d1` or any frame with every pixel non-black: the uniform gray (17,17,17) loading screen |
 | 8 | `first_run_setup` | after sign-in, one of the frames NAVIGATION EXPERIENCE `0x0d74c8f5807b0377`, UI TEXT SIZE `0xf88391b4b44989b3`, SUBTITLES `0x044847dbe21ccc5f`, BRIGHTNESS `0x126b75916fe87827`, FINISH SETUP? `0xb6e5b612a1fff2a7` |
 | 9 | `legal_notices` | after sign-in, LEGAL NOTICES frames `0x3323f36b86b41299` (COPYRIGHT), `0x47d244208e581836`, `0xbc827cb79cb040f4` (PHOTOSENSITIVITY HEALTH WARNING), `0x078802a40cb9c6fa` (NEXT) |
-| 10 | `main_loading` | the main loading screen after LEGAL NOTICES: **not observed yet, no rule**; add its frame or log evidence when a boot first reaches it |
+| 10 | `legal_terms` | after sign-in, ROCKSTAR GAMES LEGAL TERMS & POLICIES frame `0xa227205d5f88d07e` (after NEXT on LEGAL NOTICES, boot t8-next; NEXT selected is `0x8d10066574a1fa44`, a `legal_notices` frame) |
+| 11 | `terms_saved` | after sign-in, `xgameruntime: game-save update submitted container="Player"`: the legal terms were confirmed and the title saved its profile ("Save Game Header", boot t11-save) |
+| 12 | `main_loading` | the main loading screen after the legal screens: **not observed yet, no rule**; add its frame or log evidence when a boot first reaches it |
 
 Frame hashes are identified from the frame images of boots s16-readahead and s16-black
 (`D3D12XS_IMAGE_DUMP`, 2026-11-30); every hash listed was looked at. They are `KNOWN_FRAMES` in
