@@ -24,7 +24,10 @@ static int check_all(char* base) {
 #ifdef LOOSE
             continue; /* read-ahead may show a page the title has not mapped (documented deviation) */
 #endif
-            if (info.state != 0x2000) { put("slot should be unmapped: "); put_int(s); put("\n"); return 0; } }
+            /* Unmapped: reserved, or a hidden page of a view (committed, PAGE_NOACCESS: any access
+               faults, as unmapped; xmem hides pages it unmaps inside a view, boot n1). */
+            if (info.state != 0x2000 && !(info.state == 0x1000 && (info.protect & 0xff) == 0x01)) {
+                put("slot should be unmapped: "); put_int(s); put("\n"); return 0; } }
         else {
             if (info.state != 0x1000) { put("slot should be mapped: "); put_int(s); put("\n"); return 0; }
             if (*(volatile unsigned*)(base + (u64)s * PAGE) != (unsigned)model[s] + 1000) { put("wrong page at slot "); put_int(s); put("\n"); return 0; }

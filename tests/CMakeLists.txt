@@ -29,6 +29,7 @@ add_executable(harness_tests
     test_texture_tiling.cpp
     test_page_alias.cpp
     test_rdna_draw_rules.cpp
+    test_xg_layout.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
     test_spirv_contract.cpp
@@ -144,6 +145,39 @@ if(HARNESS_HAVE_DXIL_SPIRV AND HARNESS_SHADER_CORPUS_DIR AND HARNESS_SHADER_CORP
                      $<TARGET_FILE:shader-translate> "${HARNESS_SHADER_CORPUS_DIR}"
                      "${HARNESS_SHADER_CORPUS_EXPECT}" "${CMAKE_CURRENT_BINARY_DIR}/tmp/shader-corpus")
     set_tests_properties(shader_corpus PROPERTIES TIMEOUT 600)
+endif()
+
+# This layer's texture sizes against the title's ttdb packs (outside the repository: set
+# HARNESS_TTDB_DIR to the package root, which also holds the pack/*/data/ttdb story and DLC packs
+# the title streams after the legal terms, 57 in all; data/ttdb alone has 46): no resource read may hit the title's
+# compressed-chunk read-planning assertion (tools/ttdb-resource-sizes/main.cpp). CPU only.
+# A contract test (label contract, docs/decisions/contract-tests.md): always registered, skipped
+# (77) without the packs; HARNESS_TTDB_DIR in the environment overrides the configured directory.
+set(HARNESS_TTDB_DIR "" CACHE PATH "The title's data/ttdb directory for ttdb_resource_sizes")
+add_test(NAME ttdb_resource_sizes
+         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_ttdb_resource_sizes.sh"
+                 $<TARGET_FILE:ttdb-resource-sizes> "${HARNESS_TTDB_DIR}")
+set_tests_properties(ttdb_resource_sizes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+# Every test carries exactly one of the labels cpu/gpu (cmake/TestLabels.cmake), with a control:
+# a listing with an unlabeled test must fail the check.
+add_test(NAME test_labels
+         COMMAND "${CMAKE_COMMAND}" -DCTEST=${CMAKE_CTEST_COMMAND} -DBUILD_DIR=${CMAKE_BINARY_DIR}
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_test_labels.cmake")
+add_test(NAME test_labels_control_unlabeled
+         COMMAND "${CMAKE_COMMAND}" -DJSON=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/test-labels/unlabeled.json
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_test_labels.cmake")
+set_tests_properties(test_labels test_labels_control_unlabeled PROPERTIES TIMEOUT 60)
+set_tests_properties(test_labels_control_unlabeled PROPERTIES
+    PASS_REGULAR_EXPRESSION "test_labels: FAIL 3 of 5: unlabeled_probe=none both_probe=both locked_probe=gpu-resource-not-gpu\n")
+
+# The boot milestone / stop signature parser (tools/boot-metric) on synthetic fixture runs.
+if(Python3_Interpreter_FOUND)
+    add_test(NAME boot_metric_parser
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_boot_metric.py"
+                     "${CMAKE_SOURCE_DIR}/tools/boot-metric/fg-boot-metric"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/boot-metric")
+    set_tests_properties(boot_metric_parser PROPERTIES TIMEOUT 60)
 endif()
 
 # RDNA2 decoder against llvm-mc on the title's code blobs (isa-code-*.bin dumped by a boot

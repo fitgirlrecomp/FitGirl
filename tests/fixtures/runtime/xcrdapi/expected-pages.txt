@@ -1,0 +1,8 @@
+stored bytes into physical pages: request succeeds observed=1 expected=1 ok
+bytes in both pages, from offset 0xff80, before the pages were mapped observed=1 expected=1 ok
+bytes around them untouched observed=1 expected=1 ok
+zlib bytes into physical pages: request succeeds observed=1 expected=1 ok
+decompressed bytes at page offset 0x20 observed=1 expected=1 ok
+unallocated page number fails with ERROR_INVALID_ADDRESS observed=1 expected=1 ok
+page list and mapped pages unchanged observed=1 expected=1 ok
+result PASS

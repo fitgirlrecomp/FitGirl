@@ -249,12 +249,22 @@ struct RdnaDraw {
     VkDescriptorSet* set_out; // receives the draw's texture set (may be null)
     // The pixel shader's textures (ps_textures of them). Each is either a render-target resource's
     // image (image != 0) or linear texels copied from guest memory when the list executes.
+    // A piece of a gathered texture: `bytes` from (VkBuffer `buffer`, `offset`), in order.
+    struct GatherRun {
+        uint64_t buffer, offset, bytes;
+    };
     struct Texture {
         uint64_t image, buffer, offset;
         void* owner;
         bool null_texture; // an all-zero T#: a 1x1 view whose swizzle is all zero, no texel copy
         TextureView view;
         SamplerState sampler;
+        // Guest texels behind a GPU page mapping whose pool pages are not consecutive: the
+        // pieces are copied into one staging buffer before the image copy (buffer / offset then
+        // unused). Heap-allocated by resolve_texture; freed with texture_gather_free.
+        GatherRun* gather;
+        uint32_t gather_count;
+        uint64_t gather_bytes;
     } textures[kMaxTextures];
 };
 // Writes `count` textures into a draw's set, recording any texel copies into `cb`; every object
@@ -273,8 +283,21 @@ void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format,
                                    uint32_t height);
 // The final graphics pipeline object, for SetPipelineState (pipeline.cpp); false for any other.
 bool is_final_graphics_pipeline(const void* pso);
+// One 0x41 record of a graphics stage's metadata blob (pipeline.cpp parse_graphics_records):
+// kind 0x300 SRV, 0x302 CBV, 0x303 UAV (descriptors at a dword offset of the table whose address
+// the user SGPR `sgpr` receives from root parameter `param`), or 0x2 (a root constant of `param`
+// in `sgpr`: the UI shaders' sampler index).
+struct GfxRecord {
+    uint32_t kind, offset, param, sgpr, dwords;
+};
+constexpr uint32_t kGfxMaxRecords = 8;
 struct FinalStages {
     const uint32_t *vs, *ps;
+    // Metadata records per stage ([0] PS, [1] VS); records_ok false when either blob is absent or
+    // not in the observed layout (callers then keep their older assumptions).
+    GfxRecord records[2][kGfxMaxRecords];
+    uint32_t record_count[2];
+    bool records_ok;
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
     uint32_t vs_user_reads, ps_user_reads; // user SGPRs each stage reads before writing (mask)
@@ -349,6 +372,8 @@ void resource_setup();
 // guest's layout transitions need no translation yet; correct but not optimal), and holds NO
 // copy of the title's memory: the guest's linear layout (xg_xs.dll) and this image are
 // separate storage until a resource's contents are exchanged explicitly.
+// DXGI_FORMAT -> the VkFormat of this layer's images (VK_FORMAT_UNDEFINED when it has none).
+VkFormat dxgi_vk_format(uint32_t dxgi);
 struct ImageRef {
     VkImage image;
     VkFormat format;
@@ -383,6 +408,9 @@ bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
 bool gpu_alias_map(uint64_t pool, uint64_t pool_page, uint64_t va, uint64_t pages);
 void gpu_alias_unmap(uint64_t va, uint64_t pages);
 bool gpu_alias_resolve(uint64_t va, uint64_t bytes, uint64_t* cpu);
+// The first run of [va, va + bytes) whose GPU pages map consecutive pool pages (CPU address and
+// length); false when va's page has no GPU mapping (rt::PageAliasTable::run).
+bool gpu_alias_run(uint64_t va, uint64_t bytes, uint64_t* cpu, uint64_t* run_bytes);
 bool allocation_overlaps(uint64_t va, uint64_t bytes);
 bool resource_is_live(const void* p); // diagnostics only (no lock)
 void crash_diag_setup();
@@ -472,6 +500,10 @@ bool bind_compute_tables(CommandList* list);
 // Type (D3D12_DESCRIPTOR_HEAP_TYPE), count and flags of one of our descriptor heaps; false for
 // anything else (descriptor_heap.cpp).
 bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flags);
+// One aligned dword inside a live descriptor heap's memory; false outside every heap.
+bool heap_read(uint64_t address, uint32_t* out);
+// GPU (= CPU) address of one of our descriptor heaps' memory; 0 for anything else.
+uint64_t heap_base(const void* heap);
 
 // View creation (views.cpp). `caller` is the title's return address, for diagnostics.
 void create_shader_resource_view(const void* resource, const void* desc, uint64_t dest,

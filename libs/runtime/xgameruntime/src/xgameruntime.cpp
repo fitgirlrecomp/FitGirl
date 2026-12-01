@@ -136,6 +136,15 @@ constexpr AbsentService kAbsent[] = {
     // (HYPOTHESIS: XStore). On a failed HRESULT that caller frees its request and marks it failed
     // (byte +0x61 = 4), the same state as when its own precondition check (exe+0x145cd7b30) fails.
     {rt::guid("0dd112ac-7c24-448c-b92b-3960fb5bd30c"), "unidentified per-user service (store-like)"},
+    // Queried by one title wrapper, exe+0x1455dca58: bool f(uint32_t value) that calls slot 3 with
+    // the value and returns its bool (IUnknown otherwise: released through slot 2), the shape of
+    // XGameRuntimeIsFeatureAvailable(XGameRuntimeFeature) (HYPOTHESIS). On a failed query the
+    // wrapper returns false (exe+0x1455dcab1): "feature not available", the answer a runtime
+    // without the feature gives. Its only callers ask for 0x14 (exe+0x14563d7f7, then calls
+    // exe+0x1455ea480 when available) and 0x0a (exe+0x1418e7224); in the public header's order
+    // 0x14 is XGameStreaming and 0x0a XNetworking (INFERRED, not checked against the header).
+    // First query: boot t13-tiling at 297 s, after the profile saves, where it stopped the title.
+    {rt::guid("8836fe87-edb9-4fe3-8dad-05f0d2cd5b40"), "runtime feature query: every feature reads as unavailable"},
 };
 
 HRESULT QueryApiImpl(const void* provider, const void* iid, void** object) {

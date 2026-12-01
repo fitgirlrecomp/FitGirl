@@ -22,6 +22,7 @@
 #include <rt/page_alias.hpp>
 #include <rt/va_table.hpp>
 
+#include <rt/rdna_draw_rules.hpp>
 #include "objects.hpp"
 #include "../include/xruntime_memory.h"
 #include "recording.hpp"
@@ -797,19 +798,25 @@ bool va_to_buffer_direct(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t
     return ok;
 }
 
-// The allocation that holds [va, va + bytes), or the one that holds its CPU alias when the
-// address is a GPU-only page mapping (gpu_alias_resolve).
+// The allocation that holds [va, va + bytes) for the GPU. A GPU page mapping (queue slot 31,
+// gpu_alias_resolve) is what the GPU sees at its range, so when one covers the range the
+// allocation holding its CPU alias is the answer, whatever CPU pages the address also has: the
+// title's video planes (Bink, boot c15) have zero-filled committed CPU pages at their GPU VAs,
+// an import of which was found first and the GPU sampled zeros while the decoded frames were in
+// the pool pages behind the mapping. Without a mapping: the address's own pages.
 bool va_to_device(uint64_t va, uint64_t bytes, uint64_t* device, Recording* ownership) {
     uint64_t cpu = 0;
-    return va_to_device_direct(va, bytes, device, ownership) ||
-           (gpu_alias_resolve(va, bytes, &cpu) && va_to_device_direct(cpu, bytes, device, ownership));
+    if (gpu_alias_resolve(va, bytes, &cpu))
+        return va_to_device_direct(cpu, bytes, device, ownership);
+    return va_to_device_direct(va, bytes, device, ownership);
 }
 
 bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset,
                   Recording* ownership) {
     uint64_t cpu = 0;
-    return va_to_buffer_direct(va, bytes, buffer, offset, ownership) ||
-           (gpu_alias_resolve(va, bytes, &cpu) && va_to_buffer_direct(cpu, bytes, buffer, offset, ownership));
+    if (gpu_alias_resolve(va, bytes, &cpu))
+        return va_to_buffer_direct(cpu, bytes, buffer, offset, ownership);
+    return va_to_buffer_direct(va, bytes, buffer, offset, ownership);
 }
 
 bool acquire_buffer_range(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offset, Object** owner) {
@@ -996,18 +1003,6 @@ void create_image_backing(Resource* r) {
     VkImageCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.imageType = VK_IMAGE_TYPE_2D;
-    // RGBA8 (TYPELESS, UNORM, UNORM_SRGB): views of either encoding (rt::rgba8_target_format; the
-    // title writes an sRGB resource through a UNORM RTV). The list of the two keeps the image
-    // compressible where the driver allows.
-    static const VkFormat kRgba8Views[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
-    VkImageFormatListCreateInfo rgba8_list{};
-    rgba8_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
-    rgba8_list.viewFormatCount = 2;
-    rgba8_list.pViewFormats = kRgba8Views;
-    if (r->desc.format >= 27 && r->desc.format <= 29) {
-        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-        ci.pNext = &rgba8_list;
-    }
     ci.format = format;
     ci.extent = {static_cast<uint32_t>(r->desc.width), r->desc.height, 1};
     ci.mipLevels = r->desc.mip_levels != 0 ? r->desc.mip_levels : 1;
@@ -1024,6 +1019,18 @@ void create_image_backing(Resource* r) {
         ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // 8-bit RGBA / BGRA images take views of both encodings (rt::srgb_twin): D3D12 renders and
+    // samples one R8G8B8A8 resource through _UNORM and _UNORM_SRGB views (the title's grading pass
+    // writes its intermediate through an SRGB view). The format list keeps the image compressible.
+    VkFormat twins[2] = {format, static_cast<VkFormat>(rt::srgb_twin(static_cast<uint32_t>(format)))};
+    VkImageFormatListCreateInfo formats{};
+    if (twins[1] != 0) {
+        formats.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+        formats.viewFormatCount = 2;
+        formats.pViewFormats = twins;
+        ci.pNext = &formats;
+        ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
     VkImage image = VK_NULL_HANDLE;
     VkResult vr = b.create_image(b.device, &ci, nullptr, &image);
     if (vr != VK_SUCCESS) {
@@ -1085,6 +1092,15 @@ void create_image_backing(Resource* r) {
 } // namespace
 
 bool resource_image_owner(const void* resource, ImageRef* out);
+VkFormat dxgi_vk_format(uint32_t dxgi) { return vk_format_of(dxgi); }
+static_assert(rt::srgb_twin(VK_FORMAT_R8G8B8A8_UNORM) == VK_FORMAT_R8G8B8A8_SRGB &&
+              rt::srgb_twin(VK_FORMAT_B8G8R8A8_SRGB) == VK_FORMAT_B8G8R8A8_UNORM);
+static_assert(rt::color_target_format(VK_FORMAT_R8_UNORM) && rt::color_target_format(VK_FORMAT_A2B10G10R10_UNORM_PACK32) &&
+              rt::color_target_format(VK_FORMAT_R16_SFLOAT) && rt::color_target_format(VK_FORMAT_R16G16B16A16_SFLOAT) &&
+              rt::color_target_format(VK_FORMAT_R32_SFLOAT) && rt::color_target_format(VK_FORMAT_R32G32_SFLOAT) &&
+              rt::color_target_format(VK_FORMAT_R32G32B32A32_SFLOAT) &&
+              rt::color_target_format(VK_FORMAT_B10G11R11_UFLOAT_PACK32) &&
+              !rt::color_target_format(VK_FORMAT_D32_SFLOAT) && !rt::color_target_format(VK_FORMAT_BC7_UNORM_BLOCK));
 bool resource_image(const void* resource, ImageRef* out) {
     auto* r = const_cast<Resource*>(static_cast<const Resource*>(resource));
     if (r == nullptr || r->header.magic != rt::com::kObjectMagic ||
@@ -1652,6 +1668,13 @@ void gpu_alias_unmap(uint64_t va, uint64_t pages) {
     AcquireSRWLockExclusive(&g_alias_lock);
     g_gpu_alias.unmap(va, pages);
     ReleaseSRWLockExclusive(&g_alias_lock);
+}
+
+bool gpu_alias_run(uint64_t va, uint64_t bytes, uint64_t* cpu, uint64_t* run_bytes) {
+    AcquireSRWLockExclusive(&g_alias_lock);
+    const bool ok = g_gpu_alias.size() != 0 && g_gpu_alias.run(va, bytes, cpu, run_bytes);
+    ReleaseSRWLockExclusive(&g_alias_lock);
+    return ok;
 }
 
 bool gpu_alias_resolve(uint64_t va, uint64_t bytes, uint64_t* cpu) {

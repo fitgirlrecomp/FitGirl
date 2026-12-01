@@ -1,0 +1,26 @@
+[       0] 0024:trace:loaddll:build_module Loaded L"C:\windows\system32\kernelbase.dll" at 00006FFFFFAC0000: builtin
+[     400] xgameruntime: InitializeApiImplEx2 a=0x0000633600002712 b=0x000065f400001edd flags=0x000000000000000a options=0x0000000000000000 caller=0x00000001455e2cca -> S_OK
+[     800] 0024:trace:loaddll:build_module Loaded L"C:\windows\system32\kernelbase.dll" at 00006FFFFFAC0000: builtin
+[    1200] d3d12_xs.dll: D3D12XboxCreateDevice adapter=0x0000000000000000 riid={5405c344-d457-444e-b4dd-2366e45aee39} caller=0x00000001424785bc params=0x0000000009dbfae0
+[    1600] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000000000 hash=0xa7bc9c0cc4de06d1
+[    2000] d3d12_xs.dll: render target presented through Vulkan swapchain center_rgba=0x0000000000000000 ms=0x0000000000000000 frame_ms=0x0000000000000000 present_ms=0x0000000000000666
+[    2400] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000000000 hash=0xa7bc9c0cc4de06d1
+[    2800] xgameruntime.dll: user[7] XUserAddAsync #1 a=0x0000000000000001 b=0x0000000d59183800 c=0x0000000000000000 caller=0x00000001455de191
+[    3200] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000000000 hash=0xa7bc9c0cc4de06d1
+[    3600] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x00000000007e44a4 hash=0x56192c8b961d88a3
+[    4000] GameInput.dll: pad buttons=0x0000000000000004 sequence=0x0000000000000003
+[    4400] xgameruntime.dll: game-save[14] XGameSaveEnumerateContainerInfo #1 a=0x000000000073a770 b=0x00000001479f7858 c=0x00000001428d1340 caller=0x00000001455df693
+[    4800] d3d12_xs.dll: crash-diag access violation rip=0x00006ffffff9539d kind=0x0000000000000001 address=0x00000005ab43b000
+[    5200] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x00000000007e9000 hash=0x5f13370e8ef3b6d1
+[    5600] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000017db8 hash=0x0d74c8f5807b0377
+[    6000] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x000000000000dd94 hash=0xf88391b4b44989b3
+[    6400] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x000000000000e634 hash=0x044847dbe21ccc5f
+[    6800] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x000000000000de0d hash=0x126b75916fe87827
+[    7200] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000016ecc hash=0xb6e5b612a1fff2a7
+[    7600] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x000000000000937f hash=0x3323f36b86b41299
+[    8400] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x000000000000b1c2 hash=0xa227205d5f88d07e
+[    8800] xgameruntime.dll: game-save[16] XGameSaveCreateContainer #1 a=0x000000000073a770 b=0x0000000146786c40 c=0x0000000008dbf2a0 caller=0x00000001455df6f2
+[    9200] xgameruntime: game-save update submitted container="Player" operations=0x0000000000000001 bytes=0x0000000000000128
+[    9600] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x00000000007e9000 hash=0x447da81065ff46d1
+[   10000] d3d12_xs.dll: crash-diag access violation rip=0x000000014325936e kind=0x0000000000000001 address=0x00000010a6f43000
+[   10400] debug-output: BacktraceBreakpad:c:\code\breakpad\http_upload.cc:505:Added file 'crashcontext.log' (t:\title-20261201-014308-32.crash.log)

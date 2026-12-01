@@ -1,0 +1,18 @@
+[       0] 0024:trace:loaddll:build_module Loaded L"C:\windows\system32\kernelbase.dll" at 00006FFFFFAC0000: builtin
+[     400] xgameruntime: InitializeApiImplEx2 a=0x0000633600002712 b=0x000065f400001edd flags=0x000000000000000a options=0x0000000000000000 caller=0x00000001455e2cca -> S_OK
+[     800] 0024:trace:loaddll:build_module Loaded L"C:\windows\system32\kernelbase.dll" at 00006FFFFFAC0000: builtin
+[    1200] d3d12_xs.dll: D3D12XboxCreateDevice adapter=0x0000000000000000 riid={5405c344-d457-444e-b4dd-2366e45aee39} caller=0x00000001424785bc params=0x0000000009dbfae0
+[    1600] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000000000 hash=0xa7bc9c0cc4de06d1
+[    2000] d3d12_xs.dll: render target presented through Vulkan swapchain center_rgba=0x0000000000000000 ms=0x0000000000000000 frame_ms=0x0000000000000000 present_ms=0x0000000000000666
+[    2400] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000000000 hash=0xa7bc9c0cc4de06d1
+[    2800] xgameruntime.dll: user[7] XUserAddAsync #1 a=0x0000000000000001 b=0x0000000d59183800 c=0x0000000000000000 caller=0x00000001455de191
+[    3200] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000000000 hash=0xa7bc9c0cc4de06d1
+[    3600] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x00000000007e44a4 hash=0x56192c8b961d88a3
+[    4000] GameInput.dll: pad buttons=0x0000000000000004 sequence=0x0000000000000003
+[    4400] xgameruntime.dll: game-save[14] XGameSaveEnumerateContainerInfo #1 a=0x000000000073a770 b=0x00000001479f7858 c=0x00000001428d1340 caller=0x00000001455df693
+[    4800] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x00000000007e9000 hash=0x5f13370e8ef3b6d1
+[    5200] XCRDAPI.dll: int3-dump title int3 rip=0x0000000144ffd879 exe_base=0x0000000140000000 rsp=0x000000000011caa0 thread=0x0000000000000024 qwords=0x0000000000000050
+[    5600] 0024:trace:seh:dispatch_exception code=80000003 (EXCEPTION_BREAKPOINT) flags=0 addr=0000000144FFD879
+[    6000] d3d12_xs.dll: crash-diag title breakpoint rip=0x0000000144ffd879 rsp=0x000000000011caa0 rbp=0x0000000d4cb1ef00
+[    6400] d3d12_xs.dll: crash-diag access violation rip=0x00006fffff9f59da kind=0x0000000000000000 address=0x0000000068242000
+[    6800] debug-output: BacktraceBreakpad:c:\code\breakpad\http_upload.cc:505:Added file 'crashcontext.log' (t:\title-20261130-094613-32.crash.log)
