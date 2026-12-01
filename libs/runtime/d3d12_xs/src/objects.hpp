@@ -445,6 +445,7 @@ enum class DescriptorKind : uint8_t {
     null_dsv = 10,      // CreateDepthStencilView(resource = null, desc)
     dsv = 11,           // CreateDepthStencilView(resource, desc)
     sampler_x = 12,     // console slot 61: sampler from a console sampler desc (raw bytes kept)
+    uav_at_address = 13, // console slot 71: UAV of memory described by a resource desc
 };
 struct CanonicalDescriptor {
     DescriptorKind kind;
@@ -611,6 +612,8 @@ void copy_descriptors_simple(uint32_t count, uint64_t dest, uint64_t src, uint32
 // Console slot 70: (resource desc, view struct {SRV desc, u64 GPU address @+0x28, u32 @+0x3c},
 // dest).
 void create_srv_at_address(const ResourceDesc* resource_desc, const void* view, uint64_t dest,
+                           void* caller);
+void create_uav_at_address(const ResourceDesc* resource_desc, const void* view, uint64_t dest,
                            void* caller);
 
 // Command queue submission (queue.cpp).

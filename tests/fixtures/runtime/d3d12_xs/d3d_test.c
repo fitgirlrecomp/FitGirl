@@ -258,6 +258,13 @@ void start(void) {
                 pass &= ok("v18 slot 70 structured buffer: V#",
                            w0[0] == (unsigned)b0 && w0[1] == ((unsigned)((b0 >> 32) & 0xffff) | (64u << 16)) &&
                            w0[2] == 30 && w0[3] == 0x0002403cu);
+                /* Console slot 71, slot 70's UAV twin (boot m1i: buffer desc + buffer UAV desc,
+                   address at +0x28): the same structured buffer gets the same V#. */
+                unsigned uv[16] = {0, 1, 1, 0, 30, 64, 0, 0, 0, 0, (unsigned)al, (unsigned)(al >> 32), 0, 0, 0, 0};
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[71])(dev, brd70, uv, at3 + 1 * 32);
+                const unsigned* w1 = (const unsigned*)(views + 1 * 32);
+                pass &= ok("v18 slot 71 (UAV at address) structured buffer: V#",
+                           w1[0] == w0[0] && w1[1] == w0[1] && w1[2] == w0[2] && w1[3] == w0[3]);
                 unsigned long long trd[7] = {3, 0, 64, 64 | (1ull << 32) | (1ull << 48), 28 | (1ull << 32), 0, 0};
                 unsigned long long tvx[8] = {28 | (4ull << 32), 0x1688, 1ull << 32 /* MipLevels 1 */, 0, 0, al, 0, 3ull << 32};
                 ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[70])(dev, trd, tvx, at3 + 2 * 32);

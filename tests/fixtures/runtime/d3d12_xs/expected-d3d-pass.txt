@@ -49,6 +49,7 @@ v18 null SRV: neighbouring slots unchanged observed=1 expected=1 ok
 v18 null UAV: destination slot zero, neighbours unchanged observed=1 expected=1 ok
 v18 SRV at address (slot 70): guest slot zero, neighbours unchanged observed=1 expected=1 ok
 v18 slot 70 structured buffer: V# observed=1 expected=1 ok
+v18 slot 71 (UAV at address) structured buffer: V# observed=1 expected=1 ok
 v18 slot 70 aligned Texture2D: T# observed=1 expected=1 ok
 v18 placed buffer for a UAV observed=1 expected=1 ok
 v18 raw buffer UAV: guest slot holds its V#, neighbours unchanged observed=1 expected=1 ok

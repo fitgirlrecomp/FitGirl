@@ -47,6 +47,7 @@
 //      pipeline.cpp. Desc and bytecode recorded; shaders are not translated (cannot run).
 //   70 console: SRV of memory described by (resource desc, view struct with the GPU address,
 //      CPU handle): views.cpp. Canonical entry only (no AMD guest encoding).
+//   71 console: the same for a UAV (views.cpp; buffers get their V#).
 
 #include <stdint.h>
 
@@ -392,6 +393,14 @@ void device_create_srv_at_address(const Object* self, const d3d::ResourceDesc* r
     d3d::create_srv_at_address(resource_desc, view, dest, __builtin_return_address(0));
 }
 
+// Console slot 71: UAV of memory described by (resource desc, view struct, CPU handle), slot 70's
+// UAV twin (views.cpp).
+void device_create_uav_at_address(const Object* self, const d3d::ResourceDesc* resource_desc,
+                                  const void* view, uint64_t dest) {
+    (void)self;
+    d3d::create_uav_at_address(resource_desc, view, dest, __builtin_return_address(0));
+}
+
 // Slot 25: D3D12_RESOURCE_ALLOCATION_INFO by value (16 bytes: return buffer in rcx, `this` in
 // rdx), then visibleMask, count, descs.
 void* device_allocation_info(void* ret, const Object* self, uint32_t visible_mask, uint32_t count,
@@ -651,6 +660,7 @@ void setup() {
     g_vt_device[20] = reinterpret_cast<void*>(&device_create_rtv);
     g_vt_device[21] = reinterpret_cast<void*>(&device_create_dsv);
     g_vt_device[70] = reinterpret_cast<void*>(&device_create_srv_at_address);
+    g_vt_device[71] = reinterpret_cast<void*>(&device_create_uav_at_address);
     g_vt_device[25] = reinterpret_cast<void*>(&device_allocation_info);
     g_vt_device[108] = reinterpret_cast<void*>(&device_allocation_info1);
     g_vt_device[127] = reinterpret_cast<void*>(&device_committed_resource);
