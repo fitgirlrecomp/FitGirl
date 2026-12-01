@@ -90,6 +90,19 @@ array T# with base array 1: refused observed=1 expected=1 ok
 array T# sampled by a 2D instruction: refused observed=1 expected=1 ok
 2D T# with a custom pitch of 8 texels (width 4): refused observed=1 expected=1 ok
 2D T# whose pitch is its width: sampled observed=1 expected=1 ok
+3D memory observed=1 expected=1 ok
+3D pipeline observed=1 expected=1 ok
+3D point: r 0.125 samples slice 0 observed=1 expected=1 ok
+3D point: r 0.6 samples slice 2 observed=1 expected=1 ok
+3D point: r 0.95 samples slice 3 observed=1 expected=1 ok
+3D trilinear: r 0.5 halfway between slices 1 and 2 observed=1 expected=1 ok
+3D trilinear: r 0.3 observed=1 expected=1 ok
+3D RGBA16F 33^3 identity LUT, trilinear, r 0.5 observed=1 expected=1 ok
+3D RGBA16F 33^3 identity LUT, trilinear, r 0.83 observed=1 expected=1 ok
+control: 3D T# with DEPTH 2 executes observed=1 expected=1 ok
+control: 3D T# with DEPTH 2 misses the depth-4 oracle observed=1 expected=1 ok
+2D T# sampled by a 3D instruction: refused observed=1 expected=1 ok
+3D T# sampled by a 2D instruction: refused observed=1 expected=1 ok
 depth texture observed=1 expected=1 ok
 DSV heap observed=1 expected=1 ok
 depth pipelines observed=1 expected=1 ok

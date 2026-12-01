@@ -332,6 +332,19 @@ TEST_CASE("rdna storage T#: 3D and 1D UAVs, integer formats") {
     CHECK(f.last_level == 0);
     CHECK(f.sel == (4u | (0u << 3) | (0u << 6) | (1u << 9))); // R, 0, 0, 1
     CHECK((u[5] | u[6] | u[7]) == 0);
+    // The grading LUT itself (Helios, RAI-17 038e3a5b: placed resource #49 of the owner session,
+    // the 3D R32_UINT views being null views): 33^3 R16G16B16A16_FLOAT, written by compute
+    // 311b9e5f through this T# and sampled by PS a2f907d8 as a 3D SRV of the same layout.
+    REQUIRE(rt::encode_texture_uav({0x4f2a00000ull, 10, 10, 33, 33, 33}, u));
+    f = uav_fields(u);
+    CHECK(f.base == 0x4f2a00000ull);
+    CHECK(f.format == 71); // 16_16_16_16_FLOAT
+    CHECK(f.width == 33);
+    CHECK(f.height == 33);
+    CHECK(f.depth == 33);
+    CHECK(f.type == 10);
+    CHECK(f.sw_mode == 0);
+    CHECK(f.sel == (4u | (5u << 3) | (6u << 6) | (7u << 9))); // R, G, B, A
     // A 1D R8G8B8A8_UINT texture of 1024 texels.
     REQUIRE(rt::encode_texture_uav({0x10000, 30, 8, 1024, 1, 1}, u));
     f = uav_fields(u);

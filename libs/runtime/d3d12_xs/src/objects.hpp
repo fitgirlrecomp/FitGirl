@@ -193,6 +193,15 @@ inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) 
     }
     if (view.layers == 0 || view.layers > 0xffff)
         return false;
+    // A 3D view (describe_texture_view, view_type VK_IMAGE_VIEW_TYPE_3D): one subresource per
+    // level holding its depth slices, level 0 first.
+    if (view.view_type == 2 /* VK_IMAGE_VIEW_TYPE_3D */) {
+        if (view.layers != 1 || view.depth == 0 || view.depth > 0xffff)
+            return false;
+        *out = {4 /* TEXTURE3D */, view.width, view.height, static_cast<uint16_t>(view.depth),
+                static_cast<uint16_t>(view.levels), dxgi};
+        return true;
+    }
     // Subresource i = layer * levels + level (D3D12 order), each at the next 256-byte multiple.
     *out = {3 /* TEXTURE2D */, view.width, view.height, static_cast<uint16_t>(view.layers),
             static_cast<uint16_t>(view.levels), dxgi};
