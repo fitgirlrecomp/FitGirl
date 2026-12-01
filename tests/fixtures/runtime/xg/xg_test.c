@@ -3,7 +3,9 @@
  *
  * x1-x5: the title's vtable (not COM): slot 0 AddRef, slot 1 Release (every title site releases
  *   through vtable +0x8), slot 2 GetResourceLayout, which must not release (it was our Release:
- *   the lock at exe+0x145121a84 freed the computer and kept an uninitialized layout, boot t11).
+ *   the lock at exe+0x145121a84 freed the computer and kept an uninitialized layout, boot t11;
+ *   Bink got pitch 0, Vulkan's boots c11/c21). x4: the video player's mip records (Vulkan);
+ *   x4b: the same computer is not released by the call.
  *   Checks stop at the first mismatch: past it the object may already be freed.
  * x6: multisampled textures are refused (E_INVALIDARG): the linear layout has no sample dimension.
  * x7-x8: GetTexelElementOffsetBytes (method 6, the title's call at exe+0x145151e7d) points at the
@@ -65,9 +67,35 @@ void start(void) {
     object* c = 0;
     int pass = check("x1 computer created", create(&d, &c) == 0 && c != 0, 1);
     if (!pass) finish(1, 0);
-    pass &= check("x2 slot 0 AddRef", (long)((ref_fn)c->vtable[0])(c), 2);
-    if (pass) pass &= check("x3 slot 1 Release", (long)((ref_fn)c->vtable[1])(c), 1);
-    if (pass) pass &= check("x4 slot 2 GetResourceLayout succeeds and does not release", get_layout(c), 1);
+    /* Console vtable order (the title: exe+0x1416f7233 releases through slot 1 after
+     * CopyIntoSubresource; exe+0x145121a84 asks slot 2 for the layout, then releases through
+     * slot 1): 0 AddRef, 1 Release, 2 GetResourceLayout. */
+    pass &= check("x2 AddRef (slot 0)", (long)((ref_fn)c->vtable[0])(c), 2);
+    if (pass) pass &= check("x3 Release (slot 1) leaves one reference", (long)((ref_fn)c->vtable[1])(c), 1);
+    {
+        /* x4: GetResourceLayout of 64x64 RGBA8, 2 mips: plane 0 at 0x18, its mip records at
+         * 0x18 + 0x38 + m * 0x70 (offset +8,
+         * slice bytes +0x10, row pitch +0x1c), checked against GetTexelElementOffsetBytes. */
+        static unsigned char layout[0x1c00];
+        for (unsigned i = 0; i < sizeof layout; i++) layout[i] = 0xcd;
+        res_desc l2 = {3, 0, 64, 64, 1, 2, 28, 1, 0, 0, 0};
+        object* lc = 0;
+        int ok = create(&l2, &lc) == 0 && lc != 0 &&
+                 ((int (*)(object*, void*))lc->vtable[2])(lc, layout) == 0;
+        const unsigned long long off1 = ok ? *(unsigned long long*)(layout + 0x50 + 0x70 + 8) : 0;
+        const unsigned pitch0 = ok ? *(unsigned*)(layout + 0x50 + 0x1c) : 0;
+        const unsigned pitch1 = ok ? *(unsigned*)(layout + 0x50 + 0x70 + 0x1c) : 0;
+        const unsigned long long off0 = ok ? *(unsigned long long*)(layout + 0x50 + 8) : 1;
+        ok = ok && off0 == 0 && pitch0 == 64 * 4 && pitch1 == 32 * 4 && off1 != 0 &&
+             *(unsigned long long*)(layout + 0x50 + 0x10) == 64 * 64 * 4 &&
+             *(unsigned*)(layout + 0x10) == 2;
+        /* The layout and the texel offsets describe the same memory: texel (5, 9) of mip 1. */
+        ok = ok && ((texel_fn)lc->vtable[6])(lc, 0, 1, 5, 9, 0, 0, 0) == off1 + 9ull * pitch1 + 5 * 4;
+        ok = ok && layout[0x1b40] == 0xcd; /* nothing past the title's 0x1b40-byte buffer */
+        pass &= check("x4 GetResourceLayout (slot 2): mip offsets and pitches agree with the texel offsets", ok, 1);
+        if (lc) ((ref_fn)lc->vtable[1])(lc);
+    }
+    if (pass) pass &= check("x4b GetResourceLayout (slot 2) succeeds and does not release", get_layout(c), 1);
     if (pass) pass &= check("x5 last Release (slot 1) frees", (long)((ref_fn)c->vtable[1])(c), 0);
     res_desc ms = d;
     ms.count = 4;

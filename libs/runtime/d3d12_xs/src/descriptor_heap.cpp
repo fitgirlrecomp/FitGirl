@@ -177,6 +177,23 @@ bool heap_locate(uint64_t cpu_handle, HeapSlot* out) {
     return found;
 }
 
+bool heap_read(uint64_t address, uint32_t* out) {
+    bool found = false;
+    AcquireSRWLockShared(&g_heaps_lock);
+    for (DescriptorHeap* h : g_heaps) {
+        if (h == nullptr)
+            continue;
+        const uint64_t base = reinterpret_cast<uint64_t>(h->memory);
+        if (address < base || address - base > h->bytes - 4 || h->bytes < 4 || (address & 3) != 0)
+            continue;
+        __builtin_memcpy(out, h->memory + (address - base), 4);
+        found = true;
+        break;
+    }
+    ReleaseSRWLockShared(&g_heaps_lock);
+    return found;
+}
+
 bool heap_snapshot(const void* heap, uint64_t handle, CanonicalDescriptor* out) {
     bool found = false;
     AcquireSRWLockShared(&g_heaps_lock);
@@ -298,6 +315,13 @@ bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flag
     *count = h->desc.count;
     *flags = h->desc.flags;
     return true;
+}
+
+uint64_t heap_base(const void* heap) {
+    const auto* h = static_cast<const DescriptorHeap*>(heap);
+    if (h == nullptr || h->header.magic != rt::com::kObjectMagic || h->header.vtable != g_vt_heap)
+        return 0;
+    return reinterpret_cast<uint64_t>(h->memory);
 }
 
 } // namespace d3d

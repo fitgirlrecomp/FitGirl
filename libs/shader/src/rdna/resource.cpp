@@ -30,29 +30,66 @@ std::unexpected<std::string> refuse(std::string_view what, uint32_t value) {
 std::expected<TextureView, std::string> describe_texture(std::span<const uint32_t, 8> t) {
     TextureView v;
     const uint32_t type = field(t, 124, 4), sw = field(t, 116, 5), format = field(t, 52, 9);
-    if (type != 9 && type != 13)
-        return refuse("T# type (only 9 = 2D, 13 = 2D array)", type);
+    if (type != 9 && type != 10 && type != 13)
+        return refuse("T# type (only 9 = 2D, 10 = 3D, 13 = 2D array)", type);
     if (sw != 0)
         return refuse("T# SW mode (tiled layouts need detiling; only 0 = linear)", sw);
     const uint32_t base_level = field(t, 108, 4), last_level = field(t, 112, 4);
     if (base_level != 0)
         return refuse("T# base level (only 0)", base_level);
-    switch (format) { // table 47
-    case 1:
-        v.format = vkenum::kFormatR8Unorm, v.texel_bytes = 1;
-        break;
-    case 22:
-        v.format = vkenum::kFormatR32Sfloat, v.texel_bytes = 4;
-        break;
-    case 56:
-        v.format = vkenum::kFormatR8G8B8A8Unorm, v.texel_bytes = 4;
-        break;
-    case 77:
-        v.format = vkenum::kFormatR32G32B32A32Sfloat, v.texel_bytes = 16;
-        break;
-    default:
-        return refuse("T# data format (table 47)", format);
-    }
+    // GFX10 IMG_FORMAT -> VkFormat and bytes per element (a 4x4 block for BC): the inverse of
+    // rt::rdna_image_format (Mesa gfx10-rsrc.json numbering; float-class formats only, an integer
+    // one needs a uint / sint image the translator does not emit).
+    struct FormatEntry {
+        uint32_t img, vk, bytes;
+        bool block;
+    };
+    static constexpr FormatEntry kFormats[] = {
+        {1, vkenum::kFormatR8Unorm, 1, false},
+        {2, vkenum::kFormatR8Snorm, 1, false},
+        {7, vkenum::kFormatR16Unorm, 2, false},
+        {8, vkenum::kFormatR16Snorm, 2, false},
+        {13, vkenum::kFormatR16Sfloat, 2, false},
+        {14, vkenum::kFormatR8G8Unorm, 2, false},
+        {15, vkenum::kFormatR8G8Snorm, 2, false},
+        {22, vkenum::kFormatR32Sfloat, 4, false},
+        {23, vkenum::kFormatR16G16Unorm, 4, false},
+        {24, vkenum::kFormatR16G16Snorm, 4, false},
+        {29, vkenum::kFormatR16G16Sfloat, 4, false},
+        {36, vkenum::kFormatB10G11R11UfloatPack32, 4, false},
+        {50, vkenum::kFormatA2B10G10R10UnormPack32, 4, false},
+        {56, vkenum::kFormatR8G8B8A8Unorm, 4, false},
+        {57, vkenum::kFormatR8G8B8A8Snorm, 4, false},
+        {64, vkenum::kFormatR32G32Sfloat, 8, false},
+        {65, vkenum::kFormatR16G16B16A16Unorm, 8, false},
+        {66, vkenum::kFormatR16G16B16A16Snorm, 8, false},
+        {71, vkenum::kFormatR16G16B16A16Sfloat, 8, false},
+        {77, vkenum::kFormatR32G32B32A32Sfloat, 16, false},
+        {130, vkenum::kFormatR8G8B8A8Srgb, 4, false},
+        {132, vkenum::kFormatE5B9G9R9UfloatPack32, 4, false},
+        {169, vkenum::kFormatBc1RgbaUnormBlock, 8, true},
+        {170, vkenum::kFormatBc1RgbaSrgbBlock, 8, true},
+        {171, vkenum::kFormatBc2UnormBlock, 16, true},
+        {172, vkenum::kFormatBc2SrgbBlock, 16, true},
+        {173, vkenum::kFormatBc3UnormBlock, 16, true},
+        {174, vkenum::kFormatBc3SrgbBlock, 16, true},
+        {175, vkenum::kFormatBc4UnormBlock, 8, true},
+        {176, vkenum::kFormatBc4SnormBlock, 8, true},
+        {177, vkenum::kFormatBc5UnormBlock, 16, true},
+        {178, vkenum::kFormatBc5SnormBlock, 16, true},
+        {179, vkenum::kFormatBc6hUfloatBlock, 16, true},
+        {180, vkenum::kFormatBc6hSfloatBlock, 16, true},
+        {181, vkenum::kFormatBc7UnormBlock, 16, true},
+        {182, vkenum::kFormatBc7SrgbBlock, 16, true},
+    };
+    const FormatEntry* entry = nullptr;
+    for (const FormatEntry& e : kFormats)
+        if (e.img == format)
+            entry = &e;
+    if (entry == nullptr)
+        return refuse("T# data format (GFX10 IMG_FORMAT)", format);
+    v.format = entry->vk;
+    v.texel_bytes = entry->bytes;
     v.address = (uint64_t{field(t, 32, 8)} << 32 | t[0]) << 8;
     v.width = field(t, 62, 16) + 1;
     v.height = field(t, 78, 16) + 1;
@@ -72,6 +109,17 @@ std::expected<TextureView, std::string> describe_texture(std::span<const uint32_
             return refuse("T# base array (only 0)", base_array);
         v.layers = depth + 1;
         v.arrayed = true;
+        v.view_type = 5;
+    } else if (type == 10) {
+        // 3D: DEPTH is the depth - 1 (Mesa ac_build_gfx10_texture_descriptor: "depth - 1" for 3D;
+        // hypothesis as for the other word-4 fields). Mipmapped 3D: where the levels' slices lie
+        // is the layout's business, not handled.
+        if (pitch_msb != 0 || base_array != 0)
+            return refuse("T# 3D with PITCH_MSB / BASE_ARRAY set", pitch_msb | base_array);
+        if (v.levels != 1)
+            return refuse("T# 3D mip levels (only 1)", v.levels);
+        v.depth = depth + 1;
+        v.view_type = 2;
     } else if (depth != 0 || pitch_msb != 0) {
         // GFX10.3 2D: DEPTH and PITCH_MSB hold a custom pitch - 1 (in texels). Rows `width` texels
         // apart is all the layout path supports.
@@ -411,6 +459,7 @@ std::expected<BindingSet, std::string> find_texture_bindings(std::span<const Ins
                                   : std::string()) +
                         "not traceable");
                 b.arrayed = in.dim == 5;
+                b.dim = in.dim;
                 uint32_t index = 0;
                 while (index < out.bindings.size() && !(out.bindings[index] == b))
                     ++index;

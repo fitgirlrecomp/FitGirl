@@ -51,6 +51,9 @@ static int ok(const char* label, int condition) {
 }
 __declspec(dllimport) unsigned long long VirtualQuery(const void*, void*, unsigned long long);
 __declspec(dllimport) void Sleep(DWORD);
+__declspec(dllimport) BOOL QueryPerformanceCounter(long long*);
+__declspec(dllimport) BOOL QueryPerformanceFrequency(long long*);
+__declspec(dllimport) BOOL SetEnvironmentVariableA(const char*, const char*);
 typedef int (*committed_fn)(object*, const unsigned*, unsigned, const res_desc*, unsigned,
                             const void*, const void*, unsigned, const void*, const void*, void**);
 
@@ -447,6 +450,163 @@ void start(void) {
     int shown = present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center);
     pass &= ok("rendered geometry presents with verified swapchain pixel",
                shown == 0 && center == expected(16, 16));
+
+    /* Persistent presenter (presentation.cpp): many presents into one window reuse one
+     * swapchain and every frame shows its own contents; a resize and a new window each rebuild
+     * it once. out = {presents, swapchains created, sample frame, sample}. */
+    typedef void (*info_fn)(unsigned long long*);
+    typedef BOOL (*pos_fn)(void*, void*, int, int, int, int, unsigned);
+    info_fn info = (info_fn)GetProcAddress(dll, "XRuntimePresentInfo");
+    pos_fn set_pos = user ? (pos_fn)GetProcAddress(user, "SetWindowPos") : 0;
+    if (!info || !set_pos)
+        finish(0, 0);
+    unsigned long long before[4] = {0}, after[4] = {0};
+    info(before);
+    int frames_ok = 1;
+    for (unsigned f = 0; f < 60; ++f) {
+        const unsigned color = 0xff000000u | (f * 0x040301u + 0x102030u);
+        for (unsigned i = 0; i < 32 * 32; ++i)
+            pixels[16 + i] = color;
+        center = 0;
+        frames_ok &= present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center) == 0 &&
+                     center == color;
+    }
+    info(after);
+    pass &= ok("60 presents each show their own frame", frames_ok);
+    pass &= ok("60 presents into one window reuse its swapchain",
+               after[0] == before[0] + 60 && after[1] == before[1]);
+    set_pos(hwnd, 0, 80, 80, 200, 150, 0x0004 /* SWP_NOZORDER */);
+    for (unsigned i = 0; i < 32 * 32; ++i)
+        pixels[16 + i] = 0xff4080c0u;
+    center = 0;
+    shown = present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center);
+    info(after);
+    pass &= ok("resized window presents the frame", shown == 0 && center == 0xff4080c0u);
+    pass &= ok("resized window rebuilds the swapchain once", after[1] == before[1] + 1);
+    /* Presentation stability (presentation.cpp). Minimized, Wine reports a 0x0 surface: presents
+     * fail fast (no acquire wait) and keep the swapchain; restored, the same one is reused (seen
+     * 2026-11-30: 0.1-1 ms per refused present, no rebuild). A drag resize rebuilds once per new
+     * extent and never at a constant one. A surface that keeps reporting SUBOPTIMAL or OUT_OF_DATE
+     * (injected: D3D12XS_PRESENT_INJECT) is bounded by the storm guard; its negative control
+     * (D3D12XS_PRESENT_NO_STORM_GUARD=1) shows the injection rebuilds on every present without it. */
+    {
+        typedef BOOL (*show_fn)(void*, int);
+        typedef BOOL (*peek_fn)(void*, void*, unsigned, unsigned, unsigned);
+        typedef long long (*dispatch_fn)(const void*);
+        show_fn show = (show_fn)GetProcAddress(user, "ShowWindow");
+        peek_fn peek = (peek_fn)GetProcAddress(user, "PeekMessageW");
+        dispatch_fn dispatch = (dispatch_fn)GetProcAddress(user, "DispatchMessageW");
+        if (!show || !peek || !dispatch)
+            finish(0, 0);
+        long long freq = 0, t0 = 0, t1 = 0, slowest = 0;
+        QueryPerformanceFrequency(&freq);
+        unsigned char msg[64];
+        const unsigned color = 0xff4080c0u;
+#define PUMP()                                                                                     \
+    for (int k_ = 0; k_ < 20; ++k_) {                                                              \
+        while (peek(msg, 0, 0, 0, 1 /* PM_REMOVE */))                                              \
+            dispatch(msg);                                                                         \
+        Sleep(10);                                                                                 \
+    }
+#define SHOW() (center = 0, present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center))
+        show(hwnd, 6 /* SW_MINIMIZE */);
+        PUMP();
+        info(before);
+        int refused = 1;
+        for (unsigned f = 0; f < 10; ++f) {
+            QueryPerformanceCounter(&t0);
+            refused &= SHOW() != 0;
+            QueryPerformanceCounter(&t1);
+            if (t1 - t0 > slowest)
+                slowest = t1 - t0;
+        }
+        info(after);
+        pass &= ok("minimized window: presents are refused without waiting (<250 ms each)",
+                   refused && slowest * 4 < freq);
+        pass &= ok("minimized window keeps its swapchain", after[1] == before[1]);
+        show(hwnd, 9 /* SW_RESTORE */);
+        PUMP();
+        shown = SHOW();
+        info(after);
+        pass &= ok("restored window presents the frame with at most one rebuild",
+                   shown == 0 && center == color && after[1] <= before[1] + 1);
+
+        info(before);
+        int resized = 1;
+        for (unsigned f = 0; f < 8; ++f) {
+            set_pos(hwnd, 0, 80, 80, 180 + 12 * f, 130 + 8 * f, 0x0004 /* SWP_NOZORDER */);
+            resized &= SHOW() == 0 && center == color;
+        }
+        info(after);
+        const unsigned long long drag = after[1] - before[1];
+        for (unsigned f = 0; f < 30; ++f)
+            resized &= SHOW() == 0 && center == color;
+        info(before);
+        pass &= ok("drag resize: each new extent presents and rebuilds once, none at a constant one",
+                   resized && drag == 8 && before[1] == after[1]);
+
+        SetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", "s");
+        SetEnvironmentVariableA("D3D12XS_PRESENT_NO_STORM_GUARD", "1");
+        info(before);
+        int storm = 1;
+        for (unsigned f = 0; f < 10; ++f)
+            storm &= SHOW() == 0 && center == color;
+        info(after);
+        pass &= ok("control: injected SUBOPTIMAL without the guard rebuilds on every present",
+                   storm && after[1] - before[1] >= 9);
+        SetEnvironmentVariableA("D3D12XS_PRESENT_NO_STORM_GUARD", 0);
+        SetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", 0);
+        SHOW(); /* a plain present resets the guard */
+        SetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", "s");
+        info(before);
+        int kept = 1;
+        for (unsigned f = 0; f < 20; ++f)
+            kept &= SHOW() == 0 && center == color;
+        info(after);
+        pass &= ok("persistent SUBOPTIMAL: every frame shown, at most 2 rebuilds in 20 presents",
+                   kept && after[1] - before[1] <= 2);
+
+        SetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", "o");
+        SetEnvironmentVariableA("D3D12XS_PRESENT_NO_STORM_GUARD", "1");
+        info(before);
+        for (unsigned f = 0; f < 10; ++f)
+            SHOW();
+        info(after);
+        pass &= ok("control: injected OUT_OF_DATE without the guard rebuilds on every present",
+                   after[1] - before[1] >= 10);
+        SetEnvironmentVariableA("D3D12XS_PRESENT_NO_STORM_GUARD", 0);
+        SetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", 0);
+        shown = SHOW();
+        pass &= ok("OUT_OF_DATE cleared: the next present shows the frame", shown == 0 && center == color);
+        SetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", "o");
+        info(before);
+        int failed = 1;
+        for (unsigned f = 0; f < 40; ++f)
+            failed &= SHOW() != 0;
+        info(after);
+        pass &= ok("persistent OUT_OF_DATE: presents refused, at most 8 rebuilds in 40 presents",
+                   failed && after[1] - before[1] <= 8);
+        SetEnvironmentVariableA("D3D12XS_PRESENT_INJECT", 0);
+        unsigned waited = 0;
+        while (waited < 70 && SHOW() != 0)
+            ++waited;
+        pass &= ok("after the guard's backoff (at most 64 presents) the frame is shown again",
+                   waited < 70 && center == color);
+#undef SHOW
+#undef PUMP
+    }
+    info(before);
+    destroy(hwnd);
+    hwnd = window(0, L"STATIC", L"Second window", 0x10cf0000, 120, 120, 160, 120, 0, 0, 0, 0);
+    if (!hwnd)
+        finish(0, 0);
+    for (unsigned i = 0; i < 32 * 32; ++i)
+        pixels[16 + i] = 0xff20e040u;
+    center = 0;
+    shown = present(hwnd, (unsigned long long)(pixels + 16), 32, 32, &center);
+    info(after);
+    pass &= ok("a new window gets its own swapchain and shows the frame",
+               shown == 0 && center == 0xff20e040u && after[1] == before[1] + 1);
     destroy(hwnd);
     CloseHandle(ev);
     drop(read);
