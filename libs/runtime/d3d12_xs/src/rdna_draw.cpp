@@ -355,11 +355,22 @@ bool evaluate_pair(CommandList* l, const ExprNode* nodes, uint32_t node_count, c
                                out.s);
 }
 
+// The MIMG dim of the instructions sampling pair i (xsh_rdna_texture.dim: 1 2D, 2 3D, 5 2D
+// array), from the stage when it says (FinalStages::ps_texture_dims), else from TextureRef.arrayed.
+uint32_t texture_dim(const FinalStages& st, uint32_t i) {
+    return st.ps_texture_dims != nullptr ? st.ps_texture_dims[i]
+                                         : st.ps_texture_refs[i].arrayed != 0 ? 5u : 1u;
+}
+
 // Turns evaluated descriptors into what the draw binds; the reason when it cannot, else null.
-const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool arrayed,
+// `dim` is the pair's MIMG dim (texture_dim): the view bound must have the same type.
+const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32_t dim,
                             VkImage target, RdnaDraw::Texture& out, void** held, char* why,
                             uint32_t why_bytes) {
     out = {};
+    if (dim != 1 && dim != 2 && dim != 5)
+        return "texture pair sampled with a MIMG dim other than 2D, 3D and 2D array";
+    const bool arrayed = dim == 5, volume = dim == 2;
     // An all-zero T# is a null descriptor: the title binds one where a texture is unused (boot
     // s11). Sampled as 0 in every channel (D3D12's null SRV; that AMD hardware returns 0 for an
     // all-zero T# is a HYPOTHESIS). The S# must still be one we support.
@@ -375,16 +386,29 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
         out.view.width = out.view.height = 1;
         out.view.levels = out.view.layers = 1;
         out.view.arrayed = arrayed ? 1 : 0;
+        out.view.depth = 1;
+        out.view.view_type = volume ? VK_IMAGE_VIEW_TYPE_3D
+                             : arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                       : VK_IMAGE_VIEW_TYPE_2D;
         for (unsigned c = 0; c < 4; ++c)
             out.view.swizzle[c] = VK_COMPONENT_SWIZZLE_ZERO;
         stats::add(stats::kNullTextures);
         return nullptr;
     }
-    if (!describe_texture(words.t, &out.view, why, why_bytes))
+    // A 3D pair takes the ABI 13 description (depth, view_type); the ABI 12 one refuses 3D T#s.
+    if (volume ? !describe_texture_view(words.t, &out.view, why, why_bytes)
+               : !describe_texture(words.t, &out.view, why, why_bytes))
         return why[0] != 0 ? why : "T# refused";
+    if (!volume) {
+        out.view.depth = 1;
+        out.view.view_type = arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    }
     // The instruction's dim and the T# type agree (what the hardware does otherwise is not
     // established: refused rather than guessed).
-    if ((out.view.arrayed != 0) != arrayed)
+    if (volume && (out.view.view_type != VK_IMAGE_VIEW_TYPE_3D || out.view.depth == 0 ||
+                   out.view.layers != 1 || out.view.arrayed != 0))
+        return "3D sample of a T# that is not 3D";
+    if (!volume && (out.view.arrayed != 0) != arrayed)
         return arrayed ? "2D array sample of a T# that is not a 2D array"
                        : "2D sample of a 2D array T#";
     if (!describe_sampler(words.s, &out.sampler, why, why_bytes))
@@ -392,8 +416,8 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, bool a
     ImageRef source{};
     *held = resource_rendered_at(out.view.address, &source);
     if (*held != nullptr) {
-        if (out.view.levels != 1 || out.view.arrayed != 0)
-            return "mipmapped or array sampling of a render target is not supported";
+        if (out.view.levels != 1 || out.view.arrayed != 0 || volume)
+            return "mipmapped, array or 3D sampling of a render target is not supported";
         if (source.image == target)
             return "the draw samples its own render target";
         if (source.width != out.view.width || source.height != out.view.height ||
@@ -453,6 +477,7 @@ struct LateBinding {
     uint32_t count, node_count;
     uint32_t user[kUser];
     TextureRef refs[kMaxTextures];
+    uint32_t dims[kMaxTextures]; // texture_dim of each pair
     DescriptorWords words[kMaxTextures];
     ExprNode nodes[1]; // node_count entries (allocated past the struct)
 };
@@ -489,7 +514,7 @@ VkCommandBuffer rdna_refresh_descriptors(CommandList* l) {
         Sampled sampled;
         char why[96] = {};
         for (uint32_t i = 0; reason == nullptr && i < b->count; ++i)
-            reason = resolve_texture(l, now[i], b->refs[i].arrayed != 0, b->target, textures[i],
+            reason = resolve_texture(l, now[i], b->dims[i], b->target, textures[i],
                                      &sampled.resource[i], why, sizeof why);
         if (reason == nullptr && prologue == VK_NULL_HANDLE)
             prologue = graphics_prologue(l);
@@ -754,11 +779,13 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
         __builtin_memcpy(late->user, push + 16, sizeof late->user);
         __builtin_memcpy(late->refs, st.ps_texture_refs, st.ps_textures * sizeof(TextureRef));
         __builtin_memcpy(late->nodes, st.ps_nodes, st.ps_node_count * sizeof(ExprNode));
+        for (uint32_t i = 0; i < st.ps_textures; ++i)
+            late->dims[i] = texture_dim(st, i);
         for (uint32_t i = 0; i < st.ps_textures; ++i) {
             char why[96] = {};
             const char* reason =
                 evaluate_pair(l, late->nodes, late->node_count, late->refs[i], late->user, late->words[i])
-                    ? resolve_texture(l, late->words[i], late->refs[i].arrayed != 0, img.image,
+                    ? resolve_texture(l, late->words[i], late->dims[i], img.image,
                                       d.textures[i], &sampled.resource[i], why, sizeof why)
                     : "T# / S# cannot be evaluated from the user SGPRs and memory";
             if (reason != nullptr) {

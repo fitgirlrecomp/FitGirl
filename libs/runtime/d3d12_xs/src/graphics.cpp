@@ -1138,6 +1138,8 @@ static VkSampler sampler_for(const SamplerState& s) {
 // (GENERAL layout). Null on failure; the returned object stays alive with the recording.
 static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Texture& t) {
     const auto& b = vkb::get();
+    // A 3D pair (resolve_texture: never a render target): a VK_IMAGE_TYPE_3D image, its 3D view.
+    const bool volume = t.view.view_type == VK_IMAGE_VIEW_TYPE_3D;
     Gpu* image = make(image_kind);
     if (!image)
         return nullptr;
@@ -1153,18 +1155,24 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
     } else {
         VkImageCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         ci.format = static_cast<VkFormat>(t.view.format);
-        ci.extent = {t.view.width, t.view.height, 1};
+        ci.extent = {t.view.width, t.view.height, volume ? t.view.depth : 1};
         ci.mipLevels = t.view.levels;
         ci.arrayLayers = t.view.layers;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.usage = image->image_desc.usage;
-        r = t.view.width <= b.max_image_dimension_2d && t.view.height <= b.max_image_dimension_2d &&
-                    t.view.layers >= 1 && t.view.layers <= b.max_image_array_layers
-                ? b.create_image(b.device, &ci, nullptr, &image->image)
-                : VK_ERROR_FORMAT_NOT_SUPPORTED;
+        const bool fits =
+            volume ? t.view.width <= b.max_image_dimension_3d &&
+                         t.view.height <= b.max_image_dimension_3d &&
+                         t.view.depth >= 1 && t.view.depth <= b.max_image_dimension_3d &&
+                         t.view.layers == 1
+                   : t.view.width <= b.max_image_dimension_2d &&
+                         t.view.height <= b.max_image_dimension_2d && t.view.layers >= 1 &&
+                         t.view.layers <= b.max_image_array_layers;
+        r = fits ? b.create_image(b.device, &ci, nullptr, &image->image)
+                 : VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (r == VK_SUCCESS) {
             VkMemoryRequirements req{};
             b.image_requirements(b.device, image->image, &req);
@@ -1181,7 +1189,9 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
         VkImageViewCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = image->image;
-        vi.viewType = t.view.arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        vi.viewType = volume         ? VK_IMAGE_VIEW_TYPE_3D
+                      : t.view.arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                       : VK_IMAGE_VIEW_TYPE_2D;
         vi.format = static_cast<VkFormat>(t.view.format);
         vi.components = {static_cast<VkComponentSwizzle>(t.view.swizzle[0]),
                          static_cast<VkComponentSwizzle>(t.view.swizzle[1]),
@@ -1229,7 +1239,8 @@ static Gpu* texture_image(CommandList* l, VkCommandBuffer cb, const RdnaDraw::Te
                 const uint32_t w = t.view.width >> level, h = t.view.height >> level;
                 copies[n].bufferOffset = t.offset + at.offset;
                 copies[n].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
-                copies[n].imageExtent = {w ? w : 1, h ? h : 1, 1};
+                // A 3D level's slices follow one another in the layout (at.depth of them).
+                copies[n].imageExtent = {w ? w : 1, h ? h : 1, volume ? at.depth : 1};
                 if (++n == kBatch || (layer + 1 == t.view.layers && level + 1 == t.view.levels)) {
                     b.cmd_copy_buffer_to_image(cb, reinterpret_cast<VkBuffer>(t.buffer),
                                                image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

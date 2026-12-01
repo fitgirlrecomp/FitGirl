@@ -248,6 +248,93 @@ static int texture_matches(probe_fn probe, void* res, const unsigned* texels, in
 }
 
 
+/* ---- 3D textures (describe_texture_view, VK_IMAGE_TYPE_3D): a T# of type 10 with DEPTH = slices
+ * - 1, linear (the layer's layout: rows packed, depth slices one after another). */
+static void t_sharp_3d(unsigned* t, unsigned long long address, unsigned w, unsigned h, unsigned d,
+                       unsigned img_format) {
+    t_sharp(t, address, w, h, SEL_RGBA);
+    t[1] = (t[1] & ~(0x1ffu << 20)) | (img_format << 20);
+    t[3] = (t[3] & 0x0fffffffu) | (10u << 28); /* type 3D */
+    t[4] = d - 1;                               /* DEPTH */
+}
+/* Texel (x, y, z) of the 4x4x4 RGBA8 volume: distinct in every axis. */
+static unsigned texel3_of(unsigned x, unsigned y, unsigned z) {
+    return (40 * x + 30) | ((50 * y + 20) << 8) | ((60 * z + 30) << 16) | (255u << 24);
+}
+static unsigned half_of(float f) { /* exact for the k / 32 values written here (and 1) */
+    union { float f; unsigned u; } b;
+    b.f = f;
+    if (f == 0) return 0;
+    return ((((b.u >> 23) & 255) - 127 + 15) << 10) | ((b.u >> 13) & 0x3ff);
+}
+static float clampf_(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+/* CPU oracle of a 3D sample over the 16x16 rectangle at (8, 8): u, v of the pixel centre, r given;
+ * point: floor(coordinate * size); trilinear: the eight neighbours (clamp to edge). `lut`: the
+ * 33^3 identity LUT (channel = index / 32), else the 4x4x4 volume of texel3_of. Raw texel out. */
+static unsigned expect_volume(unsigned px_, unsigned py_, float r, int linear, int lut) {
+    const float u = ((float)px_ + 0.5f - 8) / 16, v = ((float)py_ + 0.5f - 8) / 16;
+    const int n = lut ? 33 : 4;
+    const float co[3] = {u, v, r};
+    int i0[3];
+    float f[3];
+    for (int a = 0; a < 3; ++a) {
+        if (!linear) {
+            i0[a] = (int)clampf_(co[a] * (float)n, 0, (float)(n - 1));
+            f[a] = 0;
+        } else {
+            const float t = co[a] * (float)n - 0.5f;
+            i0[a] = (int)(t + 64) - 64;
+            f[a] = t - (float)i0[a];
+        }
+    }
+    float sum[4] = {0, 0, 0, 0};
+    for (int k = 0; k < 8; ++k) {
+        int idx[3];
+        float w = 1;
+        for (int a = 0; a < 3; ++a) {
+            const int hi = (k >> a) & 1;
+            const int at = i0[a] + hi;
+            idx[a] = at < 0 ? 0 : at > n - 1 ? n - 1 : at;
+            w *= hi ? f[a] : 1 - f[a];
+        }
+        if (w == 0) continue;
+        float c[4];
+        if (lut) {
+            for (int a = 0; a < 3; ++a) c[a] = (float)idx[a] / 32;
+            c[3] = 1;
+        } else {
+            channels(texel3_of((unsigned)idx[0], (unsigned)idx[1], (unsigned)idx[2]), c, 0);
+        }
+        for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch] * w;
+    }
+    return (unsigned)unorm(sum[0]) | ((unsigned)unorm(sum[1]) << 8) | ((unsigned)unorm(sum[2]) << 16) |
+           ((unsigned)unorm(sum[3]) << 24);
+}
+/* The 8 probe pixels of texture_matches against expect_volume (outside the rectangle: `clear`). */
+static int volume_matches(probe_fn probe, void* res, float r, int linear, int lut, unsigned clear, int quiet) {
+    unsigned px[8], xy[16];
+    const unsigned pts[8][2] = {{0, 0}, {31, 31}, {9, 9}, {13, 17}, {22, 10}, {10, 22}, {18, 18}, {23, 23}};
+    for (int i = 0; i < 8; ++i) { xy[2 * i] = pts[i][0]; xy[2 * i + 1] = pts[i][1]; }
+    if (probe(res, xy, 8, px)) return 0;
+    for (int i = 0; i < 8; ++i) {
+        unsigned want = pts[i][0] < 8 || pts[i][0] >= 24 || pts[i][1] < 8 || pts[i][1] >= 24
+                            ? clear
+                            : expect_volume(pts[i][0], pts[i][1], r, linear, lut);
+#ifdef RDNA_CONTROL_TEXTURE
+        if (i == 3) want ^= 0x00404040;
+#endif
+        const int tol = linear ? 2 : 1;
+        for (int c = 0; c < 4; ++c) {
+            const int d = (int)((px[i] >> (8 * c)) & 255) - (int)((want >> (8 * c)) & 255);
+            if (d > tol || d < -tol) {
+                if (!quiet) { put("volume pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n"); }
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 /* ---- Texture formats (rt/rdna_descriptors.hpp / describe_texture): T#s of other GFX10 image
  * formats over 4x4 textures written here, point-sampled by the textured shader. Each format's
  * texels are encoded from float values, then decoded back by an independent CPU reference
@@ -876,6 +963,89 @@ void start(void) {
         }
         cb[12] = 0;
         t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        d[5] = (unsigned long long)rdna_tex_ps;
+        d[6] = sizeof rdna_tex_ps;
+    }
+
+    /* 3D textures (the title's grading pass samples a 33^3 RGBA16F LUT, PS a2f907d8). A 4x4x4
+     * RGBA8 volume whose texels differ in x, y and z, in the layer's linear layout (rows packed,
+     * slices one after another); r from the constant buffer (offset 0x30). Point sampling per
+     * slice and trilinear between slices against the CPU oracle (expect_volume); then a 33^3
+     * RGBA16F identity LUT, trilinear (a linear function: the oracle is exact). Controls: the
+     * volume bound with DEPTH 2 instead of 4 must miss the oracle; a 2D T# under the 3D
+     * instruction and the 3D T# under the 2D one are refused. */
+    {
+        unsigned char* vol = VirtualAlloc(0, 0x60000, 0x3000, 4);
+        pass &= check("3D memory", vol != 0, 1);
+        if (!vol) finish(0, 0);
+        for (unsigned z = 0; z < 4; ++z)
+            for (unsigned y = 0; y < 4; ++y)
+                for (unsigned x = 0; x < 4; ++x)
+                    ((unsigned*)vol)[(z * 4 + y) * 4 + x] = texel3_of(x, y, z);
+        unsigned short* lut = (unsigned short*)(vol + 0x1000);
+        for (unsigned z = 0; z < 33; ++z)
+            for (unsigned y = 0; y < 33; ++y)
+                for (unsigned x = 0; x < 33; ++x) {
+                    unsigned short* t = lut + 4 * ((z * 33 + y) * 33 + x);
+                    t[0] = (unsigned short)half_of((float)x / 32);
+                    t[1] = (unsigned short)half_of((float)y / 32);
+                    t[2] = (unsigned short)half_of((float)z / 32);
+                    t[3] = (unsigned short)half_of(1.0f);
+                }
+        d[5] = (unsigned long long)rdna_vol_ps;
+        d[6] = sizeof rdna_vol_ps;
+        object *isa_v = 0, *vp3 = 0;
+        pass &= check("3D pipeline", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa_v) == 0 && isa_v &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_v, 1, state, final_iid, (void**)&vp3) == 0 && vp3, 1);
+        if (!vp3) finish(0, 0);
+        struct vol_case { const char* name; float r; unsigned linear, lut; } cases[] = {
+            {"3D point: r 0.125 samples slice 0", 0.125f, 0, 0},
+            {"3D point: r 0.6 samples slice 2", 0.6f, 0, 0},
+            {"3D point: r 0.95 samples slice 3", 0.95f, 0, 0},
+            {"3D trilinear: r 0.5 halfway between slices 1 and 2", 0.5f, 1, 0},
+            {"3D trilinear: r 0.3", 0.3f, 1, 0},
+            {"3D RGBA16F 33^3 identity LUT, trilinear, r 0.5", 0.5f, 1, 1},
+            {"3D RGBA16F 33^3 identity LUT, trilinear, r 0.83", 0.83f, 1, 1},
+        };
+        for (unsigned i = 0; i < 7; ++i) {
+            if (cases[i].lut)
+                t_sharp_3d(table + 8, (unsigned long long)lut, 33, 33, 33, 71 /* 16_16_16_16_FLOAT */);
+            else
+                t_sharp_3d(table + 8, (unsigned long long)vol, 4, 4, 4, 56 /* 8_8_8_8_UNORM */);
+            s_sharp(table + 16, cases[i].linear);
+            cb[12] = cases[i].r;
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            pass &= check(cases[i].name, run(&a, vp3) &&
+                          volume_matches(probe, rt, cases[i].r, (int)cases[i].linear, (int)cases[i].lut, 0xffffffffu, 0), 1);
+        }
+        /* Negative control: the same texels with DEPTH 2 (slices 0, 1 only): r 0.95 reads slice 1. */
+        t_sharp_3d(table + 8, (unsigned long long)vol, 4, 4, 2, 56);
+        s_sharp(table + 16, 0);
+        cb[12] = 0.95f;
+        {
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            pass &= check("control: 3D T# with DEPTH 2 executes", run(&a, vp3), 1);
+            pass &= check("control: 3D T# with DEPTH 2 misses the depth-4 oracle",
+                          !volume_matches(probe, rt, 0.95f, 0, 0, 0xffffffffu, 1), 1);
+        }
+        /* Refusals: the draw is dropped, the cleared white stays. */
+        struct refusal3 { const char* name; int volume_t; object* pipeline; } refusals[] = {
+            {"2D T# sampled by a 3D instruction: refused", 0, vp3},
+            {"3D T# sampled by a 2D instruction: refused", 1, tex},
+        };
+        for (unsigned i = 0; i < 2; ++i) {
+            if (refusals[i].volume_t)
+                t_sharp_3d(table + 8, (unsigned long long)vol, 4, 4, 4, 56);
+            else
+                t_sharp(table + 8, (unsigned long long)vol, 4, 4, SEL_RGBA);
+            cb[12] = 0.5f;
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            const int ran = run(&a, refusals[i].pipeline) && probe(rt, xy, 8, px) == 0;
+            pass &= check(refusals[i].name, ran && near_(px[6], 0xffffffffu), 1);
+        }
+        cb[12] = 0;
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
         d[5] = (unsigned long long)rdna_tex_ps;
         d[6] = sizeof rdna_tex_ps;
     }

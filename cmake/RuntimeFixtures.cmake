@@ -978,7 +978,7 @@ if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_PYTHON3 AND HARNESS_HAVE
     set(_rd_out "${_rt_out}/d3d12_xs-rdna")
     set(_rd_src "${_rt_src}/d3d12_xs")
     set(_rd_cmds)
-    foreach(st vs ps tex_ps multi_ps arr_ps sgpr_ps)
+    foreach(st vs ps tex_ps multi_ps arr_ps sgpr_ps vol_ps)
         add_custom_command(OUTPUT "${_rd_out}/rdna_${st}.bin"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${_rd_out}"
             COMMAND "${HARNESS_LLVM_MC}" -triple=amdgcn -mcpu=gfx1030 -mattr=+wavefrontsize64 -filetype=obj
@@ -990,6 +990,7 @@ if(HARNESS_LLVM_MC AND HARNESS_LLVM_OBJCOPY AND HARNESS_PYTHON3 AND HARNESS_HAVE
         COMMAND "${HARNESS_PYTHON3}" -I "${CMAKE_SOURCE_DIR}/tests/runtime/rdna_bytes_h.py" "${_rd_out}/rdna_bytes.h" "${_rd_out}"
         DEPENDS "${_rd_out}/rdna_vs.bin" "${_rd_out}/rdna_ps.bin" "${_rd_out}/rdna_tex_ps.bin"
                 "${_rd_out}/rdna_multi_ps.bin" "${_rd_out}/rdna_arr_ps.bin" "${_rd_out}/rdna_sgpr_ps.bin"
+                "${_rd_out}/rdna_vol_ps.bin"
                 "${CMAKE_SOURCE_DIR}/tests/runtime/rdna_bytes_h.py" VERBATIM)
     set(_rd_outputs)
     foreach(variant test control texture_control)

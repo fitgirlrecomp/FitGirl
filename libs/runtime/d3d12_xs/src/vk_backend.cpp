@@ -164,6 +164,7 @@ bool create() {
         b.max_push_constants = p.limits.maxPushConstantsSize;
         b.max_image_dimension_2d = p.limits.maxImageDimension2D;
         b.max_image_array_layers = p.limits.maxImageArrayLayers;
+        b.max_image_dimension_3d = p.limits.maxImageDimension3D;
         b.storage_buffer_alignment = p.limits.minStorageBufferOffsetAlignment;
         b.max_storage_buffer_range = p.limits.maxStorageBufferRange;
         b.timestamp_period = p.limits.timestampPeriod;
