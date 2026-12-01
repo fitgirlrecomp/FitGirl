@@ -126,6 +126,7 @@ struct TextureView {
     uint32_t swizzle[4];
     uint32_t levels;
     uint32_t layers, arrayed; // xshader ABI 9
+    uint32_t depth, view_type; // xshader ABI 13 (describe_texture_view only): 3D slices; VkImageViewType
 };
 struct SamplerState {
     uint32_t mag_filter, min_filter, mipmap_mode;
@@ -199,6 +200,9 @@ inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) 
 }
 // The translator's decoders; false with the refused field in `message`.
 bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
+// The ABI 13 description (xsh_describe_texture_sized): also 3D T#s (depth, view_type 2). The ABI 12
+// describe_texture above keeps refusing 3D T#s and leaves depth / view_type unwritten.
+bool describe_texture_view(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
 bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes);
 // One RDNA2 draw (graphics.cpp): see the section comment there. `cache` is the caller's two
 // pipeline slots (non-rect, rect list).
@@ -262,6 +266,9 @@ struct FinalStages {
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
     uint32_t vs_user_reads, ps_user_reads; // user SGPRs each stage reads before writing (mask)
     const TextureRef* ps_texture_refs; // ps_textures entries
+    // MIMG dim of the instructions sampling each pair (xsh_rdna_texture.dim): 1 2D, 2 3D, 5 2D
+    // array (TextureRef.arrayed is dim 5). A 3D pair needs a VK_IMAGE_VIEW_TYPE_3D binding.
+    const uint32_t* ps_texture_dims;
     const ExprNode* ps_nodes;
     uint32_t ps_node_count;
     BlendState blend;
