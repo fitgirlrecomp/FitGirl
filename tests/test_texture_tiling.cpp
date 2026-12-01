@@ -106,6 +106,19 @@ TEST_CASE("texture tiling: the mip tail is addrlib's (story000 ttdb_vfx record 1
     CHECK(s.start_tile == kPackedTile);
 }
 
+TEST_CASE("texture tiling: a single mip has no tail (ttdb_peds_3_3 record 3616, boot t14-feature)") {
+    // 4x2048 BC1, 1 mip: 1x512 blocks of 8 bytes, tiles of 128x64 blocks: 1 x 8 tiles, standard.
+    // The old rule packed it (narrower than a tile): 1 tile, read as 1 tile of the pack's 8.
+    const TextureShape t{3, 4, 2048, 1, 1, 71};
+    ResourceTiling r{};
+    REQUIRE(resource_tiling(t, &r));
+    CHECK((r.standard_mips == 1 && r.packed.packed_mips == 0 && r.packed.tiles_for_packed_mips == 0));
+    CHECK(r.total_tiles == 8);
+    SubresourceTiling s{};
+    REQUIRE(subresource_tiling(t, r, 0, &s));
+    CHECK((s.width_in_tiles == 1 && s.height_in_tiles == 8 && s.start_tile == 0));
+}
+
 TEST_CASE("dxgi formats: Xbox extensions 116-120 have sizes, 118 is depth-stencil") {
     CHECK(format_info(116).bytes == 4);
     CHECK(format_info(117).bytes == 4);
