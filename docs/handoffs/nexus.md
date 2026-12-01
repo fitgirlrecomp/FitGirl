@@ -18,7 +18,14 @@ offline local test boot, no account, no network).
 | t7-zero | XCRDAPI_TEST_BLOCK_CODEC=zero: no refused read at all, LEGAL NOTICES pixel-identical, still no way forward with A: the refused BCPack reads are not why it waits |
 | t8-next | NEXT on LEGAL NOTICES -> ROCKSTAR GAMES LEGAL TERMS & POLICIES at 239 s (milestone legal_terms, e0a2ca4) |
 | t9-terms | CONFIRM -> the title creates save container "Player" and writes blob "Save Game Header": stub, our blob-name rule had no spaces (fixed d85724d) |
-| t10-save | running |
+| t10-save | only one of 3 DOWNs registered (menu still animating), A opened PHOTOSENSITIVITY: route timing; stopped |
+| t11-save | DOWNs 3 s apart: NEXT -> terms (263.6 s) -> CONFIRM -> saves written ("Player", "SettingsProfileSettings" 2 ops 0x1dd8 bytes) -> **uniform dark navy full screen (286.6 s, hash 0x447da81065ff46d1)** -> **crash at ~291 s**: AV write in the title (rip 0x14325936e) to 0x10a6f43000, outside every xmem region (158 MB past #19); Breakpad, exit 5 |
+
+- t11 crash: exe+0x143259290 (no args) gets {pointer, byte count} from exe+0x144db7900(global
+  0x14801dad8) (pointer 0xdec743000, in xmem region #4, the resource heap) and fills count / stride
+  elements of 4 floats; the index reached ~0xae200000, so the count it got is enormous. Not traced
+  yet whether that count comes from our runtime (a map / buffer size / GPU readback, e.g. slot 62's
+  copy of data a refused compute dispatch never wrote) or from title data.
 
 - An earlier run (boot2-20261130T103348Z-s16-readahead) had found NEXT the same way (DOWN DOWN A,
   DOWN A) and went black after it: the coordination notes (GTA6/derived/COORDENACAO-graficos-
