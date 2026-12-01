@@ -28,6 +28,7 @@ add_executable(harness_tests
     test_apu_heap.cpp
     test_texture_tiling.cpp
     test_page_alias.cpp
+    test_rdna_draw_rules.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
     test_spirv_contract.cpp
