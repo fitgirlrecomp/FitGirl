@@ -42,6 +42,7 @@
 #include <rt/diag.hpp>
 #include <rt/texture_layout.hpp>
 #include <rt/texture_tiling.hpp>
+#include <rt/xg_layout.hpp>
 
 extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
@@ -90,6 +91,38 @@ uint32_t computer_release(Computer* c) {
     if (left == 0)
         HeapFree(GetProcessHeap(), 0, c);
     return left;
+}
+
+// Method 2: GetResourceLayout(this, XG_RESOURCE_LAYOUT* out) -> HRESULT (rt/xg_layout.hpp). The
+// title's video player (exe+0x145121980) calls slot 2 with a 0x1b40-byte buffer and copies
+// 0x6c8 bytes of it; the per-mip offset and row pitch it reads there become the Bink decoder's
+// plane pointers and pitches. Slot 2 used to be Release (COM order): the call freed the computer,
+// the title's following slot 1 call AddRef'ed freed memory, and the buffer stayed uninitialised
+// (Bink got BufferPitch 0 and a misaligned plane, boots c11/c21).
+HRESULT computer_resource_layout(Computer* c, uint8_t* out) {
+    if (out == nullptr)
+        return kPointer;
+    const bool ok = rt::xg_resource_layout(c->shape, out);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 32) || !ok)
+        Line()
+            .str("xg_xs.dll: GetResourceLayout #")
+            .dec(n)
+            .kv("dim", c->shape.dimension)
+            .kv("width", c->shape.width)
+            .kv("height", c->shape.height)
+            .kv("depth_or_array", c->shape.depth_or_array_size)
+            .kv("mips", c->shape.mip_levels)
+            .kv("format", c->shape.format)
+            .kv("mip0_pitch", ok ? static_cast<uint32_t>(out[0x54] | out[0x55] << 8 | out[0x56] << 16 | out[0x57] << 24) : 0u)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(ok ? "" : " (not describable: stop)")
+            .emit();
+    if (!ok)
+        rt::stub("xg_xs.dll", "GetResourceLayout (shape not described by the layer's layout)",
+                 __builtin_return_address(0), c->shape.dimension, c->shape.format, c->shape.mip_levels, 0);
+    return kOk;
 }
 
 // Method 8: copy one subresource of linear source data into the layer's layout.
@@ -285,8 +318,11 @@ HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
         return kOutOfMemory;
     static constinit uint32_t once = 0;
     rt::com::init_vtable_once(g_vt_computer, &once, [](void**) {
-        g_vt_computer[1] = reinterpret_cast<void*>(&computer_add_ref);
-        g_vt_computer[2] = reinterpret_cast<void*>(&computer_release);
+        // Console order (no QueryInterface): 0 AddRef, 1 Release (the title releases a
+        // computer through slot 1 after CopyIntoSubresource, exe+0x1416f7233), 2 GetResourceLayout.
+        g_vt_computer[0] = reinterpret_cast<void*>(&computer_add_ref);
+        g_vt_computer[1] = reinterpret_cast<void*>(&computer_release);
+        g_vt_computer[2] = reinterpret_cast<void*>(&computer_resource_layout);
         g_vt_computer[6] = reinterpret_cast<void*>(&computer_texel_offset);
         g_vt_computer[8] = reinterpret_cast<void*>(&computer_copy_into_subresource);
         g_vt_computer[10] = reinterpret_cast<void*>(&computer_resource_tiling);
