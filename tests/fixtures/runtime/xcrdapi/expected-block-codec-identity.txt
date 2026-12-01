@@ -1,0 +1,5 @@
+mode 1 into physical pages: delivered (identity codec) observed=1 expected=1 ok
+zlib then mode 7: inflated, decoded, delivered observed=1 expected=1 ok
+swizzle mode refused, nothing written observed=1 expected=1 ok
+intermediate size without zlib is invalid observed=1 expected=1 ok
+result PASS

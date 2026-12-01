@@ -1,0 +1,2 @@
+w2 readers survive every fault with a slow handler ahead of xmem's and later windows elsewhere observed=1 expected=1 ok
+result PASS

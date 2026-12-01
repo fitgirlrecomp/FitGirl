@@ -1,0 +1,9 @@
+[       0] 0024:trace:loaddll:build_module Loaded L"C:\windows\system32\kernelbase.dll" at 00006FFFFFAC0000: builtin
+[     400] xgameruntime: InitializeApiImplEx2 a=0x0000633600002712 b=0x000065f400001edd flags=0x000000000000000a options=0x0000000000000000 caller=0x00000001455e2cca -> S_OK
+[     800] d3d12_xs.dll: D3D12XboxCreateDevice adapter=0x0000000000000000 riid={5405c344-d457-444e-b4dd-2366e45aee39} caller=0x00000001424785bc params=0x0000000009dbfae0
+[    1200] d3d12_xs.dll: frame dump width=0x0000000000000f00 height=0x0000000000000870 vk_format=0x0000000000000025 nonblack_pixels=0x0000000000000000 hash=0xa7bc9c0cc4de06d1
+[    1600] d3d12_xs.dll: render target presented through Vulkan swapchain center_rgba=0x0000000000000000 ms=0x0000000000000000 frame_ms=0x0000000000000000 present_ms=0x0000000000000666
+[    2000] d3d12_xs.dll: the title's hang watchdog fired (exe+0x142215c35): threads now import_lock_owner=0x0000000000000000 queue_lock_owner=0x0000000000000000
+[    2400] d3d12_xs.dll: crash-diag access violation rip=0x0000000142215c35 kind=0x0000000000000001 address=0x0000000000000000
+[    2800] d3d12_xs.dll: crash-diag access violation rip=0x00006fffff9f59da kind=0x0000000000000000 address=0x0000000068242000
+[    3200] debug-output: BacktraceBreakpad:c:\code\breakpad\http_upload.cc:505:Added file 'crashcontext.log' (t:\title-20261130-094613-32.crash.log)

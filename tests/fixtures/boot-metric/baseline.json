@@ -1,0 +1,7 @@
+{
+  "schema": "fg-boot-metric.baseline.v1",
+  "milestone": "boot_loading",
+  "stop_signature": "int3 rip=0x144ffd879",
+  "stop_signature_count": "5/5",
+  "runs": []
+}

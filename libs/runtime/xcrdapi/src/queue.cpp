@@ -203,7 +203,9 @@ HRESULT run_read(const Queue* q, const Command& c) {
     HRESULT hr = c.validation;
     // xmem may be re-placing the destination's pages this instant (its remap window): look again
     // for up to ~20 ms before calling the destination unmapped.
-    bool dest_ok = c.read.destination == nullptr || writable(c.read.destination, c.read.destination_size);
+    // A physical-page destination is not an address range: xmem checks its page numbers.
+    const bool pages = (c.read.options & kDestinationPages) != 0;
+    bool dest_ok = pages || c.read.destination == nullptr || writable(c.read.destination, c.read.destination_size);
     for (unsigned i = 0; hr == kOk && !dest_ok && i < 20; ++i) {
         Sleep(1);
         dest_ok = writable(c.read.destination, c.read.destination_size);
@@ -231,6 +233,8 @@ HRESULT run_read(const Queue* q, const Command& c) {
         QueryPerformanceCounter(&t1);
         note_latency(q, c.enqueued, t0, t1, c.read.destination_size);
     }
+    if (trace_hit(c.read))
+        trace_request("done", c.read, q, hr);
     if (hr != kOk) {
         static constinit uint64_t failures = 0;
         if (rt::should_log(rt::bump(&failures), 32))
@@ -410,6 +414,21 @@ void enqueue_read(Queue* q, const Request* r) {
         c.validation = kInvalidArg;
     } else {
         c.read = *r;
+        // Diagnostic: destination_page_offset is only understood for physical-page destinations
+        // (kDestinationPages); log the first other requests that carry one, and every power of two
+        // after.
+        if (r->destination_page_offset != 0 && !(r->options & kDestinationPages)) {
+            static constinit uint64_t with_offset = 0;
+            const uint64_t k = rt::bump(&with_offset);
+            if (rt::should_log(k, 16))
+                rt::Line().str("XCRDAPI.dll: request with destination_page_offset").kv("n", k)
+                    .kv("page_offset", r->destination_page_offset)
+                    .kv("destination", reinterpret_cast<uint64_t>(r->destination))
+                    .kv("destination_size", r->destination_size).kv("options", r->options)
+                    .kv("offset", r->offset).kv("source_size", r->source_size).emit();
+        }
+        if (trace_hit(c.read))
+            trace_request("enqueue", c.read, q, kOk);
         if (!q->memory_source && !(r->options & kMemory) && r->source) {
             auto* file = static_cast<File*>(r->source);
             if (file->header.vtable == g_vt_file) {

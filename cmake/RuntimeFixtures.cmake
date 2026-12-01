@@ -253,6 +253,28 @@ add_custom_command(
     COMMENT "Runtime fixture xmem-model/xmem_window.exe"
     VERBATIM)
 list(APPEND _xm_outputs "${_xm_model}/xmem_window.exe")
+add_custom_command(
+    OUTPUT "${_xm_model}/xmem_window_late.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_xm_model}/xmem_window_late.exe" "${_xm_src}/xmem_window_late.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_xm_src}/xmem_window_late.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xmem-model/xmem_window_late.exe"
+    VERBATIM)
+list(APPEND _xm_outputs "${_xm_model}/xmem_window_late.exe")
+add_custom_command(
+    OUTPUT "${_xm_model}/xmem_hidden.exe"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xm_model}"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_xm_model}/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_xm_model}/xmem_hidden.exe" "${_xm_src}/xmem_hidden.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_xm_src}/xmem_hidden.c" "${_rt_src}/tls/common.h" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xmem-model/xmem_hidden.exe"
+    VERBATIM)
+list(APPEND _xm_outputs "${_xm_model}/xmem_hidden.exe")
 add_custom_target(xmem_fixtures ALL DEPENDS ${_xm_outputs})
 add_dependencies(xmem_fixtures xmem_dll xmem_dll_fault)
 
@@ -280,8 +302,23 @@ add_test(NAME wine_xmem_remap_window
 # status of a process ended by an unhandled access violation under this Wine).
 add_test(NAME wine_xmem_remap_window_control_faults
          COMMAND "${_run_wine}" "${_wine_prefix}" 5 - "${_xm_model}/xmem_window.exe")
-set(_xm_model_tests wine_xmem_model_strict wine_xmem_model_loose wine_xmem_model_strict_sees_read_ahead
-    wine_xmem_remap_window wine_xmem_remap_window_control_faults)
+# Late handler (boot n1): another handler ahead of xmem's delays every fault while later windows
+# follow the split's; the readers must still never fault. Control: without the window handler.
+add_test(NAME wine_xmem_remap_window_late
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-window-late.txt"
+                 "${_xm_model}/xmem_window_late.exe")
+add_test(NAME wine_xmem_remap_window_late_control_faults
+         COMMAND "${_run_wine}" "${_wine_prefix}" 5 - "${_xm_model}/xmem_window_late.exe")
+# Hidden pages (boot n1): unmapping a page inside a view and mapping the same page again never
+# maps its neighbours again. Control: XMEM_HIDE=0 (always split) makes the readers fault.
+add_test(NAME wine_xmem_hidden_pages
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_xm_src}/expected-xmem-hidden.txt"
+                 "${_xm_model}/xmem_hidden.exe")
+add_test(NAME wine_xmem_hidden_pages_control_split
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_xm_model}/xmem_hidden.exe")
+set(_xm_model_tests wine_xmem_hidden_pages wine_xmem_hidden_pages_control_split wine_xmem_model_strict wine_xmem_model_loose wine_xmem_model_strict_sees_read_ahead
+    wine_xmem_remap_window wine_xmem_remap_window_control_faults wine_xmem_remap_window_late
+    wine_xmem_remap_window_late_control_faults)
 set_tests_properties(${_xm_model_tests} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK wineprefix TIMEOUT 900)
 set(_xm_model_env)
 if(HARNESS_PE_WINE)
@@ -289,9 +326,11 @@ if(HARNESS_PE_WINE)
 endif()
 if(_xm_model_env)
     set_tests_properties(wine_xmem_model_loose wine_xmem_model_strict_sees_read_ahead
-                         wine_xmem_remap_window PROPERTIES ENVIRONMENT "${_xm_model_env}")
+                         wine_xmem_remap_window wine_xmem_remap_window_late wine_xmem_hidden_pages
+                         PROPERTIES ENVIRONMENT "${_xm_model_env}")
 endif()
-set_tests_properties(wine_xmem_remap_window_control_faults PROPERTIES
+set_tests_properties(wine_xmem_hidden_pages_control_split PROPERTIES ENVIRONMENT "${_xm_model_env};XMEM_HIDE=0")
+set_tests_properties(wine_xmem_remap_window_control_faults wine_xmem_remap_window_late_control_faults PROPERTIES
                      ENVIRONMENT "${_xm_model_env};XMEM_REMAP_WINDOW=0")
 set_tests_properties(wine_xmem_model_strict PROPERTIES ENVIRONMENT "${_xm_model_env};XMEM_PREFETCH=0")
 add_test(NAME wine_xmem_dll_control_fault_fails
@@ -534,8 +573,58 @@ foreach(variant IN LISTS _ds_variants)
         VERBATIM)
     list(APPEND _ds_outputs "${out}/ds_${variant}.exe")
 endforeach()
+# Physical-page destinations (option bit 21, boot t1-tiling): XCRDAPI.dll writes into xmem.dll's
+# physical pages by number. Control: the same requests without bit 21 never reach the pages.
+foreach(variant pages pages-control)
+    set(out "${_ds_out}/${variant}")
+    set(flags)
+    if(variant STREQUAL "pages-control")
+        set(flags -DCONTROL_PLAIN)
+    endif()
+    add_custom_command(
+        OUTPUT "${out}/ds_${variant}.exe"
+        BYPRODUCTS "${out}/XCRDAPI.dll" "${out}/xmem.dll"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${out}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${out}/XCRDAPI.dll"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${out}/xmem.dll"
+        COMMAND ${_rt_cc} ${flags} -o "${out}/ds_${variant}.exe" "${_ds_src}/pages_test.c"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+        DEPENDS "${_ds_src}/pages_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_xm_dll}/xmem.dll"
+                "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+        COMMENT "Runtime fixture xcrdapi/ds_${variant}.exe"
+        VERBATIM)
+    list(APPEND _ds_outputs "${out}/ds_${variant}.exe")
+endforeach()
+add_test(NAME wine_xcrdapi_physical_pages
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-pages.txt"
+                 "${_ds_out}/pages/ds_pages.exe")
+add_test(NAME wine_xcrdapi_physical_pages_control_plain
+         COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_ds_out}/pages-control/ds_pages-control.exe")
+list(APPEND _ds_tests wine_xcrdapi_physical_pages wine_xcrdapi_physical_pages_control_plain)
+# Block codec (BCPack) modes, options bits 1..4 (RAI-16): refused while no decoder is linked; the
+# DLL's test-only identity codec (XCRDAPI_TEST_BLOCK_CODEC=identity) checks the decode path.
+add_custom_command(
+    OUTPUT "${_ds_out}/block/ds_block.exe"
+    BYPRODUCTS "${_ds_out}/block/XCRDAPI.dll" "${_ds_out}/block/xmem.dll"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ds_out}/block"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${_ds_out}/block/XCRDAPI.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_ds_out}/block/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_ds_out}/block/ds_block.exe" "${_ds_src}/block_codec_test.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_ds_src}/block_codec_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xcrdapi/ds_block.exe"
+    VERBATIM)
+list(APPEND _ds_outputs "${_ds_out}/block/ds_block.exe")
+add_test(NAME wine_xcrdapi_block_codec_refused
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-block-codec-refused.txt"
+                 "${_ds_out}/block/ds_block.exe")
+add_test(NAME wine_xcrdapi_block_codec_identity
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-block-codec-identity.txt"
+                 "${_ds_out}/block/ds_block.exe")
+list(APPEND _ds_tests wine_xcrdapi_block_codec_refused wine_xcrdapi_block_codec_identity)
 add_custom_target(xcrdapi_fixtures ALL DEPENDS ${_ds_outputs})
-add_dependencies(xcrdapi_fixtures xcrdapi_dll)
+add_dependencies(xcrdapi_fixtures xcrdapi_dll xmem_dll)
 add_test(NAME wine_xcrdapi_factory
          COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-ds-pass.txt"
                  "${_ds_out}/test/ds_test.exe")
@@ -549,6 +638,8 @@ if(HARNESS_PE_WINE)
     set_tests_properties(${_ds_tests} PROPERTIES
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+set_tests_properties(wine_xcrdapi_block_codec_identity PROPERTIES
+                     ENVIRONMENT "XCRDAPI_TEST_BLOCK_CODEC=identity;HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 
 # --- Our d3d12_xs.dll (libs/runtime/d3d12_xs), through Wine's Vulkan to the host GPU -------
 set(_d3_out "${_rt_out}/d3d12_xs")
