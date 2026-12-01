@@ -134,4 +134,15 @@ HRESULT create_command_signature(const void* desc_in, const void* root_signature
     return kOk;
 }
 
+bool command_signature_info(const void* signature, uint32_t* byte_stride, uint32_t* num_arguments,
+                            uint32_t* first_type) {
+    const auto* s = static_cast<const CommandSignature*>(signature);
+    if (s == nullptr || s->header.vtable != g_vt_signature)
+        return false;
+    *byte_stride = s->byte_stride;
+    *num_arguments = s->num_arguments;
+    *first_type = s->num_arguments != 0 ? s->arguments[0] : ~0u;
+    return true;
+}
+
 } // namespace d3d

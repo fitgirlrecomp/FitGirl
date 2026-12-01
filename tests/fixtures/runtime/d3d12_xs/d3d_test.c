@@ -23,6 +23,7 @@ typedef int (*list_create_fn)(object*, const void*, object*, void*, const void*,
 typedef void (*sync_fn)(object*, unsigned long long, unsigned long long, unsigned long long, unsigned long long);
 typedef unsigned (*type_fn)(object*);
 typedef void (*mesh_fn)(object*, unsigned, unsigned, unsigned);
+typedef void (*ei_fn)(object*, const void*, unsigned, void*, unsigned long long, void*, unsigned long long);
 typedef void (*toggle_fn)(object*, unsigned, unsigned);
 typedef void (*ctr_fn)(object*, const void*, unsigned, unsigned, unsigned, const void*, const void*, unsigned);
 typedef struct { unsigned dim; unsigned long long align, width; unsigned height; unsigned short depth, mips;
@@ -136,6 +137,9 @@ void start(void) {
             ((toggle_fn)l->vtable[101])(l, 2, 1);
             ((toggle_fn)l->vtable[101])(l, 2, 0);
             pass &= ok("v14 clear-batch toggle (slot 101) returns", 1);
+            /* Slot 61, the title's ExecuteIndirect (exe+0x14248cbba, boot m1g): refused, not a stub. */
+            ((ei_fn)l->vtable[61])(l, 0, 1, 0, 0, 0, 0);
+            pass &= ok("v14 ExecuteIndirect (slot 61) returns", 1);
             pass &= ok("v14 Close", ((reset_fn)l->vtable[9])(l) == 0);
             pass &= ok("v14 second Close fails", ((reset_fn)l->vtable[9])(l) != 0);
             /* A sync after Close must record nothing (the T2 negative control removes this guard). */
