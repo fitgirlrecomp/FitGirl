@@ -45,24 +45,25 @@ void start(void) {
     pass &= check("x2 AddRef (slot 0)", (long)((ref_fn)c->vtable[0])(c), 2);
     if (pass) pass &= check("x3 Release (slot 1) leaves one reference", (long)((ref_fn)c->vtable[1])(c), 1);
     {
-        /* x4: GetResourceLayout of 64x64 RGBA8, 2 mips: mip records at 0x38 + m * 0x70 (offset +8,
+        /* x4: GetResourceLayout of 64x64 RGBA8, 2 mips: plane 0 at 0x18, its mip records at
+         * 0x18 + 0x38 + m * 0x70 (offset +8,
          * slice bytes +0x10, row pitch +0x1c), checked against GetTexelElementOffsetBytes. */
-        static unsigned char layout[0x1b40];
+        static unsigned char layout[0x1c00];
         for (unsigned i = 0; i < sizeof layout; i++) layout[i] = 0xcd;
         res_desc l2 = {3, 0, 64, 64, 1, 2, 28, 1, 0, 0, 0};
         object* lc = 0;
         int ok = create(&l2, &lc) == 0 && lc != 0 &&
                  ((int (*)(object*, void*))lc->vtable[2])(lc, layout) == 0;
-        const unsigned long long off1 = ok ? *(unsigned long long*)(layout + 0x38 + 0x70 + 8) : 0;
-        const unsigned pitch0 = ok ? *(unsigned*)(layout + 0x38 + 0x1c) : 0;
-        const unsigned pitch1 = ok ? *(unsigned*)(layout + 0x38 + 0x70 + 0x1c) : 0;
-        const unsigned long long off0 = ok ? *(unsigned long long*)(layout + 0x38 + 8) : 1;
+        const unsigned long long off1 = ok ? *(unsigned long long*)(layout + 0x50 + 0x70 + 8) : 0;
+        const unsigned pitch0 = ok ? *(unsigned*)(layout + 0x50 + 0x1c) : 0;
+        const unsigned pitch1 = ok ? *(unsigned*)(layout + 0x50 + 0x70 + 0x1c) : 0;
+        const unsigned long long off0 = ok ? *(unsigned long long*)(layout + 0x50 + 8) : 1;
         ok = ok && off0 == 0 && pitch0 == 64 * 4 && pitch1 == 32 * 4 && off1 != 0 &&
-             *(unsigned long long*)(layout + 0x38 + 0x10) == 64 * 64 * 4 &&
+             *(unsigned long long*)(layout + 0x50 + 0x10) == 64 * 64 * 4 &&
              *(unsigned*)(layout + 0x10) == 2;
         /* The layout and the texel offsets describe the same memory: texel (5, 9) of mip 1. */
         ok = ok && ((texel_fn)lc->vtable[6])(lc, 0, 1, 5, 9, 0, 0, 0) == off1 + 9ull * pitch1 + 5 * 4;
-        ok = ok && layout[0x6c8] == 0xcd; /* nothing past the 0x6c8 bytes the title copies */
+        ok = ok && layout[0x1b40] == 0xcd; /* nothing past the title's 0x1b40-byte buffer */
         pass &= check("x4 GetResourceLayout (slot 2): mip offsets and pitches agree with the texel offsets", ok, 1);
         if (lc) ((ref_fn)lc->vtable[1])(lc);
     }
