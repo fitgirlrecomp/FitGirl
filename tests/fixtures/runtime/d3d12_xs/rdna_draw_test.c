@@ -740,7 +740,7 @@ void start(void) {
     pass &= check("ISA graphics pipeline (slot 57)", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa) == 0 && isa, 1);
     /* Final-pipeline state: one dword, then a D3D12_BLEND_DESC (render target 0 from dword 3):
      * blending off, all channels written. */
-    unsigned state[0x140 / 4] = {2};
+    unsigned state[83] = {2}; /* one state block: the console stride, 83 dwords (0x14c bytes) */
     state[12] = 0xf;
     pass &= check("final pipeline (slot 55)", isa && ((final_fn)SLOT(dev, 55))(dev, isa, 1, state, final_iid, (void**)&fin) == 0 && fin, 1);
     if (!fin) finish(0, 0);
@@ -1359,8 +1359,8 @@ void start(void) {
         /* Final-pipeline state blocks as the title writes them (boot s11): a tag, then a public
          * D3D12 description. Tag 0: D3D12_DEPTH_STENCIL_DESC; tag 1: D3D12_RASTERIZER_DESC. */
         object *ds_less = 0, *ds_stencil = 0, *rs[5] = {0};
-        unsigned blk[0x140 / 4];
-        for (unsigned k = 0; k < 0x140 / 4; ++k) blk[k] = 0;
+        unsigned blk[83 * 2];
+        for (unsigned k = 0; k < 83 * 2; ++k) blk[k] = 0;
         blk[0] = 0; blk[1] = 1; blk[2] = 1; blk[3] = 2; /* depth on, write all, LESS, no stencil */
         pass &= check("tag 0 pipeline", ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, blk, final_iid, (void**)&ds_less) == 0 && ds_less, 1);
         blk[4] = 1; blk[5] = 0xffff; /* stencil on */
@@ -1368,6 +1368,21 @@ void start(void) {
         DEPTH_CASE("tag 0 LESS passes against a far depth", ds_less, 0.5f, 1.0f, 0, drawn)
         DEPTH_CASE("tag 0 LESS fails against a near depth", ds_less, 0.5f, 0.25f, 0, blue)
         DEPTH_CASE("tag 0 with stencil: draw refused", ds_stencil, 0.5f, 1.0f, 0, blue)
+        /* Two blocks at the console stride (83 dwords, boot g8): depth (tag 0) then blend (tag 2,
+         * no blending, all channels). The second block is read, so this draws like ds_less; the
+         * blend block at dword 83 with an unsupported first word must refuse it. */
+        {
+            object *ds2 = 0, *ds2_bad = 0;
+            blk[4] = 0; blk[5] = 0;
+            blk[83] = 2; blk[84] = 0; blk[85] = 0; blk[86] = 0; blk[87] = 0; blk[88] = 2; blk[89] = 1; blk[90] = 1;
+            blk[91] = 2; blk[92] = 1; blk[93] = 1; blk[94] = 4; blk[95] = 0xf;
+            pass &= check("two-block pipeline (depth + blend)", ((final_fn)SLOT(dev, 55))(dev, isa_z, 2, blk, final_iid, (void**)&ds2) == 0 && ds2, 1);
+            blk[84] = 1; /* alpha to coverage: not supported */
+            pass &= check("two-block pipeline with an unsupported blend block", ((final_fn)SLOT(dev, 55))(dev, isa_z, 2, blk, final_iid, (void**)&ds2_bad) == 0 && ds2_bad, 1);
+            DEPTH_CASE("two blocks: LESS passes against a far depth", ds2, 0.5f, 1.0f, 0, drawn)
+            DEPTH_CASE("two blocks: LESS fails against a near depth", ds2, 0.5f, 0.25f, 0, blue)
+            DEPTH_CASE("two blocks: the second block is read (bad blend refuses)", ds2_bad, 0.5f, 1.0f, 0, blue)
+        }
 
         /* D32S8 and D16 (RAI-22). The title's depth buffers are R32G8X24_TYPELESS (19) resources
          * with D32_FLOAT_S8X24_UINT (20) DSVs, some read-only, and R16_TYPELESS (53) 2D arrays with
@@ -1459,7 +1474,7 @@ void start(void) {
         };
         z.dsv = 0;
         for (unsigned i = 0; i < 5; ++i) {
-            for (unsigned k = 0; k < 0x140 / 4; ++k) blk[k] = 0;
+            for (unsigned k = 0; k < 83 * 2; ++k) blk[k] = 0;
             blk[0] = 1; blk[1] = 3; blk[2] = rc[i].cull; blk[3] = rc[i].ccw; blk[7] = 1;
             pass &= check("tag 1 pipeline", ((final_fn)SLOT(dev, 55))(dev, isa_z, 1, blk, final_iid, (void**)&rs[i]) == 0 && rs[i], 1);
             z.topology = rc[i].topology;
@@ -1769,7 +1784,7 @@ void start(void) {
     };
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         const struct blend_case* c = &cases[i];
-        unsigned bs[0x140 / 4] = {2};
+        unsigned bs[83] = {2};
         bs[3] = c->enable; bs[5] = c->s; bs[6] = c->d; bs[7] = c->op; bs[8] = c->sa; bs[9] = c->da;
         bs[10] = c->opa; bs[11] = 4; bs[12] = c->mask;
         object *bp = 0;
@@ -1803,7 +1818,7 @@ void start(void) {
         if (bp) ((refcount_fn)SLOT(bp, 2))(bp);
     }
     {
-        unsigned bs[0x140 / 4] = {2};
+        unsigned bs[83] = {2};
         bs[3] = 1; bs[5] = 16 /* dual source */; bs[6] = 1; bs[7] = 1; bs[8] = 2; bs[9] = 1; bs[10] = 1; bs[12] = 0xf;
         object* bp = 0;
         ((final_fn)SLOT(dev, 55))(dev, isa, 1, bs, final_iid, (void**)&bp);

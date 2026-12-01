@@ -1008,7 +1008,13 @@ HRESULT create_isa_pipeline(const void* desc_in, const void* riid, void** out, v
 // and riid is a console interface {765a30f3-f624-4c6f-a828-ace948622445}. The object records
 // all of it and keeps its base pipeline alive. It is NOT executable: no VkPipeline is built.
 constexpr rt::Guid kFinalPipelineIid = rt::guid("765a30f3-f624-4c6f-a828-ace948622445");
-constexpr uint32_t kFinalStateBytes = 0x140;
+// The state is `count` blocks at a fixed stride of 83 dwords (0x14c bytes): a tag dword and a
+// union as large as its largest member, D3D12_BLEND_DESC (2 + 8 * 10 dwords). Boot g8: the
+// title's two-block pipelines put a depth-stencil block (tag 0) at dword 0 and a blend block
+// (tag 2) at dword 0x53; the rest of block 0 after its 14 used dwords is stale stack. Up to four
+// blocks are kept (one per known tag).
+constexpr uint32_t kFinalStateBlockDwords = 83, kFinalStateBlocks = 4;
+constexpr uint32_t kFinalStateBytes = kFinalStateBlockDwords * 4 * kFinalStateBlocks;
 struct FinalPipeline {
     Object header;
     uint32_t refs;
@@ -1062,7 +1068,8 @@ HRESULT create_final_pipeline(const void* base, uint64_t count, const void* stat
     p->count = static_cast<uint32_t>(count);
     p->base = const_cast<IsaPipeline*>(b);
     isa_pipeline_add_ref(p->base);
-    __builtin_memcpy(p->state, state, kFinalStateBytes);
+    // Only the title's `count` blocks are read (the rest of the copy stays zero).
+    __builtin_memcpy(p->state, state, kFinalStateBlockDwords * 4 * (count < kFinalStateBlocks ? count : kFinalStateBlocks));
     // With D3D12XS_SHADER_DUMP: the state block (layout a hypothesis) once per distinct content,
     // and a manifest line pairing it with the base pipeline's stages, for offline study.
     {
@@ -1085,6 +1092,7 @@ HRESULT create_final_pipeline(const void* base, uint64_t count, const void* stat
         Line()
             .str("d3d12_xs.dll: final graphics pipeline #")
             .dec(n)
+            .kv("pso", reinterpret_cast<uint64_t>(p))
             .kv("base", reinterpret_cast<uint64_t>(base))
             .kv("count", count)
             .kv("caller", reinterpret_cast<uint64_t>(caller))
@@ -1202,11 +1210,8 @@ bool blend_from_d3d12(const uint32_t* d, BlendState* out) {
     return true;
 }
 
-const char* pipeline_state_from_block(const uint32_t* w, PipelineState* out) {
-    PipelineState s{};
-    s.blend.write_mask = 0xf; // D3D12 defaults for what the block does not describe: no blending,
-    s.cull_mode = 0;          // all channels written (culling: none, as before the rasterizer
-    s.front_face = 0;         // state was read)
+namespace {
+const char* pipeline_state_apply(const uint32_t* w, PipelineState& s) {
     switch (w[0]) {
     case 2: // D3D12_BLEND_DESC
         if (!blend_from_d3d12(w + 1, &s.blend))
@@ -1241,8 +1246,26 @@ const char* pipeline_state_from_block(const uint32_t* w, PipelineState* out) {
     default:
         return "unknown pipeline state block tag";
     }
+    return nullptr;
+}
+} // namespace
+
+const char* pipeline_state_from_blocks(const uint32_t* w, uint32_t count, PipelineState* out) {
+    PipelineState s{};
+    s.blend.write_mask = 0xf; // D3D12 defaults for what no block describes: no blending, all
+    s.cull_mode = 0;          // channels written (culling: none, as before the rasterizer state
+    s.front_face = 0;         // was read), no depth test
+    if (count == 0 || count > kFinalStateBlocks)
+        return "pipeline state block count out of range";
+    for (uint32_t k = 0; k < count; ++k)
+        if (const char* why = pipeline_state_apply(w + k * kFinalStateBlockDwords, s))
+            return why;
     *out = s;
     return nullptr;
+}
+
+const char* pipeline_state_from_block(const uint32_t* w, PipelineState* out) {
+    return pipeline_state_from_blocks(w, 1, out);
 }
 
 // The 0x41 records of a graphics stage's metadata blob ("isa-meta", the blob after the stage's
@@ -1340,7 +1363,7 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     if (any->header.vtable == g_vt_final_pipeline) {
         PipelineState ps{};
         const auto* w = reinterpret_cast<const uint32_t*>(any->state);
-        out->state_refusal = pipeline_state_from_block(w, &ps);
+        out->state_refusal = pipeline_state_from_blocks(w, any->count, &ps);
         out->blend_ok = out->state_refusal == nullptr;
         out->blend = ps.blend;
         out->cull_mode = ps.cull_mode;

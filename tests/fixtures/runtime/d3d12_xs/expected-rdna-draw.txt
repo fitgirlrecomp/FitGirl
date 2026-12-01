@@ -132,6 +132,11 @@ tag 0 pipeline with stencil observed=1 expected=1 ok
 tag 0 LESS passes against a far depth observed=1 expected=1 ok
 tag 0 LESS fails against a near depth observed=1 expected=1 ok
 tag 0 with stencil: draw refused observed=1 expected=1 ok
+two-block pipeline (depth + blend) observed=1 expected=1 ok
+two-block pipeline with an unsupported blend block observed=1 expected=1 ok
+two blocks: LESS passes against a far depth observed=1 expected=1 ok
+two blocks: LESS fails against a near depth observed=1 expected=1 ok
+two blocks: the second block is read (bad blend refuses) observed=1 expected=1 ok
 D32S8 texture (R32G8X24_TYPELESS) observed=1 expected=1 ok
 D16 2D array (R16_TYPELESS, 2 slices) observed=1 expected=1 ok
 D32S8 and D16 DSVs observed=1 expected=1 ok

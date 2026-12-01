@@ -106,6 +106,8 @@ struct PipelineState {
     uint32_t cull_mode, front_face; // Vulkan values
 };
 const char* pipeline_state_from_block(const uint32_t* block, PipelineState* out);
+// `count` blocks at the console's fixed stride (83 dwords), merged by tag (pipeline.cpp).
+const char* pipeline_state_from_blocks(const uint32_t* blocks, uint32_t count, PipelineState* out);
 bool set_pipeline_depth(void* final_pipeline, const DepthState& depth);
 // xsh_rdna_node / xsh_rdna_texture (ABI 7).
 struct ExprNode {
