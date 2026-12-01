@@ -1096,6 +1096,19 @@ void list_dispatch_mesh(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     stats::note_refusal("mesh dispatch (console slot 129): no mesh-shader path");
 }
 
+// Console slot 101 (id, enable): a list state toggle around batches of clears. The title's clear
+// routine (exe+0x1450a5e80 region, boot m1d at 341 s) counts the clears it will issue (render
+// targets + depth) and, when there are 3 or more, calls slot 101(2, 1), then its
+// ClearRenderTargetView (slot 52) and ClearDepthStencilView (slot 51) calls, then slot 101(2, 0)
+// (exe+0x1450a6651, exe+0x1450a666a). The clears are recorded by their own slots; what the toggle
+// changes on the console is unknown (a clear or performance hint: HYPOTHESIS), so it is logged
+// and ignored. The stub it replaces ended the boot (exit 86).
+void list_toggle_101(CommandList* l, uint32_t id, uint32_t enable) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 101, "state toggle around clears (ignored)", &calls, __builtin_return_address(0), id,
+             enable);
+}
+
 // Console slot 85: CopyTextureRegion(dst, x, y, z, src, src_box, flags), HYPOTHESIS from the call
 // shape (boot m1c, 361.4 s, right after the first mesh dispatches): exe+0x1404f49b7 passes two
 // D3D12_TEXTURE_COPY_LOCATIONs built by exe+0x14555e9e0 (resource +0, type +8: 0 subresource
@@ -1196,6 +1209,7 @@ void list_setup() {
     g_vt_list[45] = reinterpret_cast<void*>(&list_set_compute_root_uav);
     g_vt_list[80] = reinterpret_cast<void*>(&list_dispatch_x);
     g_vt_list[85] = reinterpret_cast<void*>(&list_copy_texture_region_x);
+    g_vt_list[101] = reinterpret_cast<void*>(&list_toggle_101);
     g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);

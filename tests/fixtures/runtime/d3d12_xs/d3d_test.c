@@ -23,6 +23,7 @@ typedef int (*list_create_fn)(object*, const void*, object*, void*, const void*,
 typedef void (*sync_fn)(object*, unsigned long long, unsigned long long, unsigned long long, unsigned long long);
 typedef unsigned (*type_fn)(object*);
 typedef void (*mesh_fn)(object*, unsigned, unsigned, unsigned);
+typedef void (*toggle_fn)(object*, unsigned, unsigned);
 typedef void (*ctr_fn)(object*, const void*, unsigned, unsigned, unsigned, const void*, const void*, unsigned);
 typedef struct { unsigned dim; unsigned long long align, width; unsigned height; unsigned short depth, mips;
                  unsigned format, count, quality, layout, flags; } res_desc;
@@ -131,6 +132,10 @@ void start(void) {
                 ((ctr_fn)l->vtable[85])(l, dst_loc, 0, 0, 0, src_loc, 0, 0);
                 pass &= ok("v14 CopyTextureRegion (slot 85) returns", 1);
             }
+            /* Slot 101 (2, 1) / (2, 0), the title's toggle around batches of 3+ clears: ignored. */
+            ((toggle_fn)l->vtable[101])(l, 2, 1);
+            ((toggle_fn)l->vtable[101])(l, 2, 0);
+            pass &= ok("v14 clear-batch toggle (slot 101) returns", 1);
             pass &= ok("v14 Close", ((reset_fn)l->vtable[9])(l) == 0);
             pass &= ok("v14 second Close fails", ((reset_fn)l->vtable[9])(l) != 0);
             /* A sync after Close must record nothing (the T2 negative control removes this guard). */
