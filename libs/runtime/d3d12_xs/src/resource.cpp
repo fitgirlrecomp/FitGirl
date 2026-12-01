@@ -890,6 +890,7 @@ VkFormat vk_format_of(uint32_t dxgi) {
     case 40: return VK_FORMAT_D32_SFLOAT;
     case 53:                                    // R16_TYPELESS
     case 55: return VK_FORMAT_D16_UNORM;
+    case 34: return VK_FORMAT_R16G16_SFLOAT; // a 512x512 RT + UAV the title clears (boot a3)
     case 41: return VK_FORMAT_R32_SFLOAT;
     case 54: return VK_FORMAT_R16_SFLOAT;
     case 61: return VK_FORMAT_R8_UNORM;

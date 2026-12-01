@@ -61,6 +61,7 @@ TEST_CASE("RDNA draws: RGBA8 render targets are drawn in the view's format, UNOR
 
 TEST_CASE("RDNA draws: A8_UNORM targets are drawn as A8 and sampled through their R8 T#") {
     CHECK(rt::color_target_format(rt::kVkA8Unorm));
+    CHECK(rt::color_target_format(83)); // R16G16_SFLOAT (boot a3)
     // The console's T# of an A8 resource: 8-bit format, dst_sel 0,0,0,R (ZERO ZERO ZERO R).
     uint32_t sw[4] = {1, 1, 1, 3};
     CHECK(rt::render_target_sampled_view(rt::kVkA8Unorm, rt::kVkR8Unorm, sw) == rt::kVkA8Unorm);
