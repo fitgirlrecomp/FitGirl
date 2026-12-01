@@ -1,6 +1,8 @@
 // RDNA2 resource descriptors seen from the Vulkan side (resource.hpp).
 #include "resource.hpp"
 
+#include "interp.hpp"
+
 #include <set>
 
 #include <map>
@@ -242,6 +244,83 @@ private:
     std::map<std::array<uint32_t, 6>, int32_t> index_;
 };
 
+// A scalar ALU instruction whose sources are all known constants, evaluated by the CPU
+// interpreter (the translator's execution oracle, so the semantics are those the GPU tests
+// check): the destination dwords' values, the second one only when the instruction writes it.
+// The title builds static S#s this way (s_bfm_b64 s[20:21], 2, 54; s_brev_b32). Not folded:
+// instructions that read SCC, EXEC, M0, the PC or their own destination, and any whose SGPR
+// sources (both dwords of a 64-bit one) are not constant nodes.
+struct Folded {
+    uint32_t value[2] = {};
+    bool wide = false;
+};
+std::optional<Folded> fold(const Inst& in, const State& s, const Nodes& nodes) {
+    const std::string_view n = in.name ? in.name : "";
+    if ((in.format != Format::sop1 && in.format != Format::sop2) || in.dst >= kSgprs)
+        return std::nullopt;
+    for (std::string_view impure : {"exec", "s_getpc", "s_setpc", "s_swappc", "s_rfe", "s_movrel",
+                                    "s_cselect", "s_addc", "s_subb", "s_cmov", "s_bitset",
+                                    "s_cbranch", "s_cmp", "s_bitcmp"})
+        if (n.find(impure) != std::string_view::npos)
+            return std::nullopt;
+    auto constant_node = [&](int32_t node) {
+        return node >= 0 && nodes.list[static_cast<size_t>(node)].op == ExprNode::constant;
+    };
+    const bool wide_source = n.find("64") != std::string_view::npos;
+    Wave w[2];
+    const unsigned sources = in.format == Format::sop2 ? 2 : 1;
+    for (unsigned k = 0; k < sources; ++k) {
+        const uint16_t code = in.src[k];
+        if (code >= kSgprs) {
+            if (!inline_constant(in, code))
+                return std::nullopt; // VCC, M0, EXEC, SCC, float constants: not folded
+            continue;
+        }
+        for (unsigned d = 0; d < (wide_source ? 2u : 1u); ++d) {
+            if (code + d >= kSgprs || !constant_node(s[code + d]))
+                return std::nullopt;
+            for (Wave& x : w)
+                x.s[code + d] = nodes.list[static_cast<size_t>(s[code + d])].imm;
+        }
+    }
+    // Two runs that differ in everything the sources do not set (other SGPRs, SCC, the dword
+    // after the destination): equal results do not depend on them, and the second destination
+    // dword is written only if it no longer holds its run's own filler.
+    static const std::vector<Inst> end = [] {
+        const uint32_t word = 0xbf810000u; // s_endpgm
+        return decode(std::span<const uint32_t>(&word, 1)).value_or(std::vector<Inst>{});
+    }();
+    if (end.size() != 1)
+        return std::nullopt;
+    std::vector<Inst> program{in, end[0]};
+    program[0].offset = 0;
+    program[1].offset = in.dwords * 4u;
+    constexpr uint32_t kFill[2] = {0x5a5a5a5au, 0xa5a5a5a5u}, kNext[2] = {0x13579bdfu, 0x2468ace0u};
+    const unsigned next = in.dst + 1u;
+    for (unsigned r = 0; r < 2; ++r) {
+        for (unsigned code = 0; code < kSgprs; ++code)
+            if (!constant_node(s[code]))
+                w[r].s[code] = kFill[r];
+        w[r].scc = r == 1;
+        if (next < kSgprs)
+            w[r].s[next] = kNext[r];
+        if (!run(program, w[r], Memory{}, 4))
+            return std::nullopt;
+    }
+    Folded f;
+    f.value[0] = w[0].s[in.dst];
+    if (w[1].s[in.dst] != f.value[0])
+        return std::nullopt;
+    if (next < kSgprs) {
+        const bool written[2] = {w[0].s[next] != kNext[0], w[1].s[next] != kNext[1]};
+        if (written[0] != written[1] || (written[0] && w[0].s[next] != w[1].s[next]))
+            return std::nullopt;
+        f.wide = written[0];
+        f.value[1] = w[0].s[next];
+    }
+    return f;
+}
+
 // The effect of one instruction on the SGPR expressions.
 void step(const Inst& in, State& s, Nodes& nodes) {
     const std::string_view n = in.name ? in.name : "";
@@ -319,6 +398,45 @@ void step(const Inst& in, State& s, Nodes& nodes) {
             write(in.dst, a >= 0 && b >= 0 ? nodes.make(it->second, a, b) : -1);
             return;
         }
+        // Composed from the ops above (the title indexes descriptor tables with
+        // s_pack_ll_b32_b16 of a user SGPR): RDNA2 ISA guide, SOP2 opcodes.
+        const int32_t a = read(in.src[0]), b = read(in.src[1]);
+        auto op = [&](uint32_t o, int32_t x, int32_t y) {
+            return x >= 0 && y >= 0 ? nodes.make(o, x, y) : -1;
+        };
+        auto c = [&](uint32_t v) { return nodes.constant(v); };
+        int32_t r = -2; // -2: not one of these
+        if (n == "s_pack_ll_b32_b16") // D = {S1[15:0], S0[15:0]}
+            r = op(ExprNode::or_, op(ExprNode::and_, a, c(0xffffu)), op(ExprNode::shl, b, c(16)));
+        else if (n == "s_pack_lh_b32_b16") // D = {S1[31:16], S0[15:0]}
+            r = op(ExprNode::or_, op(ExprNode::and_, a, c(0xffffu)),
+                   op(ExprNode::and_, b, c(0xffff0000u)));
+        else if (n == "s_pack_hh_b32_b16") // D = {S1[31:16], S0[31:16]}
+            r = op(ExprNode::or_, op(ExprNode::lshr, a, c(16)),
+                   op(ExprNode::and_, b, c(0xffff0000u)));
+        else if (n == "s_andn2_b32")
+            r = op(ExprNode::and_, a, op(ExprNode::xor_, b, c(~0u)));
+        else if (n == "s_orn2_b32")
+            r = op(ExprNode::or_, a, op(ExprNode::xor_, b, c(~0u)));
+        else if (n == "s_lshl1_add_u32" || n == "s_lshl2_add_u32" || n == "s_lshl3_add_u32" ||
+                 n == "s_lshl4_add_u32") // D = (S0 << N) + S1
+            r = op(ExprNode::add, op(ExprNode::shl, a, c(static_cast<uint32_t>(n[6] - '0'))), b);
+        if (r != -2) {
+            write(in.dst, r);
+            return;
+        }
+    }
+    if (in.format == Format::sop1 && n == "s_not_b32") {
+        const int32_t a = read(in.src[0]);
+        write(in.dst, a >= 0 ? nodes.make(ExprNode::xor_, a, nodes.constant(~0u)) : -1);
+        return;
+    }
+    if (auto f = fold(in, s, nodes)) {
+        kill(in.dst, n.find("64") != std::string_view::npos || f->wide ? 2 : 1);
+        write(in.dst, nodes.constant(f->value[0]));
+        if (f->wide)
+            write(in.dst + 1u, nodes.constant(f->value[1]));
+        return;
     }
     // Any other SGPR write invalidates its destination (conservatively two SGPRs for 64-bit
     // results and lane masks; s_movrel* writes an M0-relative SGPR: everything).
