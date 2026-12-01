@@ -601,6 +601,28 @@ add_test(NAME wine_xcrdapi_physical_pages
 add_test(NAME wine_xcrdapi_physical_pages_control_plain
          COMMAND "${_run_wine}" "${_wine_prefix}" 1 - "${_ds_out}/pages-control/ds_pages-control.exe")
 list(APPEND _ds_tests wine_xcrdapi_physical_pages wine_xcrdapi_physical_pages_control_plain)
+# Block codec (BCPack) modes, options bits 1..4 (RAI-16): refused while no decoder is linked; the
+# DLL's test-only identity codec (XCRDAPI_TEST_BLOCK_CODEC=identity) checks the decode path.
+add_custom_command(
+    OUTPUT "${_ds_out}/block/ds_block.exe"
+    BYPRODUCTS "${_ds_out}/block/XCRDAPI.dll" "${_ds_out}/block/xmem.dll"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ds_out}/block"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_ds_dll}" "${_ds_out}/block/XCRDAPI.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${_xm_dll}/xmem.dll" "${_ds_out}/block/xmem.dll"
+    COMMAND ${_rt_cc} -o "${_ds_out}/block/ds_block.exe" "${_ds_src}/block_codec_test.c"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib" -Wl,/entry:start -Wl,/subsystem:console
+    DEPENDS "${_ds_src}/block_codec_test.c" "${_rt_src}/tls/common.h" "${_ds_dll}" "${_xm_dll}/xmem.dll"
+            "${_xm_dll}/xmem.lib" "${_rt_out}/kernel32.lib"
+    COMMENT "Runtime fixture xcrdapi/ds_block.exe"
+    VERBATIM)
+list(APPEND _ds_outputs "${_ds_out}/block/ds_block.exe")
+add_test(NAME wine_xcrdapi_block_codec_refused
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-block-codec-refused.txt"
+                 "${_ds_out}/block/ds_block.exe")
+add_test(NAME wine_xcrdapi_block_codec_identity
+         COMMAND "${_run_wine}" "${_wine_prefix}" 0 "${_ds_src}/expected-block-codec-identity.txt"
+                 "${_ds_out}/block/ds_block.exe")
+list(APPEND _ds_tests wine_xcrdapi_block_codec_refused wine_xcrdapi_block_codec_identity)
 add_custom_target(xcrdapi_fixtures ALL DEPENDS ${_ds_outputs})
 add_dependencies(xcrdapi_fixtures xcrdapi_dll xmem_dll)
 add_test(NAME wine_xcrdapi_factory
@@ -616,6 +638,8 @@ if(HARNESS_PE_WINE)
     set_tests_properties(${_ds_tests} PROPERTIES
                          ENVIRONMENT "HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 endif()
+set_tests_properties(wine_xcrdapi_block_codec_identity PROPERTIES
+                     ENVIRONMENT "XCRDAPI_TEST_BLOCK_CODEC=identity;HARNESS_PE_WINE=${HARNESS_PE_WINE}")
 
 # --- Our d3d12_xs.dll (libs/runtime/d3d12_xs), through Wine's Vulkan to the host GPU -------
 set(_d3_out "${_rt_out}/d3d12_xs")

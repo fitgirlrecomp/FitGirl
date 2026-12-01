@@ -99,7 +99,8 @@ HRESULT deliver(const Request& r, const void* data, size_t n) {
                : kInvalidAddress;
 }
 
-HRESULT inflate(const Request& r, const void* source) {
+// zlib stream `src` (exactly n bytes) to exactly out_n bytes at `out`.
+HRESULT inflate_exact(const void* src, uint32_t n, void* out, uint32_t out_n) {
     auto decode = codec();
     static constinit uint32_t logged = 0;
     if (__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED) == 0)
@@ -107,43 +108,120 @@ HRESULT inflate(const Request& r, const void* source) {
             .str("XCRDAPI.dll: zlib decoder: ")
             .str(decode ? "zlib1.dll uncompress2" : "built-in (inflate.hpp)")
             .emit();
+    unsigned long consumed = n, produced = out_n;
+    int rc = 0;
+    if (decode) {
+        rc = decode(out, &produced, src, &consumed);
+    } else {
+        const auto z = zinflate::zlib_decompress(static_cast<const uint8_t*>(src), n, static_cast<uint8_t*>(out), out_n);
+        rc = z.status == zinflate::Status::ok ? 0 : -3 /* Z_DATA_ERROR */;
+        produced = static_cast<unsigned long>(z.produced);
+        consumed = static_cast<unsigned long>(z.consumed);
+    }
+    return rc == 0 && consumed == n && produced == out_n ? kOk : rc == -4 /* Z_MEM_ERROR */ ? kOutOfMemory : kInvalidData;
+}
+
+HRESULT inflate(const Request& r, const void* source) {
     // Separate output also supports overlapping source and destination and avoids publishing
     // partial bytes on a corrupt trailer or declared size mismatch.
     void* output = HeapAlloc(GetProcessHeap(), 0, r.destination_size);
     if (!output)
         return kOutOfMemory;
-    unsigned long consumed = r.source_size, produced = r.destination_size;
-    int rc = 0;
-    if (decode) {
-        rc = decode(output, &produced, source, &consumed);
-    } else {
-        const auto z = zinflate::zlib_decompress(static_cast<const uint8_t*>(source), r.source_size,
-                                                 static_cast<uint8_t*>(output), r.destination_size);
-        rc = z.status == zinflate::Status::ok ? 0 : -3 /* Z_DATA_ERROR */;
-        produced = static_cast<unsigned long>(z.produced);
-        consumed = static_cast<unsigned long>(z.consumed);
-    }
-    const bool valid = rc == 0 && consumed == r.source_size && produced == r.destination_size;
-    const HRESULT hr = valid ? deliver(r, output, produced) : rc == -4 /* Z_MEM_ERROR */ ? kOutOfMemory : kInvalidData;
+    HRESULT hr = inflate_exact(source, r.source_size, output, r.destination_size);
+    if (hr == kOk)
+        hr = deliver(r, output, r.destination_size);
     HeapFree(GetProcessHeap(), 0, output);
+    return hr;
+}
+
+// Reads a file request's source into a heap buffer and runs use(input). At most kStagingSlots
+// file stagings at once across queues (bounds the compressed input allocated at a time to
+// kStagingSlots * g_staging_bytes). One at a time made the queue's pool run serially (boot
+// s16-drain: 2.3 s queue waits).
+template <class Use>
+HRESULT staged(const Request& r, Use use) {
+    constexpr unsigned kStagingSlots = 4;
+    static constinit void* staging_lock = nullptr;
+    static constinit void* staging_free = nullptr;
+    static constinit unsigned staging_used = 0;
+    AcquireSRWLockExclusive(&staging_lock);
+    while (staging_used >= kStagingSlots)
+        SleepConditionVariableSRW(&staging_free, &staging_lock, 0xffffffffu, 0);
+    ++staging_used;
+    ReleaseSRWLockExclusive(&staging_lock);
+    HRESULT hr = kOutOfMemory;
+    if (r.source_size <= g_staging_bytes) {
+        if (auto* input = HeapAlloc(GetProcessHeap(), 0, r.source_size)) {
+            hr = read_file(r, input);
+            if (hr == kOk)
+                hr = use(input);
+            HeapFree(GetProcessHeap(), 0, input);
+        }
+    }
+    AcquireSRWLockExclusive(&staging_lock);
+    --staging_used;
+    WakeAllConditionVariable(&staging_free);
+    ReleaseSRWLockExclusive(&staging_lock);
+    return hr;
+}
+
+// A block-codec request (BCPack mode `mode`): optional zlib to intermediate_size bytes first,
+// then the block codec to destination_size bytes, then delivery.
+HRESULT decode_block(const Request& r, unsigned mode, const void* input) {
+    void* stage = nullptr;
+    const void* coded = input;
+    uint32_t coded_size = r.source_size;
+    HRESULT hr = kOk;
+    if (r.options & kZlib) {
+        stage = HeapAlloc(GetProcessHeap(), 0, r.intermediate_size);
+        hr = stage ? inflate_exact(input, r.source_size, stage, r.intermediate_size) : kOutOfMemory;
+        coded = stage;
+        coded_size = r.intermediate_size;
+    }
+    void* output = hr == kOk ? HeapAlloc(GetProcessHeap(), 0, r.destination_size) : nullptr;
+    if (hr == kOk && output == nullptr)
+        hr = kOutOfMemory;
+    if (hr == kOk)
+        hr = block_decode(mode, coded, coded_size, output, r.destination_size);
+    if (hr == kOk)
+        hr = deliver(r, output, r.destination_size);
+    if (output)
+        HeapFree(GetProcessHeap(), 0, output);
+    if (stage)
+        HeapFree(GetProcessHeap(), 0, stage);
     return hr;
 }
 } // namespace
 
 HRESULT execute(const Request& r, bool memory_queue) {
-    if (r.options & ~(kMemory | kDestinationPages | 1)) {
+    // Options (public Xbox DSTORAGE_REQUEST_OPTIONS, Helios RAI-16): bit 0 zlib, bits 1..4 block
+    // codec mode (BCPack), bits 5..20 swizzle mode (not supported), bit 21 physical pages, bit 22
+    // memory source.
+    if (r.options & ~(kMemory | kDestinationPages | kZlib | kBlockCodecMask)) {
         rt::Line()
             .str("XCRDAPI.dll: request options not supported")
             .kv("options", r.options)
             .emit();
         return kUnsupported;
     }
-    if (!r.source || !r.destination || bool(r.options & kMemory) != memory_queue ||
-        r.intermediate_size || !r.source_size)
+    const unsigned mode = static_cast<unsigned>((r.options & kBlockCodecMask) >> 1);
+    // An intermediate size only for zlib in front of a block codec.
+    const bool intermediate_ok = r.intermediate_size == 0 || (mode != 0 && (r.options & kZlib));
+    if (!r.source || !r.destination || bool(r.options & kMemory) != memory_queue || !intermediate_ok ||
+        !r.source_size || (mode != 0 && (r.options & kZlib) && r.intermediate_size == 0))
         return kInvalidArg;
-    if (r.source_size > kMaxTransfer || r.destination_size > kMaxTransfer)
+    if (r.source_size > kMaxTransfer || r.destination_size > kMaxTransfer || r.intermediate_size > kMaxTransfer)
         return kUnsupported;
-    if (!(r.options & 1)) {
+    if (mode != 0) {
+        if (!block_decode_supported(mode, r.source_size, r.destination_size))
+            return kUnsupported;
+        if (!memory_queue && (r.options & kZlib) && (r.offset & 15))
+            return kInvalidArg;
+        if (memory_queue)
+            return decode_block(r, mode, r.source);
+        return staged(r, [&](const void* input) { return decode_block(r, mode, input); });
+    }
+    if (!(r.options & kZlib)) {
         if (r.source_size != r.destination_size)
             return kInvalidArg;
         if (memory_queue)
@@ -164,32 +242,6 @@ HRESULT execute(const Request& r, bool memory_queue) {
         return kInvalidArg;
     if (memory_queue)
         return inflate(r, r.source);
-
-    // At most kStagingSlots file stagings at once across queues (bounds the compressed input
-    // allocated at a time to kStagingSlots * g_staging_bytes). One at a time made the queue's
-    // pool run serially (boot s16-drain: 2.3 s queue waits).
-    constexpr unsigned kStagingSlots = 4;
-    static constinit void* staging_lock = nullptr;
-    static constinit void* staging_free = nullptr;
-    static constinit unsigned staging_used = 0;
-    AcquireSRWLockExclusive(&staging_lock);
-    while (staging_used >= kStagingSlots)
-        SleepConditionVariableSRW(&staging_free, &staging_lock, 0xffffffffu, 0);
-    ++staging_used;
-    ReleaseSRWLockExclusive(&staging_lock);
-    HRESULT hr = kOutOfMemory;
-    if (r.source_size <= g_staging_bytes) {
-        if (auto* input = HeapAlloc(GetProcessHeap(), 0, r.source_size)) {
-            hr = read_file(r, input);
-            if (hr == kOk)
-                hr = inflate(r, input);
-            HeapFree(GetProcessHeap(), 0, input);
-        }
-    }
-    AcquireSRWLockExclusive(&staging_lock);
-    --staging_used;
-    WakeAllConditionVariable(&staging_free);
-    ReleaseSRWLockExclusive(&staging_lock);
-    return hr;
+    return staged(r, [&](const void* input) { return inflate(r, input); });
 }
 } // namespace ds
