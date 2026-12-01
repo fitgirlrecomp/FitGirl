@@ -117,6 +117,7 @@ struct Xshader {
     uint32_t (*evaluate)(const ExprNode*, uint32_t, const int32_t*, uint32_t, const uint32_t*,
                          uint32_t, ReadDwordFn, void*, uint32_t*);
     uint32_t (*describe_texture)(const uint32_t*, TextureView*, char*, size_t);
+    uint32_t (*describe_texture_sized)(const uint32_t*, TextureView*, size_t, char*, size_t); // ABI 13
     uint32_t (*describe_sampler)(const uint32_t*, SamplerState*, char*, size_t);
     XshRdnaResult* (*translate_rdna)(const void*, uint64_t, const XshRdnaOptions*);
     void (*release_rdna)(XshRdnaResult*);
@@ -151,6 +152,8 @@ const Xshader* xshader() {
                 reinterpret_cast<decltype(api.evaluate)>(GetProcAddress(dll, "xsh_rdna_evaluate"));
             api.describe_texture = reinterpret_cast<decltype(api.describe_texture)>(
                 GetProcAddress(dll, "xsh_describe_texture"));
+            api.describe_texture_sized = reinterpret_cast<decltype(api.describe_texture_sized)>(
+                GetProcAddress(dll, "xsh_describe_texture_sized"));
             api.describe_sampler = reinterpret_cast<decltype(api.describe_sampler)>(
                 GetProcAddress(dll, "xsh_describe_sampler"));
             api.translate_rdna = reinterpret_cast<XshRdnaResult* (*)(
@@ -588,6 +591,7 @@ struct RdnaStage {
     uint32_t user_sgpr_reads, flat_copies;
     uint32_t texture_count;
     TextureRef textures[kMaxTextures];
+    uint32_t texture_dims[kMaxTextures]; // MIMG dim per pair: 1 2D, 2 3D, 5 2D array
     ExprNode* nodes; // HeapAlloc'd
     uint32_t node_count;
 };
@@ -716,7 +720,12 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
             return false;
         }
     } else {
-        o.size = kXshRdnaOptionsSize12;
+        // ABI 13 (when available): texture pairs carry their MIMG dim, so a stage sampling a 3D
+        // texture translates (PS a2f907d8, the title's grading pass) and the draw path is told
+        // the dim (FinalStages::ps_texture_dims). ABI 12: 3D pairs refuse the stage, as before.
+        o.size = x->abi_version() >= 13 ? sizeof o : kXshRdnaOptionsSize12;
+        o.tg_size_sgpr = -1;
+        o.lds_bytes = 0;
         o.stage = k == 0 ? 3 : 2; // fragment, vertex
         o.wave_size = 64;
         o.bary_i = 0; // pixel shaders: center barycentrics I, J in v0, v1
@@ -767,12 +776,13 @@ bool rdna_translate_stage(IsaPipeline* p, uint32_t k, char* message, uint32_t me
         } else if (r->texture_count != 0) {
             if (o.size == kXshRdnaOptionsSize12) {
                 __builtin_memcpy(s.textures, r->textures, r->texture_count * sizeof(TextureRef));
+                for (uint32_t i = 0; i < r->texture_count; ++i)
+                    s.texture_dims[i] = s.textures[i].arrayed != 0 ? 5 : 1;
             } else {
                 const auto* t13 = reinterpret_cast<const XshRdnaTexture13*>(r->textures);
                 for (uint32_t i = 0; i < r->texture_count; ++i) {
                     s.textures[i] = t13[i].ref;
-                    if (t13[i].dim == 2)
-                        s.texture_count = kMaxTextures + 1; // a 3D pair: refused at dispatch
+                    s.texture_dims[i] = t13[i].dim;
                 }
             }
             s.nodes = static_cast<ExprNode*>(
@@ -1139,6 +1149,12 @@ bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, 
     return x != nullptr && x->describe_texture != nullptr &&
            x->describe_texture(t_sharp, out, message, bytes) == 0;
 }
+bool describe_texture_view(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes) {
+    static_assert(sizeof(TextureView) == 64); // xsh_texture_view, ABI 13 (tests/contract/xsh_abi)
+    const Xshader* x = xshader();
+    return x != nullptr && x->describe_texture_sized != nullptr && x->abi_version() >= 13 &&
+           x->describe_texture_sized(t_sharp, out, sizeof *out, message, bytes) == 0;
+}
 bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes) {
     const Xshader* x = xshader();
     return x != nullptr && x->describe_sampler != nullptr &&
@@ -1257,6 +1273,7 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->ps_bytes = b->stage[0].word_count * 4;
     out->ps_textures = b->stage[0].texture_count;
     out->ps_texture_refs = b->stage[0].textures;
+    out->ps_texture_dims = b->stage[0].texture_dims;
     out->ps_nodes = b->stage[0].nodes;
     out->ps_node_count = b->stage[0].node_count;
     out->ps_smooth = b->stage[0].smooth;
