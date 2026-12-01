@@ -396,8 +396,8 @@ void draw_log_pipeline(Line& ln, const void* pso) {
     ln.kv("pso", reinterpret_cast<uint64_t>(pso)).kv("ps", hash[0]).kv("vs", hash[1]);
 }
 
-// With D3D12XS_DRAW_LOG_TEXDUMP=1, the per-draw log also writes mip 0 of each guest texture it
-// lists (linear rows, width * height * texel_bytes, at most 32 MiB; once per address) through
+// With D3D12XS_DRAW_LOG_TEXDUMP=1, the per-draw log also writes mip 0 of each texture it lists
+// (the guest memory at its address, also for a render target) (linear rows, width * height * texel_bytes, at most 32 MiB; once per address) through
 // dump_blob (D3D12XS_SHADER_DUMP) as txdraw-<hash>.bin and prints the hash, so a texture can be
 // inspected offline (derived from the title: outside the repository). Diagnostic only.
 __attribute__((noinline)) void draw_log_texture_dump(Line& ln, const TextureView& v) {
@@ -1296,10 +1296,12 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
                     .str("x").dec(t.view.height).str(":vk").dec(t.view.format).str(":m").dec(t.view.levels)
                     .str(":sw").dec(t.view.swizzle[0]).dec(t.view.swizzle[1]).dec(t.view.swizzle[2])
                     .dec(t.view.swizzle[3]);
-            if (!t.null_texture && t.image == 0) {
+            if (!t.null_texture && t.image == 0)
                 draw_log_texel_peek(ln, t.view.address);
+            // A render target's guest memory too: what the title wrote there on the CPU, which
+            // the target's own image does not see.
+            if (!t.null_texture)
                 draw_log_texture_dump(ln, t.view);
-            }
         }
         ln.kv("count", count).kv("indexed", index != nullptr ? 1u : 0u).kv("topology", s->topology)
             .kv("blend", st.blend.enable != 0 ? (st.blend.src | st.blend.dst << 8 | st.blend.src_alpha << 16 | st.blend.dst_alpha << 24) : 0u)
