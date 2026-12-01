@@ -32,6 +32,7 @@ add_executable(harness_tests
     test_xg_layout.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
+    test_texture_swizzle.cpp
     test_spirv_contract.cpp
     test_va_table.cpp
     test_inflate.cpp
