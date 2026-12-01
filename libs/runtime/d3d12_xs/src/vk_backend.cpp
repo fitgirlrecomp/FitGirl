@@ -4,6 +4,9 @@
 #include <rt/diag.hpp>
 
 extern "C" {
+__declspec(dllimport) void* GetProcessHeap();
+__declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
+__declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
 __declspec(dllimport) void* LoadLibraryA(const char*);
 __declspec(dllimport) void* GetProcAddress(void*, const char*);
 __declspec(dllimport) void AcquireSRWLockExclusive(void*);
@@ -35,20 +38,22 @@ bool same_name(const char* a, const char* b) {
     return *a == *b;
 }
 
-bool has_device_extension(PFN_vkEnumerateDeviceExtensionProperties enumerate, VkPhysicalDevice p,
-                          const char* name) {
+// The extension list comes from the heap: 512 VkExtensionProperties are 133 KiB, and this used
+// to be inlined into vkb::init (a 152 KiB frame on whichever title thread creates the device).
+__attribute__((noinline)) bool has_device_extension(PFN_vkEnumerateDeviceExtensionProperties enumerate,
+                                                    VkPhysicalDevice p, const char* name) {
     uint32_t n = 0;
-    if (enumerate(p, nullptr, &n, nullptr) != VK_SUCCESS)
+    if (enumerate(p, nullptr, &n, nullptr) != VK_SUCCESS || n == 0)
         return false;
-    VkExtensionProperties props[512];
-    if (n > 512)
-        n = 512;
-    if (enumerate(p, nullptr, &n, props) < 0)
+    auto* props = static_cast<VkExtensionProperties*>(HeapAlloc(GetProcessHeap(), 0, n * sizeof(VkExtensionProperties)));
+    if (props == nullptr)
         return false;
-    for (uint32_t i = 0; i < n; ++i)
-        if (same_name(props[i].extensionName, name))
-            return true;
-    return false;
+    bool found = false;
+    if (enumerate(p, nullptr, &n, props) >= 0)
+        for (uint32_t i = 0; i < n && !found; ++i)
+            found = same_name(props[i].extensionName, name);
+    HeapFree(GetProcessHeap(), 0, props);
+    return found;
 }
 
 bool create() {
@@ -257,6 +262,16 @@ bool create() {
     enable2.features.shaderInt16 = f2.features.shaderInt16;
     enable2.features.robustBufferAccess = f2.features.robustBufferAccess;
 
+    if (auto fmt = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+            gip(b.instance, "vkGetPhysicalDeviceFormatProperties"))) {
+        b.blend_32bit_float = true;
+        const VkFormat floats[] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+        for (VkFormat f : floats) {
+            VkFormatProperties p{};
+            fmt(b.physical, f, &p);
+            b.blend_32bit_float &= (p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+        }
+    }
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =
         has_device_extension(enum_dev_ext, b.physical, "VK_EXT_external_memory_host");
