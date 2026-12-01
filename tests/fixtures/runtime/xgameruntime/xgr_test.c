@@ -299,6 +299,12 @@ void start(void) {
                 void* none = (void*)1;
                 pass &= ok("q1 absent service {0dd112ac-...}: REGDB_E_CLASSNOTREG, null out",
                            query(absent, absent_iid, &none) == (int)0x80040154 && none == 0);
+                /* The title's feature query (boot t13-tiling, 297 s): provider == interface id. */
+                static const unsigned char feature[16] = {0x87, 0xfe, 0x36, 0x88, 0xb9, 0xed, 0xe3, 0x4f,
+                                                          0x8d, 0xad, 0x05, 0xf0, 0xd2, 0xcd, 0x5b, 0x40};
+                none = (void*)1;
+                pass &= ok("q2 feature query {8836fe87-...}: REGDB_E_CLASSNOTREG (feature unavailable), null out",
+                           query(feature, feature, &none) == (int)0x80040154 && none == 0);
             }
             if (gs) {
                 async_block sb = {uq, 0, 0, {0}};
