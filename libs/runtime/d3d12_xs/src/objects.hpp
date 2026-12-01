@@ -464,6 +464,7 @@ enum class DescriptorKind : uint8_t {
     null_dsv = 10,      // CreateDepthStencilView(resource = null, desc)
     dsv = 11,           // CreateDepthStencilView(resource, desc)
     sampler_x = 12,     // console slot 61: sampler from a console sampler desc (raw bytes kept)
+    uav_at_address = 13, // console slot 71: UAV of memory described by a resource desc
 };
 struct CanonicalDescriptor {
     DescriptorKind kind;
@@ -532,6 +533,11 @@ HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, vo
 // CreateCommandSignature (command_signature.cpp).
 HRESULT create_command_signature(const void* desc, const void* root_signature, const void* riid,
                                  void** out, void* caller);
+// A signature of ours: its stride, argument count and first argument's type
+// (D3D12_INDIRECT_ARGUMENT_TYPE: 0 draw, 1 draw indexed, 2 dispatch, 10 dispatch mesh; console
+// types above 100); false for anything else.
+bool command_signature_info(const void* signature, uint32_t* byte_stride, uint32_t* num_arguments,
+                            uint32_t* first_type);
 
 // Console slot 55 (pipeline.cpp): final graphics pipeline from an ISA graphics pipeline plus a
 // state block (recorded; not executable).
@@ -637,6 +643,8 @@ void copy_descriptors_simple(uint32_t count, uint64_t dest, uint64_t src, uint32
 // Console slot 70: (resource desc, view struct {SRV desc, u64 GPU address @+0x28, u32 @+0x3c},
 // dest).
 void create_srv_at_address(const ResourceDesc* resource_desc, const void* view, uint64_t dest,
+                           void* caller);
+void create_uav_at_address(const ResourceDesc* resource_desc, const void* view, uint64_t dest,
                            void* caller);
 
 // Command queue submission (queue.cpp).

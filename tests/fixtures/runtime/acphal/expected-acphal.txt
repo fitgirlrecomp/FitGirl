@@ -19,4 +19,5 @@ a1 AcpHalCreate observed=1 expected=1 ok
 a2 Connect with an empty command queue refused observed=1 expected=1 ok
 a2 Connect(0x1000, 0x1000) observed=1 expected=1 ok
 a3 SubmitCommand type 2 accepted (not executed) observed=1 expected=1 ok
+a4 SubmitCommand type 5 accepted (not executed) observed=1 expected=1 ok
 result PASS

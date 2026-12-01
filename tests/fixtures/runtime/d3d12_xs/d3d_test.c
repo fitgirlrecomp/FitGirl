@@ -22,6 +22,10 @@ typedef int (*reset_fn)(object*);
 typedef int (*list_create_fn)(object*, const void*, object*, void*, const void*, void**);
 typedef void (*sync_fn)(object*, unsigned long long, unsigned long long, unsigned long long, unsigned long long);
 typedef unsigned (*type_fn)(object*);
+typedef void (*mesh_fn)(object*, unsigned, unsigned, unsigned);
+typedef void (*ei_fn)(object*, const void*, unsigned, void*, unsigned long long, void*, unsigned long long);
+typedef void (*toggle_fn)(object*, unsigned, unsigned);
+typedef void (*ctr_fn)(object*, const void*, unsigned, unsigned, unsigned, const void*, const void*, unsigned);
 typedef struct { unsigned dim; unsigned long long align, width; unsigned height; unsigned short depth, mips;
                  unsigned format, count, quality, layout, flags; } res_desc;
 typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned, const void*, const void*, void**);
@@ -118,6 +122,24 @@ void start(void) {
             pass &= ok("v13 GetType is DIRECT", ((type_fn)l->vtable[8])(l) == 0);
             ((sync_fn)l->vtable[132])(l, 0x700000, 0, 0, 0xffffffffff00ull);
             ((sync_fn)l->vtable[131])(l, 0xc3c0, 0x80020000, 0, 0xffffffffff00ull);
+            /* Slot 129, the title's mesh dispatch (exe+0x14555e640: count, 1, 1; boot m1a) is
+             * refused, not a stub that ends the process; the list still closes. */
+            ((mesh_fn)l->vtable[129])(l, 0x5c, 1, 1);
+            pass &= ok("v14 mesh dispatch (slot 129) returns", 1);
+            /* Slot 85, the title's CopyTextureRegion form (exe+0x1404f49b7, boot m1c): decoded and
+             * logged, not recorded yet; it must return (a stub ended the process). */
+            {
+                unsigned long long dst_loc[6] = {0}, src_loc[6] = {0};
+                ((ctr_fn)l->vtable[85])(l, dst_loc, 0, 0, 0, src_loc, 0, 0);
+                pass &= ok("v14 CopyTextureRegion (slot 85) returns", 1);
+            }
+            /* Slot 101 (2, 1) / (2, 0), the title's toggle around batches of 3+ clears: ignored. */
+            ((toggle_fn)l->vtable[101])(l, 2, 1);
+            ((toggle_fn)l->vtable[101])(l, 2, 0);
+            pass &= ok("v14 clear-batch toggle (slot 101) returns", 1);
+            /* Slot 61, the title's ExecuteIndirect (exe+0x14248cbba, boot m1g): refused, not a stub. */
+            ((ei_fn)l->vtable[61])(l, 0, 1, 0, 0, 0, 0);
+            pass &= ok("v14 ExecuteIndirect (slot 61) returns", 1);
             pass &= ok("v14 Close", ((reset_fn)l->vtable[9])(l) == 0);
             pass &= ok("v14 second Close fails", ((reset_fn)l->vtable[9])(l) != 0);
             /* A sync after Close must record nothing (the T2 negative control removes this guard). */
@@ -236,6 +258,13 @@ void start(void) {
                 pass &= ok("v18 slot 70 structured buffer: V#",
                            w0[0] == (unsigned)b0 && w0[1] == ((unsigned)((b0 >> 32) & 0xffff) | (64u << 16)) &&
                            w0[2] == 30 && w0[3] == 0x0002403cu);
+                /* Console slot 71, slot 70's UAV twin (boot m1i: buffer desc + buffer UAV desc,
+                   address at +0x28): the same structured buffer gets the same V#. */
+                unsigned uv[16] = {0, 1, 1, 0, 30, 64, 0, 0, 0, 0, (unsigned)al, (unsigned)(al >> 32), 0, 0, 0, 0};
+                ((void (*)(object*, const void*, const void*, unsigned long long))dev->vtable[71])(dev, brd70, uv, at3 + 1 * 32);
+                const unsigned* w1 = (const unsigned*)(views + 1 * 32);
+                pass &= ok("v18 slot 71 (UAV at address) structured buffer: V#",
+                           w1[0] == w0[0] && w1[1] == w0[1] && w1[2] == w0[2] && w1[3] == w0[3]);
                 /* Layout 0x100 (linear): the layer's linear layout, SW_MODE 0. */
                 unsigned long long trd[7] = {3, 0, 64, 64 | (1ull << 32) | (1ull << 48), 28 | (1ull << 32), 0x100ull << 32, 0};
                 unsigned long long tvx[8] = {28 | (4ull << 32), 0x1688, 1ull << 32 /* MipLevels 1 */, 0, 0, al, 0, 3ull << 32};
