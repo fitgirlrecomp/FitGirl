@@ -1,5 +1,21 @@
 # Nexus handoff: progression past Legal Notices (RAI-6)
 
+## M1 (RAI-24, 2026-12-01 ~11:40Z): main loading screen in 5 cold runs of one combined build
+
+- **xg reconcile: merge 37eca73** (vulkan/color-load bba66e8 into nexus/progression). One
+  GetResourceLayout, rt/xg_layout.hpp; plane + 0x10 = array-slice stride (the lock, verified),
+  depth formats stop, alignment 256 (Vulkan 5dd6ef1). Both test sets kept + stride case (negative
+  control: plane + 0x10 = 0 fails 29 assertions). CPU 62/62.
+- **Scratch combination 9d31fcc** (worktree nexus-int, detached): 37eca73 + vulkan/compat ea6a122
+  + helios/recompiler 25db8d9; rdna_draw conflict resolved scratch-only (color-load's target
+  formats, both rule sets kept, `d.format = img.format`). CPU 59/59. DLL set
+  out/dllsets/20261201T114039Z-m1-9d31fcc. nexus-int's old t12-t15 edits are in `git stash`
+  ("nexus-int t12-t15 scratch edits"), all already commits on nexus/progression.
+- Route launcher: out/m1-boot.sh <label> [extra steps] (BOOT_DLLSET required): the t15 route.
+- Vulkan's "loading screen" with the stinger (c23) is the boot_loading phase (~40-135 s, before
+  the setup screens), not the main loading screen after the legal terms.
+
+
 Branch `nexus/progression` (worktree /home/raineri/fitgirl-work/nexus, from `main` @ 74b85dd).
 Own build (`build/debug`), boot prefixes and logs under `out/` (untracked). Boots: `out/boot-nexus.sh`
 (fresh WINEPREFIX per run, prefix and game copy deleted after the run, GPU held only around the
