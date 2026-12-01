@@ -75,6 +75,13 @@ constexpr uint64_t kMemory = 1ull << 22;
 // destination address lies in its resource heap: it passes &pageTable[(address - heap) >> 16]
 // and address & 0xffff (exe+0x144ffd8c0, table filled by exe+0x1455aa6a0).
 constexpr uint64_t kDestinationPages = 1ull << 21;
+constexpr uint64_t kZlib = 1;
+constexpr uint64_t kBlockCodecMask = 0xfull << 1; // BcpackMode: 1 BC1 .. 7 BC7 (the chunks' codec value)
+
+// Block codec (BCPack) decode, block_codec.cpp: `mode` from options bits 1..4, exactly src_size
+// bytes in, exactly dst_size bytes of BCn blocks out (in the order of the destination's bytes).
+HRESULT block_decode(unsigned mode, const void* src, size_t src_size, void* dst, size_t dst_size);
+bool block_decode_supported(unsigned mode, size_t src_size, size_t dst_size);
 constexpr HRESULT kUnsupported = static_cast<HRESULT>(0x80070032);
 HRESULT execute(const Request& request, bool memory_queue);
 
