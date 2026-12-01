@@ -705,7 +705,11 @@ void rdna_dispatch_refused(const char* why, uint64_t code, uint64_t a = 0, uint6
 // Linear-image formats the translator's image_load / image_store address (translate.cpp
 // emit_image): bytes per texel, 0 for any other format.
 uint32_t emulated_texel_bytes(uint32_t format) {
-    return format == 1 ? 1 : format == 20 || format == 22 || format == 56 ? 4 : format == 77 ? 16 : 0;
+    return format == 1                                    ? 1
+           : format == 20 || format == 22 || format == 56 ? 4
+           : format == 71                                 ? 8
+           : format == 77                                 ? 16
+                                                          : 0;
 }
 
 // Checks one table entry and imports the guest memory it describes. Null when it is usable.
@@ -745,6 +749,96 @@ const char* rdna_table_entry(CommandList* l, const IsaTableRecord& rec, uint64_t
     const uint64_t bytes = width * height * depth * emulated_texel_bytes(format);
     return base != 0 && va_import_guest(base, bytes, l->ownership) ? nullptr
                                                                    : "texel memory of a T# is not importable";
+}
+
+// Diagnostic (D3D12XS_RDNA_DISPATCH_DUMP=1, off by default): the inputs of dispatches 1, 64 and
+// 512 of each program, as dump_blob kind "tx-dispatch" (D3D12XS_IMAGE_DUMP, else
+// D3D12XS_SHADER_DUMP), for running the program on the CPU interpreter with the title's data
+// (RAI-14). Read at record time: memory the title or the GPU writes later is not in it. Layout
+// (u32): 0x44434452 'RDCD', 1, code hash lo, hi, x, y, z, user SGPR count, push words [32],
+// record count; per record: kind, offset, dwords, param, sgpr, entry [8], va lo, hi, bytes, then
+// `bytes` of guest memory (padded to 4): the V#'s range or the T#'s level 0 (linear), up to 4 MiB
+// (0 bytes when not readable or not addressable).
+void rdna_dispatch_dump(const IsaCompute& c, const uint32_t* push, uint32_t x, uint32_t y, uint32_t z) {
+    static constinit int on = 0; // 0 unknown, 1 off, 2 on
+    if (on == 0) {
+        char v[4] = {};
+        on = GetEnvironmentVariableA("D3D12XS_RDNA_DISPATCH_DUMP", v, sizeof v) == 1 && v[0] == '1' ? 2 : 1;
+    }
+    if (on != 2)
+        return;
+    static constinit uint64_t codes[32] = {};
+    static constinit uint32_t counts[32] = {};
+    static constinit void* lock = nullptr;
+    AcquireSRWLockExclusive(&lock);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 32; ++i)
+        if (codes[i] == c.code_hash || codes[i] == 0) {
+            codes[i] = c.code_hash;
+            n = ++counts[i];
+            break;
+        }
+    ReleaseSRWLockExclusive(&lock);
+    if (n != 1 && n != 64 && n != 512)
+        return;
+    constexpr uint64_t kCap = 4u << 20;
+    uint64_t va[kIsaMaxTableRecords] = {}, bytes[kIsaMaxTableRecords] = {};
+    uint32_t entry[kIsaMaxTableRecords][8] = {};
+    uint64_t total = (8 + 32 + 1) * 4;
+    for (uint32_t i = 0; i < c.record_count; ++i) {
+        const IsaTableRecord& rec = c.records[i];
+        const uint64_t at = push[rec.sgpr] + rec.offset * 4ull;
+        uint32_t* w = entry[i];
+        if (push[rec.sgpr] != 0 && read_guest_memory(at, w, rec.dwords * 4ull)) {
+            if (rec.dwords == 4) {
+                const uint64_t stride = (w[1] >> 16) & 0x3fff;
+                va[i] = w[0] | (uint64_t{w[1] & 0xffff} << 32);
+                bytes[i] = stride != 0 ? stride * w[2] : w[2];
+            } else if (((w[3] >> 20) & 0x1f) == 0) {
+                const uint32_t format = (w[1] >> 20) & 0x1ff, type = w[3] >> 28;
+                const uint64_t width = (((w[1] >> 30) & 3) | (w[2] & 0x3fff) << 2) + 1;
+                const uint64_t height = ((w[2] >> 14) & 0x3fff) + 1;
+                const uint64_t depth = type == 10 || type == 13 ? (w[4] & 0x1fff) + 1 : 1;
+                va[i] = (w[0] | (uint64_t{w[1] & 0xff} << 32)) << 8;
+                bytes[i] = width * height * depth * emulated_texel_bytes(format);
+            }
+            if (va[i] == 0)
+                bytes[i] = 0;
+            if (bytes[i] > kCap)
+                bytes[i] = kCap;
+        }
+        total += (5 + 8 + 3) * 4 + ((bytes[i] + 3) & ~3ull);
+    }
+    auto* out = static_cast<uint32_t*>(HeapAlloc(GetProcessHeap(), 8, total));
+    if (out == nullptr)
+        return;
+    uint32_t at = 0;
+    const uint32_t head[8] = {0x44434452u, 1, static_cast<uint32_t>(c.code_hash), static_cast<uint32_t>(c.code_hash >> 32),
+                              x, y, z, c.user_sgprs};
+    __builtin_memcpy(out, head, sizeof head);
+    at = 8;
+    __builtin_memcpy(out + at, push, 32 * 4);
+    at += 32;
+    out[at++] = c.record_count;
+    for (uint32_t i = 0; i < c.record_count; ++i) {
+        const IsaTableRecord& rec = c.records[i];
+        const uint32_t meta[5] = {rec.kind, rec.offset, rec.dwords, rec.param, rec.sgpr};
+        __builtin_memcpy(out + at, meta, sizeof meta);
+        at += 5;
+        __builtin_memcpy(out + at, entry[i], 32);
+        at += 8;
+        uint64_t got = bytes[i];
+        if (got != 0 && !read_guest_memory(va[i], out + at + 3, got))
+            got = 0; // not readable as a whole: recorded as absent
+        out[at] = static_cast<uint32_t>(va[i]);
+        out[at + 1] = static_cast<uint32_t>(va[i] >> 32);
+        out[at + 2] = static_cast<uint32_t>(got);
+        at += 3 + static_cast<uint32_t>((got + 3) / 4);
+    }
+    const uint64_t h = dump_blob("tx-dispatch", out, at * 4ull);
+    HeapFree(GetProcessHeap(), 0, out);
+    Line().str("d3d12_xs.dll: RDNA dispatch inputs dumped").kv("code", c.code_hash).kv("dispatch", n)
+        .kv("x", x).kv("y", y).kv("z", z).kv("blob", h).kv("bytes", at * 4ull).emit();
 }
 
 // Diagnostic: the root arguments and table entries of the first dispatch of each program (before
@@ -826,6 +920,7 @@ void rdna_dispatch(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
         return rdna_dispatch_refused("program reads user SGPRs no table record supplies (root constants?)", code,
                                      reads, supplied);
     rdna_dispatch_trace(l, c, push);
+    rdna_dispatch_dump(c, push, x, y, z);
     for (uint32_t i = 0; i < c.record_count; ++i) { // each table, as far as its records reach
         uint32_t bytes = 0;
         for (uint32_t k = 0; k < c.record_count; ++k)
