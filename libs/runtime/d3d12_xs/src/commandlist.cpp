@@ -1070,6 +1070,32 @@ void list_dispatch_x(CommandList* l, uint32_t x, uint32_t y, uint32_t z, uint32_
     list_dispatch(l, x, y, z);
 }
 
+// Console slot 129 (x, y, z): a mesh-shader dispatch, HYPOTHESIS: DispatchMesh(x, y, z). The title's
+// wrapper exe+0x14555e640 flushes its graphics state (exe+0x140032520, as before its draws) and
+// tail-calls slot 129 with (count, 1, 1), count = max(1, n) * (object[+8] & 0x7fff); the pipeline
+// bound before it is a one-stage ISA graphics pipeline (no vertex stage) drawing into a depth-only
+// target (boot m1a, 804.8 s, 49 s after the legal terms: 0x5c groups, the 2048x2048 R32G8X24 view
+// cleared just before). There is no mesh-shader path: refused like any RDNA draw the layer cannot
+// record (counted in rdna_draws_refused with its reason), so nothing is drawn and the list stays
+// usable. The stub it replaces ended the boot (exit 86).
+void list_dispatch_mesh(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: console mesh dispatch (slot 129) #")
+            .dec(n)
+            .kv("x", x)
+            .kv("y", y)
+            .kv("z", z)
+            .kv("recording", l->recording ? 1u : 0u)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(" REFUSED: no mesh-shader path")
+            .emit();
+    stats::add(stats::kRdnaDrawsRefused);
+    stats::note_refusal("mesh dispatch (console slot 129): no mesh-shader path");
+}
+
 // 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
 void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
     static constinit uint64_t calls = 0;
@@ -1105,6 +1131,7 @@ void list_setup() {
     g_vt_list[43] = reinterpret_cast<void*>(&list_set_compute_root_srv);
     g_vt_list[45] = reinterpret_cast<void*>(&list_set_compute_root_uav);
     g_vt_list[80] = reinterpret_cast<void*>(&list_dispatch_x);
+    g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
     g_vt_list[139] = reinterpret_cast<void*>(&list_reset_x);

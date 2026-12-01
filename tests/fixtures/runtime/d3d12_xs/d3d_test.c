@@ -22,6 +22,7 @@ typedef int (*reset_fn)(object*);
 typedef int (*list_create_fn)(object*, const void*, object*, void*, const void*, void**);
 typedef void (*sync_fn)(object*, unsigned long long, unsigned long long, unsigned long long, unsigned long long);
 typedef unsigned (*type_fn)(object*);
+typedef void (*mesh_fn)(object*, unsigned, unsigned, unsigned);
 typedef struct { unsigned dim; unsigned long long align, width; unsigned height; unsigned short depth, mips;
                  unsigned format, count, quality, layout, flags; } res_desc;
 typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned, const void*, const void*, void**);
@@ -118,6 +119,10 @@ void start(void) {
             pass &= ok("v13 GetType is DIRECT", ((type_fn)l->vtable[8])(l) == 0);
             ((sync_fn)l->vtable[132])(l, 0x700000, 0, 0, 0xffffffffff00ull);
             ((sync_fn)l->vtable[131])(l, 0xc3c0, 0x80020000, 0, 0xffffffffff00ull);
+            /* Slot 129, the title's mesh dispatch (exe+0x14555e640: count, 1, 1; boot m1a) is
+             * refused, not a stub that ends the process; the list still closes. */
+            ((mesh_fn)l->vtable[129])(l, 0x5c, 1, 1);
+            pass &= ok("v14 mesh dispatch (slot 129) returns", 1);
             pass &= ok("v14 Close", ((reset_fn)l->vtable[9])(l) == 0);
             pass &= ok("v14 second Close fails", ((reset_fn)l->vtable[9])(l) != 0);
             /* A sync after Close must record nothing (the T2 negative control removes this guard). */
