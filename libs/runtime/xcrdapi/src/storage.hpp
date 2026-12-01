@@ -88,6 +88,8 @@ HRESULT execute(const Request& request, bool memory_queue);
 // Opt-in diagnostics (title_diag.cpp): XCRDAPI_INT3_DUMP and XCRDAPI_TRACE.
 void setup_title_diag();
 bool trace_hit(const Request& request);
+// XCRDAPI_TRACE_FILE=<n> (diagnostic): also trace every request reading the file of OpenFile #n.
+void trace_note_open(uint64_t open_index, const void* file);
 void trace_request(const char* what, const Request& request, const void* queue, HRESULT hr);
 
 } // namespace ds
