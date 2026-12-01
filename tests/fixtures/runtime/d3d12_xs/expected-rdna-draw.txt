@@ -121,6 +121,26 @@ tag 0 pipeline with stencil observed=1 expected=1 ok
 tag 0 LESS passes against a far depth observed=1 expected=1 ok
 tag 0 LESS fails against a near depth observed=1 expected=1 ok
 tag 0 with stencil: draw refused observed=1 expected=1 ok
+D32S8 texture (R32G8X24_TYPELESS) observed=1 expected=1 ok
+D16 2D array (R16_TYPELESS, 2 slices) observed=1 expected=1 ok
+D32S8 and D16 DSVs observed=1 expected=1 ok
+D32S8 clear depth and stencil (flags 3) observed=1 expected=1 ok
+stencil-only clear (flags 2, the title's first) keeps depth observed=1 expected=1 ok
+depth-only clear (flags 1) keeps stencil observed=1 expected=1 ok
+D16 array: each slice cleared through its own view observed=1 expected=1 ok
+D16 stencil-only clear: no stencil, depth kept observed=1 expected=1 ok
+D16 clear flags 3 on slice 1 clears its depth only there observed=1 expected=1 ok
+D32S8: LESS passes against a far depth observed=1 expected=1 ok
+D32S8: LESS fails against a near depth observed=1 expected=1 ok
+stencil 0x77 before a depth draw observed=1 expected=1 ok
+D32S8: draw at z 0.3 over depth 1 observed=1 expected=1 ok
+D32S8: the draw wrote depth 0.3 inside, kept 1 outside, kept stencil observed=1 expected=1 ok
+D32S8 read-only-depth DSV: LESS draw at z 0.2 passes observed=1 expected=1 ok
+read-only-depth DSV: depth not written observed=1 expected=1 ok
+D16 slice 1: LESS passes against a far depth observed=1 expected=1 ok
+D16 slice 1: LESS fails against a near depth observed=1 expected=1 ok
+D16 slice 1: draw at z 0.3 over depth 1 observed=1 expected=1 ok
+D16: the draw wrote slice 1 (0.3), slice 0 untouched observed=1 expected=1 ok
 tag 1 pipeline observed=1 expected=1 ok
 cull none: drawn observed=1 expected=1 ok
 tag 1 pipeline observed=1 expected=1 ok

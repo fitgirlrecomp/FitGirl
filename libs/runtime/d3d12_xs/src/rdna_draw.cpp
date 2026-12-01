@@ -744,17 +744,28 @@ void draw_any(CommandList* l, uint32_t count, uint32_t instances, uint32_t first
     d.strip = strip;
     d.cull_mode = st.cull_mode;
     d.front_face = st.front_face;
+    // The depth-stencil view: a D32, D32S8 or D16 image, at the view's mip and slice (one slice:
+    // the render pass has one layer), of the target's size. A read-only-depth view
+    // (D3D12_DSV_FLAG_READ_ONLY_DEPTH) turns the pipeline's depth writes off.
     if (s->dsv != 0 && st.depth.set && st.depth.test) {
         HeapSlot ds{};
         ImageRef depth{};
+        DsvTarget view{};
+        const auto extent = [](uint32_t size, uint32_t mip) { return size >> mip != 0 ? size >> mip : 1u; };
         if (!heap_locate(s->dsv, &ds) || ds.canonical == nullptr ||
             ds.canonical->kind != DescriptorKind::dsv ||
-            !resource_image(ds.canonical->resource, &depth) || depth.format != VK_FORMAT_D32_SFLOAT ||
-            depth.width != img.width || depth.height != img.height)
-            return refuse("depth-stencil view does not resolve to a D32 image of the target's size");
+            !resource_image(ds.canonical->resource, &depth) ||
+            dsv_target(*ds.canonical, depth, &view) != nullptr || view.layers != 1 ||
+            extent(depth.width, view.mip) != img.width || extent(depth.height, view.mip) != img.height)
+            return refuse("depth-stencil view does not resolve to one depth slice of the target's size");
         d.depth = st.depth;
+        if ((view.flags & 1) != 0)
+            d.depth.write = 0;
         d.depth_image = reinterpret_cast<uint64_t>(depth.image);
         d.depth_owner = const_cast<void*>(ds.canonical->resource);
+        d.depth_format = static_cast<uint32_t>(depth.format);
+        d.depth_mip = view.mip;
+        d.depth_layer = view.first_layer;
     }
     if (!st.blend_ok)
         return refuse(st.state_refusal != nullptr ? st.state_refusal : "pipeline state not supported");
@@ -1006,4 +1017,11 @@ bool read_guest_memory(uint64_t va, void* out, uint64_t bytes) {
 // `rgba`. Waits for the queue to go idle. Returns 0 on success.
 extern "C" int32_t XRuntimeProbeTexture(void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba) {
     return d3d::resource_probe_pixels(resource, xy, count, rgba) ? 0 : static_cast<int32_t>(0x80004005);
+}
+// Test hook (exported): reads `count` (x, y) pixels of mip `mip`, slice `layer` of a depth resource:
+// the stored depth (D32 float bits, D16 value) and the stencil (0 without one). Returns 0 on success.
+extern "C" int32_t XRuntimeProbeDepthStencil(void* resource, const uint32_t* xy, uint32_t count, uint32_t mip,
+                                             uint32_t layer, uint32_t* depth, uint32_t* stencil) {
+    return d3d::resource_probe_depth(resource, xy, count, mip, layer, depth, stencil)
+               ? 0 : static_cast<int32_t>(0x80004005);
 }

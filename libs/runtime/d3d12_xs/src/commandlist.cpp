@@ -418,29 +418,46 @@ void list_clear_rtv(CommandList* l, uint64_t handle, const float* color, uint32_
 }
 
 // Console list slot 51 = ClearDepthStencilView(dsv handle, flags, depth, stencil, rect count,
-// rects): public 47 + 4, the shift of every list slot from public 28 on (ASSUMED for this slot:
-// the title has not been seen calling it). Depth only; a stencil clear is ignored (no stencil
-// formats yet); rects and a view without an image are refused.
+// rects): public 47 + 4, the shift of every list slot from public 28 on. The title's first call
+// (boot t15, caller exe+0x1450a64b3) passes flags 2 (stencil only), no rects, on a 256x256
+// R32G8X24_TYPELESS resource. D3D12_CLEAR_FLAG_DEPTH 1 / STENCIL 2 pick the aspects, which are
+// cleared with vkCmdClearDepthStencilImage on the view's mip and slices (dsv_target). An aspect
+// the format lacks (stencil of D32 or D16) is skipped and logged. Refused loudly: other flag
+// bits, rects, a view without an image or that does not fit it.
 void list_clear_dsv(CommandList* l, uint64_t handle, uint32_t flags, float depth, uint32_t stencil,
                     uint32_t rect_count, const void* rects) {
-    static constinit uint64_t calls = 0;
+    static constinit uint64_t calls = 0, no_aspect = 0;
     log_call(&l->meta, 51, "ClearDepthStencilView", &calls, __builtin_return_address(0), handle, flags,
              rect_count);
-    (void)stencil;
     void* caller = __builtin_return_address(0);
     HeapSlot slot{};
     ImageRef img{};
+    DsvTarget view{};
     if (!heap_locate(handle, &slot) || slot.canonical == nullptr ||
-        slot.canonical->kind != DescriptorKind::dsv || rect_count != 0 || rects != nullptr ||
-        !resource_image(slot.canonical->resource, &img) || img.format != VK_FORMAT_D32_SFLOAT)
+        slot.canonical->kind != DescriptorKind::dsv || flags == 0 || (flags & ~3u) != 0 ||
+        rect_count != 0 || rects != nullptr || !resource_image(slot.canonical->resource, &img))
         rt::stub("d3d12_xs.dll", "console-command-list::ClearDepthStencilView(unsupported form)",
                  caller, handle, flags, rect_count, 0);
-    if (!l->recording || (flags & 1) == 0) // D3D12_CLEAR_FLAG_DEPTH
+    if (const char* why = dsv_target(*slot.canonical, img, &view); why != nullptr) {
+        Line().str("d3d12_xs.dll: ClearDepthStencilView: ").str(why)
+            .kv("vk_format", static_cast<uint32_t>(img.format)).kv("mips", img.mips).kv("layers", img.layers).emit();
+        rt::stub("d3d12_xs.dll", "console-command-list::ClearDepthStencilView(view does not fit the image)",
+                 caller, handle, flags, rect_count, 0);
+    }
+    const VkImageAspectFlags aspects =
+        ((flags & 1) != 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
+        ((flags & 2) != 0 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    if ((aspects & ~view.aspects) != 0 && rt::should_log(rt::bump(&no_aspect), 8))
+        Line().str("d3d12_xs.dll: ClearDepthStencilView: stencil clear of a format without stencil, skipped")
+            .kv("flags", flags).kv("vk_format", static_cast<uint32_t>(img.format)).emit();
+    if (!l->recording || (aspects & view.aspects) == 0)
         return;
     recording_hold(l->ownership, slot.canonical->resource);
-    const VkClearDepthStencilValue value{depth, 0};
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
-                                        VK_REMAINING_ARRAY_LAYERS};
+    // Depth outside [0, 1] is not clearable without VK_EXT_depth_range_unrestricted (nor valid in
+    // D3D12): clamped.
+    const float d = depth >= 0.0f ? (depth <= 1.0f ? depth : 1.0f) : 0.0f;
+    const VkClearDepthStencilValue value{d, stencil & 0xff};
+    const VkImageSubresourceRange range{aspects & view.aspects, view.mip, 1, view.first_layer, view.layers};
     full_barrier(l);
     vkb::get().cmd_clear_depth_image(l->cb, img.image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
     full_barrier(l);

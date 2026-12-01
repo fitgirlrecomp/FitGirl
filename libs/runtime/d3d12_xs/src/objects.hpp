@@ -228,6 +228,10 @@ struct RdnaDraw {
     DepthState depth;   // used only when depth_image != 0
     uint64_t depth_image;
     void* depth_owner;
+    // The depth image's VkFormat (D32, D32S8 or D16) and the subresource its view selects (one
+    // mip, one slice); a format with stencil is attached as stencil too (loaded and stored, no
+    // stencil test).
+    uint32_t depth_format, depth_mip, depth_layer;
     uint64_t image; // VkImage handle of the borrowed render target
     uint32_t format, width, height;
     void* owner;    // the resource that owns the image
@@ -356,10 +360,22 @@ struct ImageRef {
 // present). False when nothing was shown. D3D12XS_PRESENT=0 disables it.
 bool present_render_target(const void* resource);
 bool resource_image(const void* resource, ImageRef* out);
+// The aspects of the depth-stencil formats resource images take (resource.cpp: DXGI 39/40 D32,
+// 19/20 D32S8, 53/55 D16); 0 for every other format.
+inline VkImageAspectFlags depth_stencil_aspects(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_D16_UNORM: return VK_IMAGE_ASPECT_DEPTH_BIT;
+    case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    default: return 0;
+    }
+}
 // The render-target resource whose memory starts at `address` and whose image holds its contents
 // (it has been used as a target), with a reference added; null when none.
 void* resource_rendered_at(uint64_t address, ImageRef* out);
 bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba);
+bool resource_probe_depth(const void* resource, const uint32_t* xy, uint32_t count, uint32_t mip,
+                          uint32_t layer, uint32_t* depth, uint32_t* stencil);
 bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
 // GPU-only page mappings (queue slot 31) as aliases in the CPU view of a registered page pool
 // (device slot 74; resource.cpp, rt/page_alias.hpp). va_to_device, va_to_buffer and
@@ -428,6 +444,18 @@ struct CanonicalDescriptor {
     uint8_t resource_desc[56]; // the D3D12_RESOURCE_DESC of the resource (slot 70: as passed)
 };
 static_assert(sizeof(CanonicalDescriptor) == 128);
+
+// What a depth-stencil view selects of its resource's image (views.cpp, from the
+// D3D12_DEPTH_STENCIL_VIEW_DESC it was created with): one mip, `layers` array slices from
+// `first_layer`, the image's depth-stencil aspects, and the view's D3D12_DSV_FLAGS (1 read-only
+// depth, 2 read-only stencil). Null (the reason) when the view does not fit the image: a format of
+// another depth family, 1D views, a mip or slice range outside the image.
+struct DsvTarget {
+    uint32_t mip, first_layer, layers;
+    VkImageAspectFlags aspects;
+    uint32_t flags;
+};
+const char* dsv_target(const CanonicalDescriptor& dsv, const ImageRef& image, DsvTarget* out);
 
 // The heap slot a CPU descriptor handle names.
 struct HeapSlot {

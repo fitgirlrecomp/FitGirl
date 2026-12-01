@@ -167,6 +167,38 @@ static int run(const job* j, object* pso) {
     return 1;
 }
 
+/* A list holding only ClearDepthStencilView(dsv, flags, depth, stencil, no rects) (console slot
+ * 51), executed and waited for. */
+static int clear_ds(unsigned long long dsv, unsigned flags, float depth, unsigned stencil) {
+    object *al = 0, *l = 0;
+    if (((alloc_create_fn)SLOT(dev, 9))(dev, 0, allocator_iid, (void**)&al) || !al) return 0;
+    unsigned ld[4] = {0, 2, 1, 0};
+    if (((list_create_fn)SLOT(dev, 73))(dev, ld, al, 0, list_iid, (void**)&l) || !l) return 0;
+    ((void (*)(object*, unsigned long long, unsigned, float, unsigned, unsigned, const void*))SLOT(l, 51))(l, dsv, flags, depth, stencil, 0, 0);
+    if (((close_fn)SLOT(l, 9))(l)) return 0;
+    ((exec_fn)SLOT(queue, 10))(queue, 1, &l);
+    ++fence_value;
+    const int ok = ((qsignal_fn)SLOT(queue, 14))(queue, fence, fence_value) == 0 &&
+                   ((wait_fn)SLOT(fence, 9))(fence, fence_value, 0) == 0;
+    ((refcount_fn)SLOT(l, 2))(l);
+    ((refcount_fn)SLOT(al, 2))(al);
+    return ok;
+}
+/* A DSV of `res` described by `view` (D3D12_DEPTH_STENCIL_VIEW_DESC, 6 dwords) in its own heap. */
+static unsigned long long make_dsv(object* res, const unsigned* view) {
+    object* h = 0;
+    unsigned hd[4] = {3 /* DSV */, 1, 0, 1};
+    if (((heap_create_fn)SLOT(dev, 14))(dev, hd, heap_iid, (void**)&h) || !h) return 0;
+    const unsigned long long handle = ((handle_fn)SLOT(h, 9))(h);
+    ((void (*)(object*, const void*, const void*, unsigned long long))SLOT(dev, 21))(dev, res, view, handle);
+    return handle;
+}
+static unsigned float_bits(float f) {
+    unsigned u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
 /* RDNA2 image descriptor (T#) of a linear one-level 2D RGBA8 texture, and a sampler (S#). */
 static void t_sharp(unsigned* t, unsigned long long address, unsigned w, unsigned h, unsigned sel) {
     const unsigned long long a = address >> 8;
@@ -1147,6 +1179,83 @@ void start(void) {
         DEPTH_CASE("tag 0 LESS passes against a far depth", ds_less, 0.5f, 1.0f, 0, drawn)
         DEPTH_CASE("tag 0 LESS fails against a near depth", ds_less, 0.5f, 0.25f, 0, blue)
         DEPTH_CASE("tag 0 with stencil: draw refused", ds_stencil, 0.5f, 1.0f, 0, blue)
+
+        /* D32S8 and D16 (RAI-22). The title's depth buffers are R32G8X24_TYPELESS (19) resources
+         * with D32_FLOAT_S8X24_UINT (20) DSVs, some read-only, and R16_TYPELESS (53) 2D arrays with
+         * one D16_UNORM (55) DSV per slice; its first DSV clear is stencil only (flags 2, boot t15).
+         * Depth and stencil are read back per aspect (XRuntimeProbeDepthStencil) at (0, 0), which
+         * no draw covers, and (15, 15) inside the rectangle. */
+        {
+            typedef int (*zprobe_fn)(void*, const unsigned*, unsigned, unsigned, unsigned, unsigned*, unsigned*);
+            zprobe_fn zprobe = (zprobe_fn)GetProcAddress(dll, "XRuntimeProbeDepthStencil");
+            res_desc sd = {3, 0, SZ, SZ, 1, 1, 19 /* R32G8X24_TYPELESS */, 1, 0, 0, 2};
+            res_desc hd = {3, 0, SZ, SZ, 2 /* slices */, 1, 53 /* R16_TYPELESS */, 1, 0, 0, 2};
+            object *sres = 0, *hres = 0;
+            pass &= check("D32S8 texture (R32G8X24_TYPELESS)", ((committed_fn)SLOT(dev, 127))(dev, props, 8, &sd, 0, 0, 0, 0, 0, resource_iid, (void**)&sres) == 0 && sres, 1);
+            pass &= check("D16 2D array (R16_TYPELESS, 2 slices)", ((committed_fn)SLOT(dev, 127))(dev, props, 8, &hd, 0, 0, 0, 0, 0, resource_iid, (void**)&hres) == 0 && hres, 1);
+            if (!sres || !hres || !zprobe) finish(0, 0);
+            const unsigned sv[6] = {20, 3 /* TEXTURE2D */, 0, 0, 0, 0}, sv_ro[6] = {20, 3, 1 /* READ_ONLY_DEPTH */, 0, 0, 0},
+                           hv0[6] = {55, 4 /* TEXTURE2DARRAY */, 0, 0 /* mip */, 0 /* first */, 1},
+                           hv1[6] = {55, 4, 0, 0, 1, 1};
+            unsigned long long dsv_s = make_dsv(sres, sv), dsv_s_ro = make_dsv(sres, sv_ro),
+                               dsv_h0 = make_dsv(hres, hv0), dsv_h1 = make_dsv(hres, hv1);
+            pass &= check("D32S8 and D16 DSVs", dsv_s && dsv_s_ro && dsv_h0 && dsv_h1, 1);
+            const unsigned zxy[4] = {0, 0, 15, 15};
+            unsigned zd[2], zs[2], zd1[2], zs1[2];
+#define ZREAD(res_, layer_) (zprobe((res_), zxy, 2, 0, (layer_), zd, zs) == 0)
+            pass &= check("D32S8 clear depth and stencil (flags 3)",
+                          clear_ds(dsv_s, 3, 0.25f, 0x5a) && ZREAD(sres, 0) && zd[0] == float_bits(0.25f) &&
+                          zd[1] == float_bits(0.25f) && zs[0] == 0x5a && zs[1] == 0x5a, 1);
+#ifdef RDNA_CONTROL_DEPTH_STENCIL
+            const unsigned stencil_only = 3; /* control: a clear that ignores the flags writes depth too */
+#else
+            const unsigned stencil_only = 2;
+#endif
+            pass &= check("stencil-only clear (flags 2, the title's first) keeps depth",
+                          clear_ds(dsv_s, stencil_only, 0.9f, 0xc3) && ZREAD(sres, 0) &&
+                          zd[0] == float_bits(0.25f) && zs[0] == 0xc3 && zs[1] == 0xc3, 1);
+            pass &= check("depth-only clear (flags 1) keeps stencil",
+                          clear_ds(dsv_s, 1, 0.75f, 0x11) && ZREAD(sres, 0) &&
+                          zd[0] == float_bits(0.75f) && zs[0] == 0xc3, 1);
+            /* D16: 0.25 and 0.75 are 16383.75 and 49151.25 in 1/65535 units (rounding: +-1). */
+#define NEAR16(v_, want_) ((v_) + 1 >= (want_) && (v_) <= (want_) + 1)
+            const int h_cleared = clear_ds(dsv_h0, 1, 0.25f, 0) && clear_ds(dsv_h1, 1, 0.75f, 0) &&
+                                  zprobe(hres, zxy, 2, 0, 0, zd, zs) == 0 && zprobe(hres, zxy, 2, 0, 1, zd1, zs1) == 0;
+            pass &= check("D16 array: each slice cleared through its own view",
+                          h_cleared && NEAR16(zd[0], 16384u) && NEAR16(zd1[0], 49151u) && zs[0] == 0, 1);
+            pass &= check("D16 stencil-only clear: no stencil, depth kept",
+                          clear_ds(dsv_h0, 2, 1.0f, 0x7f) && ZREAD(hres, 0) && NEAR16(zd[0], 16384u), 1);
+            pass &= check("D16 clear flags 3 on slice 1 clears its depth only there",
+                          clear_ds(dsv_h1, 3, 0.5f, 0x7f) && ZREAD(hres, 1) && NEAR16(zd[0], 32768u) &&
+                          zprobe(hres, zxy, 2, 0, 0, zd1, zs1) == 0 && NEAR16(zd1[0], 16384u), 1);
+
+            /* Draws through the new DSVs (the pipelines above: LESS, read-only LESS). */
+            z.dsv = &dsv_s;
+            DEPTH_CASE("D32S8: LESS passes against a far depth", less, 0.5f, 1.0f, 0, drawn)
+            DEPTH_CASE("D32S8: LESS fails against a near depth", less, 0.5f, 0.25f, 0, blue)
+            pass &= check("stencil 0x77 before a depth draw", clear_ds(dsv_s, 2, 0.0f, 0x77), 1);
+            DEPTH_CASE("D32S8: draw at z 0.3 over depth 1", less, 0.3f, 1.0f, 0, drawn)
+            {
+                float got = -1.0f;
+                if (ZREAD(sres, 0)) memcpy(&got, &zd[1], 4);
+                pass &= check("D32S8: the draw wrote depth 0.3 inside, kept 1 outside, kept stencil",
+                              fabsf_(got - 0.3f) < 1e-6f && zd[0] == float_bits(1.0f) && zs[0] == 0x77 &&
+                              zs[1] == 0x77, 1);
+            }
+            z.dsv = &dsv_s_ro;
+            DEPTH_CASE("D32S8 read-only-depth DSV: LESS draw at z 0.2 passes", less, 0.2f, 1.0f, 0, drawn)
+            pass &= check("read-only-depth DSV: depth not written", ZREAD(sres, 0) && zd[1] == float_bits(1.0f), 1);
+            z.dsv = &dsv_h1;
+            DEPTH_CASE("D16 slice 1: LESS passes against a far depth", less, 0.5f, 1.0f, 0, drawn)
+            DEPTH_CASE("D16 slice 1: LESS fails against a near depth", less, 0.5f, 0.25f, 0, blue)
+            DEPTH_CASE("D16 slice 1: draw at z 0.3 over depth 1", less, 0.3f, 1.0f, 0, drawn)
+            pass &= check("D16: the draw wrote slice 1 (0.3), slice 0 untouched",
+                          ZREAD(hres, 1) && NEAR16(zd[1], 19661u) && NEAR16(zd[0], 65535u) &&
+                          zprobe(hres, zxy, 2, 0, 0, zd1, zs1) == 0 && NEAR16(zd1[1], 16384u), 1);
+#undef NEAR16
+#undef ZREAD
+            z.dsv = &dsv;
+        }
         SET_Z(0.0f);
         /* Tag 1 rasterizer: {fill SOLID 3, cull, FrontCounterClockwise, bias 0 0 0, depth clip 1,
          * 0, 0, 0, 0}. The fixture triangle (-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5) is

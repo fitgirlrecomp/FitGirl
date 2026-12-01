@@ -761,4 +761,39 @@ void create_depth_stencil_view(const void* resource, const void* desc, uint64_t 
     create_view(kDsv, &calls, resource, nullptr, desc, dest, caller);
 }
 
+// D3D12_DEPTH_STENCIL_VIEW_DESC {Format, ViewDimension, Flags, union @12}: TEXTURE2D {MipSlice},
+// TEXTURE2DARRAY {MipSlice, FirstArraySlice, ArraySize}, TEXTURE2DMS {unused},
+// TEXTURE2DMSARRAY {FirstArraySlice, ArraySize}. The title's first DSV (#1, boot t15) is a
+// TEXTURE2DMS view of a one-sample R32G8X24 resource; resource images are single-sampled (a
+// multisampled resource has no image), so the MS dimensions select slices like the others.
+// ArraySize UINT_MAX: every slice from the first.
+const char* dsv_target(const CanonicalDescriptor& dsv, const ImageRef& image, DsvTarget* out) {
+    uint32_t w[6];
+    __builtin_memcpy(w, dsv.view_desc, sizeof w);
+    const VkImageAspectFlags aspects = depth_stencil_aspects(image.format);
+    if (aspects == 0)
+        return "the view's resource image is not a depth-stencil format";
+    const VkFormat view = w[0] == 20 ? VK_FORMAT_D32_SFLOAT_S8_UINT
+                          : w[0] == 40 ? VK_FORMAT_D32_SFLOAT
+                          : w[0] == 55 ? VK_FORMAT_D16_UNORM
+                          : w[0] == 0  ? image.format
+                                       : VK_FORMAT_UNDEFINED;
+    if (view != image.format)
+        return "DSV format is not the resource's depth format";
+    uint32_t mip = 0, first = 0, count = 1;
+    switch (w[1]) {
+    case 3: mip = w[3]; break;
+    case 4: mip = w[3]; first = w[4]; count = w[5]; break;
+    case 5: break;
+    case 6: first = w[3]; count = w[4]; break;
+    default: return "DSV dimension not supported (1D or unknown)";
+    }
+    if (count == 0xffffffffu && first < image.layers)
+        count = image.layers - first;
+    if (mip >= image.mips || first >= image.layers || count == 0 || count > image.layers - first)
+        return "DSV mip or slice range outside the resource";
+    *out = DsvTarget{mip, first, count, aspects, w[2]};
+    return nullptr;
+}
+
 } // namespace d3d

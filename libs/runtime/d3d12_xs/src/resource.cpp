@@ -873,8 +873,16 @@ VkFormat vk_format_of(uint32_t dxgi) {
     case 27:
     case 28: return VK_FORMAT_R8G8B8A8_UNORM;
     case 29: return VK_FORMAT_R8G8B8A8_SRGB;
-    case 39: return VK_FORMAT_D32_SFLOAT; // R32_TYPELESS: only used by depth resources (checked below)
+    // Depth-stencil families: the TYPELESS members are only accepted on depth resources (checked
+    // below). The console keeps D32S8's stencil in a separate plane (rt::depth_planes); one
+    // VK_FORMAT_D32_SFLOAT_S8_UINT image holds both aspects here (its SRVs, 21 R32_FLOAT_X8X24,
+    // read the depth aspect).
+    case 19:                                    // R32G8X24_TYPELESS
+    case 20: return VK_FORMAT_D32_SFLOAT_S8_UINT; // D32_FLOAT_S8X24_UINT
+    case 39: return VK_FORMAT_D32_SFLOAT;       // R32_TYPELESS
     case 40: return VK_FORMAT_D32_SFLOAT;
+    case 53:                                    // R16_TYPELESS
+    case 55: return VK_FORMAT_D16_UNORM;
     case 41: return VK_FORMAT_R32_SFLOAT;
     case 54: return VK_FORMAT_R16_SFLOAT;
     case 61: return VK_FORMAT_R8_UNORM;
@@ -973,7 +981,7 @@ void create_image_backing(Resource* r) {
     }
     const VkFormat format = vk_format_of(r->desc.format);
     const bool depth_resource = (r->desc.flags & 0x2) != 0; // ALLOW_DEPTH_STENCIL
-    if (format != VK_FORMAT_UNDEFINED && (format == VK_FORMAT_D32_SFLOAT) != depth_resource) {
+    if (format != VK_FORMAT_UNDEFINED && (depth_stencil_aspects(format) != 0) != depth_resource) {
         image_refuse(r, "depth format without ALLOW_DEPTH_STENCIL, or the flag on a color format");
         return;
     }
@@ -1046,7 +1054,7 @@ void create_image_backing(Resource* r) {
         vr = b.bind_image_memory(b.device, image, memory, 0);
     if (vr == VK_SUCCESS)
         vr = one_shot([&](VkCommandBuffer cb) {
-            barrier_to_general(cb, image, depth_resource ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+            barrier_to_general(cb, image, depth_resource ? depth_stencil_aspects(format) : VK_IMAGE_ASPECT_COLOR_BIT);
         });
     if (vr != VK_SUCCESS) {
         Line().str("d3d12_xs.dll: image backing failed").kv("VkResult", static_cast<uint32_t>(vr)).emit();
@@ -1119,18 +1127,15 @@ uint8_t to_u8(float v) {
 
 } // namespace
 
-// Reads `count` RGBA8 pixels (x, y pairs) of a title render target and logs them: a few
-// texels instead of a 33 MB dump, so it finishes before a boot that is about to end. Returns
-// false when the image cannot be read. An sRGB image gives its stored (encoded) bytes.
-bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba) {
-    ImageRef img{};
-    if (count == 0 || count > 16 || !resource_image(resource, &img) ||
-        (img.format != VK_FORMAT_R8G8B8A8_UNORM && img.format != VK_FORMAT_R8G8B8A8_SRGB))
-        return false;
+namespace {
+
+// Copies regions of `image` (GENERAL layout) into a host-visible buffer of `bytes` and returns
+// them in `out`, after the queue went idle.
+bool read_back(VkImage image, const VkBufferImageCopy* copies, uint32_t count, uint32_t bytes, void* out) {
     const auto& b = vkb::get();
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = 4 * 16;
+    bci.size = bytes;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkBuffer buf = VK_NULL_HANDLE;
     if (b.create_buffer(b.device, &bci, nullptr, &buf) != VK_SUCCESS)
@@ -1160,18 +1165,11 @@ bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t co
             mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
             b.cmd_pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-            for (uint32_t i = 0; i < count; ++i) {
-                VkBufferImageCopy c{};
-                c.bufferOffset = 4 * i;
-                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                c.imageOffset = {static_cast<int32_t>(xy[2 * i]), static_cast<int32_t>(xy[2 * i + 1]), 0};
-                c.imageExtent = {1, 1, 1};
-                b.cmd_copy_image_to_buffer(cb, img.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &c);
-            }
+            b.cmd_copy_image_to_buffer(cb, image, VK_IMAGE_LAYOUT_GENERAL, buf, count, copies);
         });
         ReleaseSRWLockExclusive(&g_image_lock);
         if (vr == VK_SUCCESS && b.map_memory(b.device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
-            __builtin_memcpy(rgba, mapped, 4 * count);
+            __builtin_memcpy(out, mapped, bytes);
             b.unmap_memory(b.device, mem);
             ok = true;
         }
@@ -1180,6 +1178,62 @@ bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t co
         b.free_memory(b.device, mem, nullptr);
     b.destroy_buffer(b.device, buf, nullptr);
     return ok;
+}
+
+} // namespace
+
+// Reads `count` RGBA8 pixels (x, y pairs) of a title render target and logs them: a few
+// texels instead of a 33 MB dump, so it finishes before a boot that is about to end. Returns
+// false when the image cannot be read. An sRGB image gives its stored (encoded) bytes.
+bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba) {
+    ImageRef img{};
+    if (count == 0 || count > 16 || !resource_image(resource, &img) ||
+        (img.format != VK_FORMAT_R8G8B8A8_UNORM && img.format != VK_FORMAT_R8G8B8A8_SRGB))
+        return false;
+    VkBufferImageCopy c[16]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        c[i].bufferOffset = 4 * i;
+        c[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c[i].imageOffset = {static_cast<int32_t>(xy[2 * i]), static_cast<int32_t>(xy[2 * i + 1]), 0};
+        c[i].imageExtent = {1, 1, 1};
+    }
+    return read_back(img.image, c, count, 4 * count, rgba);
+}
+
+// Reads `count` (x, y) pixels of one mip and slice of a depth resource's image: the stored depth
+// (D32: the float's bits; D16: the 16-bit value) and the stencil (0 for formats without one).
+bool resource_probe_depth(const void* resource, const uint32_t* xy, uint32_t count, uint32_t mip,
+                          uint32_t layer, uint32_t* depth, uint32_t* stencil) {
+    ImageRef img{};
+    if (count == 0 || count > 16 || !resource_image(resource, &img) || mip >= img.mips ||
+        layer >= img.layers)
+        return false;
+    const VkImageAspectFlags aspects = depth_stencil_aspects(img.format);
+    if (aspects == 0)
+        return false;
+    // Depth and stencil copies at 4-byte strides (copies of depth-stencil aspects start at
+    // multiples of 4): depth words first, stencil words after.
+    VkBufferImageCopy c[32]{};
+    uint32_t n = 0;
+    for (uint32_t a = 0; a < 2; ++a) {
+        const VkImageAspectFlags aspect = a == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+        if ((aspects & aspect) == 0)
+            continue;
+        for (uint32_t i = 0; i < count; ++i, ++n) {
+            c[n].bufferOffset = 4 * (a * 16 + i);
+            c[n].imageSubresource = {aspect, mip, layer, 1};
+            c[n].imageOffset = {static_cast<int32_t>(xy[2 * i]), static_cast<int32_t>(xy[2 * i + 1]), 0};
+            c[n].imageExtent = {1, 1, 1};
+        }
+    }
+    uint32_t words[32] = {};
+    if (!read_back(img.image, c, n, sizeof words, words))
+        return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        depth[i] = img.format == VK_FORMAT_D16_UNORM ? words[i] & 0xffff : words[i];
+        stencil[i] = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 ? words[16 + i] & 0xff : 0;
+    }
+    return true;
 }
 
 bool resource_dump_ppm(const void* resource, const char* kind) {

@@ -907,6 +907,14 @@ void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format,
     return p;
 }
 
+// A pipeline cached for a draw's state serves another draw with the same target and depth
+// formats and depth writes (the read-only depth of a DSV turns writes off).
+static bool rdna_pipeline_fits(const Gpu* p, const RdnaDraw& d) {
+    return p->desc.color_format == d.format &&
+           p->desc.depth_format == (d.depth_image ? d.depth_format : 0u) &&
+           p->desc.depth_write == (d.depth_image ? d.depth.write : 0u);
+}
+
 static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     const auto& b = vkb::get();
     if (!b.graphics || (d.rect_list && (!b.geometry_shader || d.gs_params < 1 || d.gs_params > 8)) ||
@@ -918,7 +926,8 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     p->rdna = true;
     p->rect_list = d.rect_list;
     p->desc.color_format = d.format;
-    p->desc.depth_format = d.depth_image ? VK_FORMAT_D32_SFLOAT : 0;
+    p->desc.depth_format = d.depth_image ? d.depth_format : 0;
+    p->desc.depth_write = d.depth_image ? d.depth.write : 0;
     p->desc.push_bytes = 128;
     VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
     VkPipelineLayoutCreateInfo layout{};
@@ -1036,8 +1045,11 @@ static Gpu* create_rdna_pipeline(const RdnaDraw& d) {
     rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachmentFormats = &color;
-    if (d.depth_image)
-        rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    if (d.depth_image) {
+        rendering.depthAttachmentFormat = static_cast<VkFormat>(d.depth_format);
+        if (depth_stencil_aspects(rendering.depthAttachmentFormat) & VK_IMAGE_ASPECT_STENCIL_BIT)
+            rendering.stencilAttachmentFormat = rendering.depthAttachmentFormat;
+    }
     VkGraphicsPipelineCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     ci.pNext = &rendering;
@@ -1367,6 +1379,9 @@ static void record_rdna_draw(VkCommandBuffer cb, Gpu* cached, Gpu* target, const
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         info.pDepthAttachment = &da;
+        // D32S8: the same view is the stencil attachment (its contents loaded and kept).
+        if (depth_stencil_aspects(static_cast<VkFormat>(d.depth_format)) & VK_IMAGE_ASPECT_STENCIL_BIT)
+            info.pStencilAttachment = &da;
     }
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1410,8 +1425,7 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
     if (!l || !l->recording || !l->ownership->valid)
         return false;
     Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
-    if (cached && (cached->desc.color_format != d.format ||
-                   (cached->desc.depth_format != 0) != (d.depth_image != 0))) {
+    if (cached && !rdna_pipeline_fits(cached, d)) {
         release(cached);
         cached = nullptr;
     }
@@ -1452,8 +1466,8 @@ bool graphics_rdna_draw(CommandList* l, const RdnaDraw& d) {
         vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         vi.image = z->image;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = VK_FORMAT_D32_SFLOAT;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        vi.format = static_cast<VkFormat>(d.depth_format);
+        vi.subresourceRange = {depth_stencil_aspects(vi.format), d.depth_mip, 1, d.depth_layer, 1};
         const bool ok = vkb::get().create_image_view(vkb::get().device, &vi, nullptr, &z->view) == VK_SUCCESS &&
                         hold(l, z);
         depth_view = z->view;
@@ -1472,8 +1486,7 @@ bool graphics_rdna_draw_immediate(const RdnaDraw& d, uint32_t mode) {
     if (d.ps_textures || d.depth_image) // the diagnostic path has no recording to hold these
         return false;
     Gpu*& cached = *reinterpret_cast<Gpu**>(&d.cache[d.rect_list ? 1 : 0]);
-    if (cached && (cached->desc.color_format != d.format ||
-                   (cached->desc.depth_format != 0) != (d.depth_image != 0))) {
+    if (cached && !rdna_pipeline_fits(cached, d)) {
         release(cached);
         cached = nullptr;
     }
