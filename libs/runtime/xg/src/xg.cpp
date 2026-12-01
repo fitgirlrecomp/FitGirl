@@ -37,6 +37,22 @@
 // hand, x and y in texels (>> 2 for BC blocks). Answered in the layer's linear layout, the one
 // CopyIntoSubresource writes and d3d12_xs reads. Offsets it cannot describe (another plane, MSAA,
 // a mip or slice out of range) stop with a diagnostic instead of letting the title write elsewhere.
+// The computer is NOT a COM object (no QueryInterface): every title site releases it through
+// slot 1 (vtable +0x8: exe+0x14034428d after GetResourceTiling, exe+0x1416f7233 after
+// CopyIntoSubresource, exe+0x145121a8f after GetResourceLayout), and slot 2 is a method.
+// Slot 0 = AddRef is ASSUMED from the XDK header order (AddRef, Release, GetResourceLayout, ...),
+// which slots 1 and 2 match; no title call of slot 0 has been seen.
+// Method 2 (vtable +0x10): GetResourceLayout(this, XG_RESOURCE_LAYOUT*), result not checked.
+// Two title sites: the texture lock (exe+0x145121a84, under exe+0x144db7900 -> 0x145121690 for
+// textures with flags & 0x1f80 == 0x980) and the readback object (exe+0x140979c9f). Both hand it
+// a stack buffer of 0x1b40 bytes (each frame ends exactly at layout + 0x1b40) and read:
+// plane[0] + 0x10 (multiplied by the array slice), and for a mip SizeBytes (+0x00), OffsetBytes
+// (+0x08), Slice2DSizeBytes (+0x10) and PitchBytes (+0x1c). Before this the slot was our Release:
+// the computer was freed (and then "released" again through slot 1 = our AddRef on the freed
+// block) and the layout stayed uninitialized stack. The lock returned that garbage as the row
+// pitch; boot t11 crashed in exe+0x143259290 dividing it into a row stride of 0xfe00000 floats
+// (pitch 0x3f800000, i.e. the bits of 1.0f). Answered in the layer's linear layout, the one
+// CopyIntoSubresource writes, GetTexelElementOffsetBytes describes and d3d12_xs reads.
 // Other methods are diagnostic slots.
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
@@ -69,6 +85,40 @@ struct ResourceDesc { // D3D12_RESOURCE_DESC, 56 bytes
 };
 static_assert(sizeof(ResourceDesc) == 56);
 
+// XG_RESOURCE_LAYOUT as the title reads it (see GetResourceLayout above). Fields marked "read"
+// are read by the title; the others are named after the XDK header order (ASSUMED) and nothing
+// seen reads them.
+struct MipLevelLayout {
+    uint64_t size_bytes;          // read: one array slice of the mip, every depth slice
+    uint64_t offset_bytes;        // read: from the start of array slice 0
+    uint64_t slice_2d_size_bytes; // read: one depth slice
+    uint32_t pitch_pixels;
+    uint32_t pitch_bytes; // read: the lock's row pitch
+    uint8_t unknown[0x50];
+};
+static_assert(sizeof(MipLevelLayout) == 0x70);
+
+struct PlaneLayout {
+    uint32_t usage; // 1 = XG_PLANE_USAGE_DEFAULT (ASSUMED)
+    uint32_t pad;
+    uint64_t size_bytes;
+    uint64_t array_slice_stride; // read: exe+0x145121854 multiplies it by the array slice
+    uint8_t unknown[0x20];
+    MipLevelLayout mip[15];
+};
+static_assert(sizeof(PlaneLayout) == 0x6c8);
+
+struct ResourceLayout {
+    uint64_t size_bytes;
+    uint64_t base_alignment_bytes;
+    uint32_t mip_levels;
+    uint32_t planes;
+    PlaneLayout plane[4]; // the lock copies plane[n] out (n from its caller)
+    uint32_t dimension;
+    uint32_t pad;
+};
+static_assert(sizeof(ResourceLayout) == 0x1b40);
+
 constexpr HRESULT kOk = 0, kPointer = static_cast<HRESULT>(0x80004003),
                   kInvalidArg = static_cast<HRESULT>(0x80070057),
                   kOutOfMemory = static_cast<HRESULT>(0x8007000E);
@@ -90,6 +140,69 @@ uint32_t computer_release(Computer* c) {
     if (left == 0)
         HeapFree(GetProcessHeap(), 0, c);
     return left;
+}
+
+// Method 2: the whole layout, zeroed first (the title does not check the result, so nothing it
+// reads is ever left as its stack). Depth formats are not in the linear layout (see method 8):
+// stop rather than describe memory d3d12_xs never reads.
+HRESULT computer_resource_layout(Computer* c, ResourceLayout* out) {
+    if (out == nullptr)
+        return kPointer;
+    __builtin_memset(out, 0, sizeof *out);
+    const rt::FormatInfo f = rt::format_info(c->shape.format);
+    const uint32_t mips = rt::mip_count(c->shape);
+    const uint32_t subresources = rt::subresource_count(c->shape);
+    const uint64_t total = rt::layout_bytes(c->shape);
+    rt::SubresourceLayout next_slice{};
+    const bool ok = f.bytes != 0 && rt::depth_planes(c->shape.format).depth_bytes == 0 &&
+                    mips <= 15 && total != 0;
+    if (ok) {
+        out->size_bytes = total;
+        out->base_alignment_bytes = 512; // a multiple of the linear layout's subresource alignment
+        out->mip_levels = mips;
+        out->planes = 1;
+        out->dimension = c->shape.dimension;
+        PlaneLayout& p = out->plane[0];
+        p.usage = 1;
+        p.size_bytes = total;
+        // Array slices repeat the mip chain at a fixed stride (every subresource starts at a
+        // multiple of 512): the offset of slice 1, mip 0.
+        p.array_slice_stride = subresources > mips && rt::subresource_layout(c->shape, mips, &next_slice)
+                                   ? next_slice.offset
+                                   : (total + 511) & ~uint64_t{511};
+        for (uint32_t m = 0; m < mips; ++m) {
+            rt::SubresourceLayout l{};
+            rt::subresource_layout(c->shape, m, &l);
+            MipLevelLayout& ml = p.mip[m];
+            ml.size_bytes = l.bytes;
+            ml.offset_bytes = l.offset;
+            ml.slice_2d_size_bytes = l.slice_pitch;
+            ml.pitch_pixels = l.row_pitch / f.bytes * f.block;
+            ml.pitch_bytes = l.row_pitch;
+        }
+    }
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 32) || !ok)
+        Line()
+            .str("xg_xs.dll: GetResourceLayout #")
+            .dec(n)
+            .kv("dim", c->shape.dimension)
+            .kv("width", c->shape.width)
+            .kv("height", c->shape.height)
+            .kv("depth_or_array", c->shape.depth_or_array_size)
+            .kv("mips", mips)
+            .kv("format", c->shape.format)
+            .kv("bytes", total)
+            .kv("pitch0", out->plane[0].mip[0].pitch_bytes)
+            .kv("slice_stride", out->plane[0].array_slice_stride)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(ok ? "" : " (not describable: stop)")
+            .emit();
+    if (!ok)
+        rt::stub("xg_xs.dll", "GetResourceLayout (depth format or more than 15 mips)",
+                 __builtin_return_address(0), c->shape.dimension, c->shape.format, mips, 0);
+    return kOk;
 }
 
 // Method 8: copy one subresource of linear source data into the layer's layout.
@@ -285,8 +398,9 @@ HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
         return kOutOfMemory;
     static constinit uint32_t once = 0;
     rt::com::init_vtable_once(g_vt_computer, &once, [](void**) {
-        g_vt_computer[1] = reinterpret_cast<void*>(&computer_add_ref);
-        g_vt_computer[2] = reinterpret_cast<void*>(&computer_release);
+        g_vt_computer[0] = reinterpret_cast<void*>(&computer_add_ref);
+        g_vt_computer[1] = reinterpret_cast<void*>(&computer_release);
+        g_vt_computer[2] = reinterpret_cast<void*>(&computer_resource_layout);
         g_vt_computer[6] = reinterpret_cast<void*>(&computer_texel_offset);
         g_vt_computer[8] = reinterpret_cast<void*>(&computer_copy_into_subresource);
         g_vt_computer[10] = reinterpret_cast<void*>(&computer_resource_tiling);
