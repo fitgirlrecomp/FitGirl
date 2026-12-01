@@ -893,6 +893,8 @@ VkFormat vk_format_of(uint32_t dxgi) {
     case 41: return VK_FORMAT_R32_SFLOAT;
     case 54: return VK_FORMAT_R16_SFLOAT;
     case 61: return VK_FORMAT_R8_UNORM;
+    // A8_UNORM: the UI's text mask target (boot g1); A8_UNORM_KHR needs VK_KHR_maintenance5.
+    case 65: return vkb::get().a8_unorm ? VK_FORMAT_A8_UNORM_KHR : VK_FORMAT_UNDEFINED;
     case 87: return VK_FORMAT_B8G8R8A8_UNORM;
     case 91: return VK_FORMAT_B8G8R8A8_SRGB;
     default: return VK_FORMAT_UNDEFINED;

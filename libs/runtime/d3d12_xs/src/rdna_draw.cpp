@@ -682,9 +682,16 @@ const char* resolve_texture(CommandList* l, const DescriptorWords& words, uint32
             return "the draw samples its own render target";
         // The T#'s format may be the UNORM / SRGB twin of the image's (rt::view_format): the view
         // (graphics.cpp texture_image) then decodes as the T# says.
-        if (source.width != out.view.width || source.height != out.view.height ||
-            rt::view_format(static_cast<uint32_t>(source.format), out.view.format) != out.view.format)
+        uint32_t swizzle[4];
+        for (unsigned c = 0; c < 4; ++c)
+            swizzle[c] = static_cast<uint32_t>(out.view.swizzle[c]);
+        const uint32_t view_vk =
+            rt::render_target_sampled_view(static_cast<uint32_t>(source.format), static_cast<uint32_t>(out.view.format), swizzle);
+        if (source.width != out.view.width || source.height != out.view.height || view_vk == 0)
             return "T# does not match the render target at its address";
+        out.view.format = static_cast<VkFormat>(view_vk);
+        for (unsigned c = 0; c < 4; ++c)
+            out.view.swizzle[c] = static_cast<decltype(out.view.swizzle[0])>(swizzle[c]);
         out.image = reinterpret_cast<uint64_t>(source.image);
         out.owner = *held;
         {

@@ -21,6 +21,7 @@ struct Backend {
     bool update_after_bind = false; // sampled image and sampler descriptors
     bool geometry_shader = false; // geometryShader enabled (rect list emulation)
     bool sampler_anisotropy = false; // samplerAnisotropy enabled
+    bool a8_unorm = false; // VK_KHR_maintenance5 enabled and A8_UNORM_KHR is a sampled + blendable color attachment
     bool blend_32bit_float = false; // R32 / R32G32 / R32G32B32A32_SFLOAT all have COLOR_ATTACHMENT_BLEND
     float max_sampler_anisotropy = 1.0f;
     VkPhysicalDeviceLimits limits{};

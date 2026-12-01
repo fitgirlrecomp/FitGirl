@@ -207,6 +207,13 @@ bool create() {
         robustness.pNext = f12.pNext;
         f12.pNext = &robustness;
     }
+    // DXGI A8_UNORM render targets (the UI's text mask, boot g1) as VK_FORMAT_A8_UNORM_KHR.
+    VkPhysicalDeviceMaintenance5FeaturesKHR m5{};
+    m5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+    if (has_device_extension(enum_dev_ext, b.physical, "VK_KHR_maintenance5")) {
+        m5.pNext = f12.pNext;
+        f12.pNext = &m5;
+    }
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     f13.pNext = f12.pNext;
@@ -247,6 +254,24 @@ bool create() {
         enable_robustness.pNext = enable13.pNext;
         enable13.pNext = &enable_robustness;
     }
+    VkPhysicalDeviceMaintenance5FeaturesKHR enable_m5{};
+    enable_m5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
+    if (m5.maintenance5 == VK_TRUE) {
+        if (auto fmt = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+                gip(b.instance, "vkGetPhysicalDeviceFormatProperties"))) {
+            VkFormatProperties p{};
+            fmt(b.physical, VK_FORMAT_A8_UNORM_KHR, &p);
+            constexpr VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            b.a8_unorm = (p.optimalTilingFeatures & need) == need;
+        }
+    }
+    if (b.a8_unorm) {
+        enable_m5.maintenance5 = VK_TRUE;
+        enable_m5.pNext = enable13.pNext;
+        enable13.pNext = &enable_m5;
+    }
     enable12.pNext = &enable13;
     VkPhysicalDeviceFeatures2 enable2{};
     enable2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -275,7 +300,7 @@ bool create() {
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =
         has_device_extension(enum_dev_ext, b.physical, "VK_EXT_external_memory_host");
-    const char* device_ext[4];
+    const char* device_ext[5];
     uint32_t n_ext = 0;
     if (b.robust_buffers)
         device_ext[n_ext++] = "VK_EXT_robustness2";
@@ -285,6 +310,8 @@ bool create() {
         device_ext[n_ext++] = "VK_KHR_swapchain";
     if (b.external_memory_host)
         device_ext[n_ext++] = "VK_EXT_external_memory_host";
+    if (b.a8_unorm)
+        device_ext[n_ext++] = "VK_KHR_maintenance5";
     auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
         gip(b.instance, "vkGetPhysicalDeviceProperties2"));
     auto get_mem = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
