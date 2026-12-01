@@ -256,8 +256,21 @@ void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format,
                                    uint32_t height);
 // The final graphics pipeline object, for SetPipelineState (pipeline.cpp); false for any other.
 bool is_final_graphics_pipeline(const void* pso);
+// One 0x41 record of a graphics stage's metadata blob (pipeline.cpp parse_graphics_records):
+// kind 0x300 SRV, 0x302 CBV, 0x303 UAV (descriptors at a dword offset of the table whose address
+// the user SGPR `sgpr` receives from root parameter `param`), or 0x2 (a root constant of `param`
+// in `sgpr`: the UI shaders' sampler index).
+struct GfxRecord {
+    uint32_t kind, offset, param, sgpr, dwords;
+};
+constexpr uint32_t kGfxMaxRecords = 8;
 struct FinalStages {
     const uint32_t *vs, *ps;
+    // Metadata records per stage ([0] PS, [1] VS); records_ok false when either blob is absent or
+    // not in the observed layout (callers then keep their older assumptions).
+    GfxRecord records[2][kGfxMaxRecords];
+    uint32_t record_count[2];
+    bool records_ok;
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
     uint32_t vs_user_reads, ps_user_reads; // user SGPRs each stage reads before writing (mask)
@@ -428,6 +441,10 @@ bool bind_compute_tables(CommandList* list);
 // Type (D3D12_DESCRIPTOR_HEAP_TYPE), count and flags of one of our descriptor heaps; false for
 // anything else (descriptor_heap.cpp).
 bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flags);
+// One aligned dword inside a live descriptor heap's memory; false outside every heap.
+bool heap_read(uint64_t address, uint32_t* out);
+// GPU (= CPU) address of one of our descriptor heaps' memory; 0 for anything else.
+uint64_t heap_base(const void* heap);
 
 // View creation (views.cpp). `caller` is the title's return address, for diagnostics.
 void create_shader_resource_view(const void* resource, const void* desc, uint64_t dest,

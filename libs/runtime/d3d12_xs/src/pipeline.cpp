@@ -1121,6 +1121,42 @@ const char* pipeline_state_from_block(const uint32_t* w, PipelineState* out) {
     return nullptr;
 }
 
+// The 0x41 records of a graphics stage's metadata blob ("isa-meta", the blob after the stage's
+// code). Layout observed on the title's graphics pipelines (shader dump corpus): dword 0 = 2,
+// dword 1 = the blob size - 12, dwords 2-3 unknown, then records of 8 dwords from dword 4 up to
+// the 0x43 record; tag 0x41 is {0x41, kind, dword offset in the table, register, space,
+// param << 16 | sgpr << 8 | dwords, ~0, 0} as in compute blobs. Checked against draws: the
+// pipelines whose constant buffer V# was verified as the table's first four dwords carry
+// {0x302, offset 0, param 0, sgpr 8}; the UI's textured color-transform pipelines put a T#
+// first ({0x300, offset 0, 8 dwords} in the PS) and their VS's CBV record says offset 8. Kind 0x2
+// {param 1, sgpr 9} is that PS's sampler index (a root constant: param 1 holds root constants
+// in those draws). Records of other kinds are skipped (not used here); any record out of the
+// observed ranges makes the blob unusable. Evidence: derived findings, not this repository.
+static bool parse_graphics_records(const uint8_t* blob, uint64_t bytes, GfxRecord* out, uint32_t* count) {
+    *count = 0;
+    if (blob == nullptr || bytes < 16 || (bytes & 3) != 0)
+        return false;
+    const auto* w = reinterpret_cast<const uint32_t*>(blob);
+    const uint64_t n = bytes / 4;
+    if (w[0] != 2 || uint64_t{w[1]} + 12 != bytes)
+        return false;
+    for (uint64_t i = 4; i + 8 <= n; i += 8) {
+        if (w[i] == 0x43)
+            return true;
+        if (w[i] != 0x41)
+            continue;
+        const uint32_t kind = w[i + 1], dwords = w[i + 5] & 0xff, sgpr = (w[i + 5] >> 8) & 0xff,
+                       param = (w[i + 5] >> 16) & 0xff;
+        if (kind != 0x2 && kind != 0x300 && kind != 0x302 && kind != 0x303)
+            continue;
+        if ((w[i + 5] >> 24) != 0 || sgpr >= 16 || param >= 16 || w[i + 2] > 0x10000 ||
+            (kind != 0x2 && dwords != 4 && dwords != 8) || *count == kGfxMaxRecords)
+            return false;
+        out[(*count)++] = GfxRecord{kind, w[i + 2], param, sgpr, dwords};
+    }
+    return false; // no 0x43 end record
+}
+
 bool final_pipeline_stages(const void* pso, FinalStages* out) {
     if (!is_final_graphics_pipeline(pso))
         return false;
@@ -1165,6 +1201,11 @@ bool final_pipeline_stages(const void* pso, FinalStages* out) {
     out->vs_bytes = b->stage[1].word_count * 4;
     out->vs_params = b->stage[1].params;
     out->cache = cache;
+    // Metadata of stage k: the blob after its code (a, b, then {code, meta} per stage).
+    out->records_ok = true;
+    for (uint32_t k = 0; k < 2; ++k)
+        out->records_ok &= parse_graphics_records(b->blob[3 + 2 * k], b->bytes[3 + 2 * k],
+                                                  out->records[k], &out->record_count[k]);
     // A final pipeline's state block is one dword followed by a D3D12_BLEND_DESC (see the slot 55
     // comment); an ISA pipeline bound directly has no state: no blending, all channels written.
     out->depth = DepthState{};
