@@ -1096,6 +1096,70 @@ void list_dispatch_mesh(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
     stats::note_refusal("mesh dispatch (console slot 129): no mesh-shader path");
 }
 
+// Console slot 85: CopyTextureRegion(dst, x, y, z, src, src_box, flags), HYPOTHESIS from the call
+// shape (boot m1c, 361.4 s, right after the first mesh dispatches): exe+0x1404f49b7 passes two
+// D3D12_TEXTURE_COPY_LOCATIONs built by exe+0x14555e9e0 (resource +0, type +8: 0 subresource
+// index at +0x10, 1 placed footprint {offset +0x10, format +0x18, width, height, depth, row pitch
+// +0x28} whose pitch comes from XG GetResourceLayout), DstX/DstY from its record, DstZ 0, the
+// source box or null (whole subresource), and a trailing 0 (console flags?). No texture copy
+// path yet: decoded, logged and NOT recorded (the destination keeps its contents). The stub it
+// replaces ended the boot (exit 86).
+struct CopyLocation { // D3D12_TEXTURE_COPY_LOCATION
+    void* resource;
+    uint32_t type; // 0 SUBRESOURCE_INDEX, 1 PLACED_FOOTPRINT
+    uint32_t pad;
+    union {
+        uint32_t subresource;
+        struct {
+            uint64_t offset;
+            uint32_t format, width, height, depth, row_pitch;
+        } footprint;
+    };
+};
+static_assert(sizeof(CopyLocation) == 0x30);
+
+void list_copy_texture_region_x(CommandList* l, const CopyLocation* dst, uint32_t x, uint32_t y, uint32_t z,
+                                const CopyLocation* src, const uint32_t* box, uint32_t flags) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (!rt::should_log(n, 16))
+        return;
+    const auto describe = [](Line& line, const char* side, const CopyLocation* c) {
+        ResourceDesc d{};
+        uint64_t address = 0;
+        line.str(" ").str(side);
+        if (c == nullptr || !resource_info(c->resource, &address, &d)) {
+            line.str("=unknown");
+            return;
+        }
+        line.kv("type", c->type)
+            .kv("dim", d.dimension)
+            .kv("width", d.width)
+            .kv("height", d.height)
+            .kv("mips", d.mip_levels)
+            .kv("format", d.format)
+            .kv("address", address);
+        if (c->type == 0)
+            line.kv("subresource", c->subresource);
+        else
+            line.kv("fp_offset", c->footprint.offset)
+                .kv("fp_format", c->footprint.format)
+                .kv("fp_width", c->footprint.width)
+                .kv("fp_height", c->footprint.height)
+                .kv("fp_pitch", c->footprint.row_pitch);
+    };
+    Line line;
+    line.str("d3d12_xs.dll: console CopyTextureRegion (slot 85) #").dec(n).kv("x", x).kv("y", y).kv("z", z);
+    describe(line, "dst", dst);
+    describe(line, "src", src);
+    if (box != nullptr)
+        line.kv("box_l", box[0]).kv("box_t", box[1]).kv("box_r", box[3]).kv("box_b", box[4]);
+    line.kv("flags", flags)
+        .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+        .str(" NOT RECORDED: no texture copy path")
+        .emit();
+}
+
 // 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
 void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
     static constinit uint64_t calls = 0;
@@ -1131,6 +1195,7 @@ void list_setup() {
     g_vt_list[43] = reinterpret_cast<void*>(&list_set_compute_root_srv);
     g_vt_list[45] = reinterpret_cast<void*>(&list_set_compute_root_uav);
     g_vt_list[80] = reinterpret_cast<void*>(&list_dispatch_x);
+    g_vt_list[85] = reinterpret_cast<void*>(&list_copy_texture_region_x);
     g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
