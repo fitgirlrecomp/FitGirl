@@ -90,6 +90,9 @@ TEST_CASE("RDNA draws: integer render targets are cleared with integer values, n
     CHECK(rt::clear_value_kind(107) == 1); // R32G32B32A32_UINT (boot a5)
     CHECK(rt::clear_value_kind(98) == 1);  // R32_UINT
     CHECK(rt::clear_value_kind(13) == 1);  // R8_UINT
+    CHECK(rt::clear_value_kind(41) == 1);  // R8G8B8A8_UINT
+    CHECK(rt::clear_value_kind(101) == 1); // R32G32_UINT (boot a7)
+    CHECK(rt::clear_value_kind(42) == 2);  // R8G8B8A8_SINT
     CHECK(rt::clear_value_kind(99) == 2);  // R32_SINT
     CHECK(rt::clear_value_kind(37) == 0);
     CHECK(rt::clear_value_kind(83) == 0);

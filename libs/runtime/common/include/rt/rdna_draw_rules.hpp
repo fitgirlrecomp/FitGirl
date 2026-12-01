@@ -87,9 +87,9 @@ constexpr uint32_t render_target_sampled_view(uint32_t image, uint32_t view, uin
 // unsigned integers, 2 as signed integers (D3D12 converts the color to the integer format).
 constexpr uint32_t clear_value_kind(uint32_t vk) {
     switch (vk) {
-    case 13: case 74: case 81: case 95: case 98: case 101: case 104: case 107: // *_UINT
+    case 13: case 41: case 74: case 81: case 95: case 98: case 101: case 104: case 107: // *_UINT
         return 1;
-    case 14: case 75: case 82: case 96: case 99: case 102: case 105: case 108: // *_SINT
+    case 14: case 42: case 75: case 82: case 96: case 99: case 102: case 105: case 108: // *_SINT
         return 2;
     default:
         return 0;
