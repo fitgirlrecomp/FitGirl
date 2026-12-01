@@ -23,6 +23,7 @@ typedef int (*list_create_fn)(object*, const void*, object*, void*, const void*,
 typedef void (*sync_fn)(object*, unsigned long long, unsigned long long, unsigned long long, unsigned long long);
 typedef unsigned (*type_fn)(object*);
 typedef void (*mesh_fn)(object*, unsigned, unsigned, unsigned);
+typedef void (*ctr_fn)(object*, const void*, unsigned, unsigned, unsigned, const void*, const void*, unsigned);
 typedef struct { unsigned dim; unsigned long long align, width; unsigned height; unsigned short depth, mips;
                  unsigned format, count, quality, layout, flags; } res_desc;
 typedef int (*placed_fn)(object*, unsigned long long, const res_desc*, unsigned, const void*, const void*, void**);
@@ -123,6 +124,13 @@ void start(void) {
              * refused, not a stub that ends the process; the list still closes. */
             ((mesh_fn)l->vtable[129])(l, 0x5c, 1, 1);
             pass &= ok("v14 mesh dispatch (slot 129) returns", 1);
+            /* Slot 85, the title's CopyTextureRegion form (exe+0x1404f49b7, boot m1c): decoded and
+             * logged, not recorded yet; it must return (a stub ended the process). */
+            {
+                unsigned long long dst_loc[6] = {0}, src_loc[6] = {0};
+                ((ctr_fn)l->vtable[85])(l, dst_loc, 0, 0, 0, src_loc, 0, 0);
+                pass &= ok("v14 CopyTextureRegion (slot 85) returns", 1);
+            }
             pass &= ok("v14 Close", ((reset_fn)l->vtable[9])(l) == 0);
             pass &= ok("v14 second Close fails", ((reset_fn)l->vtable[9])(l) != 0);
             /* A sync after Close must record nothing (the T2 negative control removes this guard). */

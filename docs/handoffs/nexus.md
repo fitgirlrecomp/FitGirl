@@ -14,6 +14,18 @@
 - Route launcher: out/m1-boot.sh <label> [extra steps] (BOOT_DLLSET required): the t15 route.
 - Vulkan's "loading screen" with the stinger (c23) is the boot_loading phase (~40-135 s, before
   the setup screens), not the main loading screen after the legal terms.
+- **m1a** (runs/boot-20261201T114125Z-m1a, DLL set *-m1-9d31fcc): past the t15 depth clear
+  (D32S8 image made); saves at 758.6 s; dark navy + spinner (bottom right); **stop 804.8 s,
+  d3d12_xs console list slot 129** (+0x408) (0x5c, 1, 1) from wrapper exe+0x14555e640 after a
+  one-stage ISA graphics PSO (no VS) on a depth-only 2048x2048 R32G8X24: mesh dispatch shape
+  (HYPOTHESIS). **f1bf40d** (cross-owner) refuses it like an unrecordable RDNA draw; fixture v14,
+  negative control = the m1a DLL ends on the stub. Posted on RAI-22 (Vulkan) and RAI-25 (Helios).
+- color-load changed every setup-screen hash (backgrounds, video); hashes are identical between
+  runs of one build (m1a = m1b). LEGAL NOTICES' PHOTOSENSITIVITY item counts down 5..1 and drops
+  DOWN meanwhile (m1b lost sync there; killed). Route now hash-gated with both renderings'
+  hashes + timeouts + a hash-free anchor for the first setup screen + driver step
+  `until:BUTTON:MS:S:N:REGEX` (out/driver.py; also: the rest of a batch after a match is no
+  longer dropped). Atlas's bin/boot-release.sh validator does not know `until` yet.
 
 
 Branch `nexus/progression` (worktree /home/raineri/fitgirl-work/nexus, from `main` @ 74b85dd).

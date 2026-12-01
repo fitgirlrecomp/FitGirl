@@ -20,6 +20,7 @@ v13 console CreateCommandList observed=1 expected=1 ok
 v13 inline put (+0x18) and limit (+0x28) are zero observed=1 expected=1 ok
 v13 GetType is DIRECT observed=1 expected=1 ok
 v14 mesh dispatch (slot 129) returns observed=1 expected=1 ok
+v14 CopyTextureRegion (slot 85) returns observed=1 expected=1 ok
 v14 Close observed=1 expected=1 ok
 v14 second Close fails observed=1 expected=1 ok
 v14 list Release -> 0 observed=1 expected=1 ok
