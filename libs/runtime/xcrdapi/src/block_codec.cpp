@@ -7,6 +7,9 @@
 // XCRDAPI_TEST_BLOCK_CODEC=identity (tests only, never set in boots): an identity "codec" (output
 // = input, sizes must match) so fixtures can exercise staging, the zlib intermediate and delivery
 // without a real decoder.
+// XCRDAPI_TEST_BLOCK_CODEC=zero (diagnostic boots only, never a fix): every mode "decodes" to zero
+// blocks and succeeds, to tell whether the title waits on the refused requests' status (the
+// LEGAL NOTICES screen without CONTINUE, boots t5/t6) or only lacks their texels.
 #include <rt/diag.hpp>
 
 #include "storage.hpp"
@@ -16,27 +19,33 @@ extern "C" __declspec(dllimport) rt::DWORD GetEnvironmentVariableA(const char*, 
 namespace ds {
 
 namespace {
-bool test_identity() {
-    static constinit int state = 0; // 0 unknown, 1 off, 2 on
-    if (state == 0) {
+enum class TestCodec { unknown, off, identity, zero };
+bool is(const char* v, rt::DWORD n, const char* want) { // no CRT: compared by hand
+    rt::DWORD k = 0;
+    while (want[k] != 0)
+        ++k;
+    bool same = n == k;
+    for (rt::DWORD i = 0; same && i < k; ++i)
+        same = v[i] == want[i];
+    return same;
+}
+TestCodec test_codec() {
+    static constinit TestCodec state = TestCodec::unknown;
+    if (state == TestCodec::unknown) {
         char v[16] = {};
         const rt::DWORD n = GetEnvironmentVariableA("XCRDAPI_TEST_BLOCK_CODEC", v, sizeof v);
-        const char* want = "identity"; // no CRT: compared by hand
-        bool same = n == 8;
-        for (int i = 0; same && i < 8; ++i)
-            same = v[i] == want[i];
-        state = same ? 2 : 1;
-        if (state == 2)
-            rt::Line().str("XCRDAPI.dll: XCRDAPI_TEST_BLOCK_CODEC=identity (tests only)").emit();
+        state = is(v, n, "identity") ? TestCodec::identity : is(v, n, "zero") ? TestCodec::zero : TestCodec::off;
+        if (state != TestCodec::off)
+            rt::Line().str("XCRDAPI.dll: XCRDAPI_TEST_BLOCK_CODEC=").str(v).str(" (tests / diagnostics only)").emit();
     }
-    return state == 2;
+    return state;
 }
 } // namespace
 
 // Checked before any I/O, so an unsupported mode is refused as before (ERROR_NOT_SUPPORTED, no
 // read; regression fixture wine_xcrdapi_queue "unsupported BCPack reported").
 bool block_decode_supported(unsigned mode, size_t src_size, size_t dst_size) {
-    if (test_identity())
+    if (test_codec() != TestCodec::off)
         return true;
     static constinit uint32_t logged = 0; // one bit per mode
     if (mode < 16 && !(__atomic_fetch_or(&logged, 1u << mode, __ATOMIC_RELAXED) & (1u << mode)))
@@ -48,6 +57,10 @@ bool block_decode_supported(unsigned mode, size_t src_size, size_t dst_size) {
 HRESULT block_decode(unsigned mode, const void* src, size_t src_size, void* dst, size_t dst_size) {
     if (!block_decode_supported(mode, src_size, dst_size))
         return kUnsupported;
+    if (test_codec() == TestCodec::zero) {
+        __builtin_memset(dst, 0, dst_size);
+        return kOk;
+    }
     if (src_size != dst_size) // the identity codec
         return kInvalidArg;
     __builtin_memcpy(dst, src, dst_size);
