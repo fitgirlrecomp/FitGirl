@@ -1266,6 +1266,22 @@ void list_copy_resource_x(CommandList* l, void* dst, void* src, uint32_t flags) 
         .str(" NOT RECORDED: no texture copy path").emit();
 }
 
+// Console slot 148: (bytes, alignment) -> memory of the list's allocator, from XboxBvhBuilder.dll
+// (+0x20ec9, boot a9 466.9 s): it asks for n * 40 bytes aligned to 16, writes the returned
+// address into its dispatch arguments as a GPU address, and on null throws E_FAIL (OutputDebug
+// string, then its HRESULT raise). The console returns command-buffer memory, CPU address == GPU
+// address; here: allocator_transient(), valid until the allocator's Reset. HYPOTHESIS: the third
+// argument (a pointer, not read by the caller afterwards) is not used; it is logged.
+void* list_allocate_transient_x(CommandList* l, uint64_t bytes, uint64_t align, const void* third) {
+    void* p = allocator_transient(l->allocator, bytes, align);
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 16) || p == nullptr)
+        Line().str("d3d12_xs.dll: console list slot 148 (transient memory)").kv("bytes", bytes)
+            .kv("align", align).kv("third", reinterpret_cast<uint64_t>(third)).kv("address", reinterpret_cast<uint64_t>(p))
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0))).emit();
+    return p;
+}
+
 // 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
 void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
     static constinit uint64_t calls = 0;
@@ -1304,6 +1320,7 @@ void list_setup() {
     g_vt_list[61] = reinterpret_cast<void*>(&list_execute_indirect);
     g_vt_list[85] = reinterpret_cast<void*>(&list_copy_texture_region_x);
     g_vt_list[86] = reinterpret_cast<void*>(&list_copy_resource_x);
+    g_vt_list[148] = reinterpret_cast<void*>(&list_allocate_transient_x);
     g_vt_list[101] = reinterpret_cast<void*>(&list_toggle_101);
     g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);

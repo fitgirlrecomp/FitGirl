@@ -33,10 +33,16 @@ struct CommandAllocator {
     // Console slot 9 (allocator.cpp): the title's memory callback and its context, recorded only.
     void* memory_callback;
     void* memory_context;
+    // Console list slot 148 (allocator.cpp allocator_transient): memory handed out from the
+    // allocator, valid until its Reset (D3D12: only after the GPU is done) or release.
+    struct TransientChunk* transient;
 };
 void allocator_setup();
 // The next reusable command buffer of `a`, allocating one when none is left. Null on failure.
 VkCommandBuffer allocator_take(CommandAllocator* a);
+// Transient memory of the allocator's lists (console list slot 148): `bytes` aligned to `align`
+// (a power of two up to 64 KiB), CPU address == GPU address; null when it cannot be had.
+void* allocator_transient(CommandAllocator* a, uint64_t bytes, uint64_t align);
 HRESULT create_command_allocator(uint32_t type, const void* riid, void** out);
 
 // Console graphics command list (commandlist.cpp). The title's inlined code reads the list

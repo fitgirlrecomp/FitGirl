@@ -18,10 +18,31 @@ extern "C" {
 __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, rt::DWORD, size_t);
 __declspec(dllimport) rt::BOOL HeapFree(void*, rt::DWORD, void*);
+__declspec(dllimport) void* VirtualAlloc(void*, size_t, rt::DWORD, rt::DWORD);
+__declspec(dllimport) rt::BOOL VirtualFree(void*, size_t, rt::DWORD);
 }
 
 namespace d3d {
+
+// A block of committed read/write pages; chunks chain from the allocator, the newest first.
+struct TransientChunk {
+    TransientChunk* next;
+    uint8_t* base;
+    uint64_t bytes, used;
+};
+
 namespace {
+
+void transient_free(CommandAllocator* a) {
+    for (TransientChunk* c = a->transient; c != nullptr;) {
+        TransientChunk* next = c->next;
+        VirtualFree(c->base, 0, 0x8000 /* MEM_RELEASE */);
+        HeapFree(GetProcessHeap(), 0, c);
+        c = next;
+    }
+    a->transient = nullptr;
+}
+
 
 using namespace rt::com;
 using rt::Line;
@@ -40,6 +61,7 @@ uint32_t allocator_release(CommandAllocator* a) {
     if (left == 0) {
         const auto& b = vkb::get();
         b.destroy_command_pool(b.device, a->pool, nullptr); // frees its command buffers too
+        transient_free(a);
         if (a->buffers != nullptr)
             HeapFree(GetProcessHeap(), 0, a->buffers);
         HeapFree(GetProcessHeap(), 0, a);
@@ -63,11 +85,41 @@ HRESULT allocator_reset(CommandAllocator* a) {
     if (r == VK_SUCCESS) {
         ++a->generation;
         a->used = 0; // every buffer is back in the initial state and reusable
+        for (TransientChunk* c = a->transient; c != nullptr; c = c->next)
+            c->used = 0; // the GPU is done with the lists: their transient memory is reusable
     }
     return r == VK_SUCCESS ? kOk : kFail;
 }
 
 } // namespace
+
+void* allocator_transient(CommandAllocator* a, uint64_t bytes, uint64_t align) {
+    if (a == nullptr || bytes == 0 || align == 0 || (align & (align - 1)) != 0 || align > 0x10000 ||
+        bytes > (256ull << 20))
+        return nullptr;
+    for (TransientChunk* c = a->transient; c != nullptr; c = c->next) {
+        const uint64_t at = (c->used + align - 1) & ~(align - 1);
+        if (at <= c->bytes && bytes <= c->bytes - at) {
+            c->used = at + bytes;
+            return c->base + at;
+        }
+    }
+    constexpr uint64_t kChunk = 1ull << 20;
+    const uint64_t size = bytes > kChunk ? (bytes + 0xffff) & ~0xffffull : kChunk;
+    auto* c = static_cast<TransientChunk*>(HeapAlloc(GetProcessHeap(), 0, sizeof(TransientChunk)));
+    if (c == nullptr)
+        return nullptr;
+    c->base = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, 0x3000 /* COMMIT | RESERVE */, 0x04 /* RW */));
+    if (c->base == nullptr) {
+        HeapFree(GetProcessHeap(), 0, c);
+        return nullptr;
+    }
+    c->bytes = size;
+    c->used = bytes; // VirtualAlloc returns 64 KiB-aligned memory
+    c->next = a->transient;
+    a->transient = c;
+    return c->base;
+}
 
 VkCommandBuffer allocator_take(CommandAllocator* a) {
     if (a->used < a->count)

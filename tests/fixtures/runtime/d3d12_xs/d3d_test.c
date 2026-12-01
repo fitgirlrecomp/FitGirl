@@ -140,6 +140,20 @@ void start(void) {
                 ((cr_fn)l->vtable[86])(l, 0, 0, 0);
                 pass &= ok("v14 CopyResource (slot 86) returns", 1);
             }
+            /* Slot 148, XboxBvhBuilder.dll's transient memory (+0x20ec9, boot a9): n * 40 bytes
+             * aligned to 16; writable, aligned, distinct per call (null makes the caller throw). */
+            {
+                typedef void* (*tm_fn)(object*, unsigned long long, unsigned long long, void*);
+                unsigned char* m1 = (unsigned char*)((tm_fn)l->vtable[148])(l, 0x280, 0x10, 0);
+                unsigned char* m2 = (unsigned char*)((tm_fn)l->vtable[148])(l, 0x28, 0x100, 0);
+                int good = m1 && m2 && ((unsigned long long)m1 & 0xf) == 0 && ((unsigned long long)m2 & 0xff) == 0 &&
+                           (m2 >= m1 + 0x280 || m2 + 0x28 <= m1);
+                if (good) {
+                    m1[0] = 1; m1[0x27f] = 2; m2[0x27] = 3;
+                    good = m1[0] == 1 && m1[0x27f] == 2 && m2[0x27] == 3;
+                }
+                pass &= ok("v14 transient memory (slot 148): aligned, writable, disjoint", good);
+            }
             /* Slot 101 (2, 1) / (2, 0), the title's toggle around batches of 3+ clears: ignored. */
             ((toggle_fn)l->vtable[101])(l, 2, 1);
             ((toggle_fn)l->vtable[101])(l, 2, 0);

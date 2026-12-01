@@ -22,6 +22,7 @@ v13 GetType is DIRECT observed=1 expected=1 ok
 v14 mesh dispatch (slot 129) returns observed=1 expected=1 ok
 v14 CopyTextureRegion (slot 85) returns observed=1 expected=1 ok
 v14 CopyResource (slot 86) returns observed=1 expected=1 ok
+v14 transient memory (slot 148): aligned, writable, disjoint observed=1 expected=1 ok
 v14 clear-batch toggle (slot 101) returns observed=1 expected=1 ok
 v14 ExecuteIndirect (slot 61) returns observed=1 expected=1 ok
 v14 Close observed=1 expected=1 ok
