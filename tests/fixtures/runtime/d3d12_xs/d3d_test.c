@@ -345,6 +345,48 @@ void start(void) {
                 pass &= ok("v20 integer SRV (not encodable): null T#; neighbour slot kept", z && kept);
                 ((refcount_fn)theap->vtable[2])(theap);
             }
+            /* v20b texture UAVs (CreateUnorderedAccessView, slot 19) leave a storage T# (linear, one
+               mip): a Texture3D UAV of a 32x32x8 R32_UINT texture (the title's compute programs write
+               such a 3D texture through a table entry, RAI-14), a Texture2D UAV of the RGBA8 texture
+               (the SRV's words), and a Texture1DArray UAV (outside the encoder: zeros). */
+            res_desc vol = {4, 0, 32, 32, 8, 1, 42, 1, 0, 0, 4};
+            object* vr = 0;
+            static unsigned char uv[32 * 3] __attribute__((aligned(64)));
+            for (unsigned i = 0; i < sizeof uv; ++i)
+                uv[i] = 0xAB;
+            unsigned uh[8] = {0, 3, 1, 1, (unsigned)(unsigned long long)uv, (unsigned)((unsigned long long)uv >> 32), sizeof uv, 0};
+            object* uheap = 0;
+            if (((committed_fn)dev->vtable[127])(dev, props, 8, &vol, 0, 0, 0, 0, 0, resource_iid, (void**)&vr) == 0 && vr &&
+                ((heap_create_fn)dev->vtable[14])(dev, uh, heap_iid, (void**)&uheap) == 0 && uheap) {
+                typedef void (*uav_fn)(object*, const void*, const void*, const void*, unsigned long long);
+                const unsigned uav3d[10] = {42, 8, 0, 0, 0xffffffffu, 0, 0, 0, 0, 0};
+                const unsigned uav2d[10] = {28, 4, 0, 0, 0, 0, 0, 0, 0, 0};
+                const unsigned uav1da[10] = {42, 3, 0, 0, 1, 0, 0, 0, 0, 0};
+                ((uav_fn)dev->vtable[19])(dev, vr, 0, uav3d, (unsigned long long)uv);
+                ((uav_fn)dev->vtable[19])(dev, cr, 0, uav2d, (unsigned long long)uv + 32);
+                ((uav_fn)dev->vtable[19])(dev, vr, 0, uav1da, (unsigned long long)uv + 64);
+                const unsigned long long vva = ((gpuva_fn)vr->vtable[11])(vr) >> 8;
+                const unsigned want3d[8] = {(unsigned)vva, (unsigned)((vva >> 32) & 0xff) | (20u << 20) | (3u << 30),
+                                            (31u >> 2) | (31u << 14) | (1u << 31), 0x204u | (10u << 28), 7, 0, 0, 0};
+                const unsigned long long cva = (unsigned long long)p >> 8;
+                const unsigned want2d[8] = {(unsigned)cva, (unsigned)((cva >> 32) & 0xff) | (56u << 20) | (3u << 30),
+                                            (255u >> 2) | (255u << 14) | (1u << 31), 0xfacu | (9u << 28), 0, 0, 0, 0};
+                const unsigned* g3 = (const unsigned*)uv;
+                const unsigned* g2 = (const unsigned*)(uv + 32);
+                int w3 = 1, w2 = 1, z1 = 1;
+                for (unsigned i = 0; i < 8; ++i)
+                    w3 &= g3[i] == want3d[i], w2 &= g2[i] == want2d[i];
+                for (unsigned i = 0; i < 32; ++i)
+                    z1 &= uv[64 + i] == 0;
+                pass &= ok("v20b Texture3D UAV of a 32x32x8 R32_UINT texture: slot holds its storage T#", w3);
+                pass &= ok("v20b Texture2D UAV of the RGBA8 texture: the SRV's T# words", w2);
+                pass &= ok("v20b Texture1DArray UAV (outside the encoder): null T#", z1);
+                ((refcount_fn)uheap->vtable[2])(uheap);
+            } else {
+                pass &= ok("v20b 3D texture and UAV heap", 0);
+            }
+            if (vr)
+                ((refcount_fn)vr->vtable[2])(vr);
             /* Views from a later mip / slice: a 64x64 RGBA8 texture with 7 mips and 4 slices. In the
                layer's linear layout (each subresource at a 256-byte multiple) mip 2 of slice 0 is at
                20480 and the slice stride is 22528 (computed by hand: 16384, 4096, 1024, 256, 64, 16,

@@ -184,6 +184,7 @@ struct CensusEntry {
 };
 constexpr const char* kEncoded = "encoded";
 constexpr const char* kEncodedRebased = "encoded, rebased at the first mip / slice";
+constexpr const char* kUavEncoded = "UAV: storage T# (linear)"; // texture UAVs share the census
 constexpr unsigned kCensus = 128;
 constinit CensusEntry g_census[kCensus] = {};
 constinit void* g_census_lock = nullptr;
@@ -318,7 +319,7 @@ void srv_census_dump() {
         if (e.why == nullptr)
             break;
         Line()
-            .str(e.why == kEncoded || e.why == kEncodedRebased
+            .str(e.why == kEncoded || e.why == kEncodedRebased || e.why == kUavEncoded
                      ? "d3d12_xs.dll: srv census: T# (linear)"
                      : "d3d12_xs.dll: srv census: no T#")
             .kv("format", e.format)
@@ -406,6 +407,65 @@ void encode_srv_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc&
     stats::add(stats::kSrvEncoded);
 }
 
+// The guest bytes of a texture UAV: an RDNA2 storage T# of the view's mip (rt::encode_texture_uav),
+// in the layer's linear layout, so a compute program's image_load / image_store (translated as
+// linear addressing of the texel memory) reaches the texels. The title copies these bytes into its
+// descriptor tables itself (not through CopyDescriptors: the tables' canonical entries stay empty):
+// its dispatched compute programs read their UAV from such a table (Helios, RAI-14: 311b9e5f's u6,
+// a 3D R32_UINT texture; 69d96b2f / 653c7925, 1D). Encoded: Texture1D / 2D / 2DArray / 3D views of
+// one mip over all the resource's slices (2D array: from slice 0; at mip 0 only, other mips of an
+// array are not contiguous) or depth (3D: all W slices of the mip), plane 0, one sample. Anything
+// else stays zero (a null T#), counted in the view census with a "UAV:" reason.
+void encode_uav_bytes(const uint8_t* desc, uint64_t address, const ResourceDesc& rd, const HeapSlot& slot) {
+    uint32_t w[8] = {};
+    __builtin_memcpy(w, desc, sizeof w);
+    const uint32_t format = w[0] != 0 ? w[0] : rd.format, dim = w[1], mip = w[2];
+    // Union at +8: Texture1D {MipSlice}; Texture2D {MipSlice, PlaneSlice}; Texture2DArray {MipSlice,
+    // FirstArraySlice, ArraySize, PlaneSlice}; Texture3D {MipSlice, FirstWSlice, WSize}.
+    const uint32_t first = dim == 5 || dim == 8 ? w[3] : 0, count = dim == 5 || dim == 8 ? w[4] : 1,
+                   plane = dim == 4 ? w[3] : dim == 5 ? w[5] : 0;
+    const uint32_t mips = rd.mip_levels != 0 ? rd.mip_levels : 1;
+    const uint32_t slices = rd.depth_or_array_size != 0 ? rd.depth_or_array_size : 1;
+    const uint32_t width = static_cast<uint32_t>(rd.width >> mip) != 0 ? static_cast<uint32_t>(rd.width >> mip) : 1;
+    const uint32_t height = dim == 2 ? 1 : ((rd.height >> mip) != 0 ? rd.height >> mip : 1);
+    const uint32_t depth = dim == 8 ? ((slices >> mip) != 0 ? slices >> mip : 1) : dim == 5 ? count : 1;
+    const uint32_t type = dim == 2 ? 8 : dim == 4 ? 9 : dim == 5 ? 13 : dim == 8 ? 10 : 0;
+    const char* why = type == 0 ? "UAV: view dimension (1D / 2D / 2D array / 3D only)"
+                      : rd.sample_count > 1 ? "UAV: multisampled resource"
+                      : plane != 0          ? "UAV: plane slice not 0"
+                      : mip >= mips         ? "UAV: mip slice"
+                      : first != 0 || (dim == 5 && (count == 0 || count > slices)) ||
+                              (dim == 8 && count != 0xffffffffu && count != depth)
+                          ? "UAV: first slice not 0 or not every depth slice"
+                      : dim == 5 && mip != 0 ? "UAV: a later mip of an array (slices not contiguous)"
+                      : slot.increment < 32 ? "UAV: descriptor slot smaller than a T#"
+                                            : nullptr;
+    uint64_t base = address;
+    if (why == nullptr && mip != 0) {
+        const rt::TextureShape shape{rd.dimension, rd.width, rd.height, static_cast<uint16_t>(slices),
+                                     static_cast<uint16_t>(mips), rd.format};
+        rt::SubresourceLayout at{};
+        if (rd.mip_levels == 0 || !rt::subresource_layout(shape, mip, &at))
+            why = "UAV: no layout for the mip";
+        else
+            base = address + at.offset;
+    }
+    uint32_t t[8] = {};
+    if (why == nullptr && !rt::encode_texture_uav(rt::TextureUav{base, format, type, width, height, depth}, t))
+        why = "UAV: format, address or size outside the T# encoder";
+    if (why != nullptr) {
+        static constinit uint64_t refused = 0;
+        srv_census_note(why, format, dim, rd.layout);
+        if (rt::should_log(rt::bump(&refused), 16))
+            Line().str("d3d12_xs.dll: CreateUnorderedAccessView: storage T# NOT encoded (null descriptor left): ")
+                .str(why).kv("format", format).kv("dim", dim).kv("width", rd.width).kv("height", rd.height)
+                .kv("depth", rd.depth_or_array_size).kv("mip", mip).kv("address", address).emit();
+        return;
+    }
+    __builtin_memcpy(slot.guest, t, sizeof t);
+    srv_census_note(kUavEncoded, format, dim, rd.layout);
+}
+
 // A texture SRV of a 1D or 3D resource: no encoder, the bytes stay zero (a null T#).
 void note_unencoded_texture(const uint8_t* desc, const ResourceDesc& rd) {
     uint32_t w[2] = {};
@@ -479,6 +539,8 @@ void write_resource_view(const ViewCall& v, const void* resource, const void* de
         note_unencoded_texture(static_cast<const uint8_t*>(desc), rd);
     if (wants == 1 && (v.type == ViewType::srv || v.type == ViewType::uav))
         encode_buffer_bytes(v, static_cast<const uint8_t*>(desc), address, slot);
+    if (v.type == ViewType::uav && wants >= 2 && wants <= 4)
+        encode_uav_bytes(static_cast<const uint8_t*>(desc), address, rd, slot);
     CanonicalDescriptor* c = slot.canonical;
     *c = CanonicalDescriptor{};
     c->kind = wants == 1 ? v.buffer_kind : v.texture_kind;

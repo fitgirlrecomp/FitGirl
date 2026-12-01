@@ -281,3 +281,87 @@ TEST_CASE("rebased texture views: exact for one slice or whole mip chains, refus
     REQUIRE(rt::subresource_layout({3, 32, 32, 2, 6, 28}, 1 * 6 + 0, &b));
     CHECK(a.offset != first.offset + b.offset);
 }
+
+// rt::encode_texture_uav: the storage T# of a texture UAV, read by the translator's image_load /
+// image_store emulation (Helios, d3d12_xs rdna_table_entry: base, DATA_FORMAT, WIDTH, HEIGHT, TYPE,
+// SW_MODE, DEPTH). Decoded here field by field with those same formulas.
+namespace {
+struct UavFields {
+    uint64_t base;
+    uint32_t format, width, height, type, sw_mode, depth, last_level, sel;
+};
+UavFields uav_fields(const uint32_t* w) {
+    UavFields f{};
+    f.base = (w[0] | (uint64_t{w[1] & 0xff} << 32)) << 8;
+    f.format = (w[1] >> 20) & 0x1ff;
+    f.width = (((w[1] >> 30) & 3) | (w[2] & 0x3fff) << 2) + 1;
+    f.height = ((w[2] >> 14) & 0x3fff) + 1;
+    f.type = w[3] >> 28;
+    f.sw_mode = (w[3] >> 20) & 0x1f;
+    f.depth = f.type == 10 || f.type == 13 ? (w[4] & 0x1fff) + 1 : 1;
+    f.last_level = (w[3] >> 16) & 0xf;
+    f.sel = w[3] & 0xfff;
+    return f;
+}
+} // namespace
+
+TEST_CASE("rdna storage T#: 2D and 2D array UAVs are the SRV encoder's words") {
+    uint32_t u[8] = {}, s[8] = {};
+    REQUIRE(rt::encode_texture_uav({0x200000, 28, 9, 640, 360, 1}, u));
+    REQUIRE(rt::encode_texture_srv({0x200000, 28, 640, 360, 1, 1, false, 0x1688}, s));
+    for (unsigned i = 0; i < 8; ++i)
+        CHECK(u[i] == s[i]);
+    REQUIRE(rt::encode_texture_uav({0x200000, 10, 13, 64, 64, 6}, u));
+    REQUIRE(rt::encode_texture_srv({0x200000, 10, 64, 64, 1, 6, true, 0x1688}, s));
+    for (unsigned i = 0; i < 8; ++i)
+        CHECK(u[i] == s[i]);
+}
+
+TEST_CASE("rdna storage T#: 3D and 1D UAVs, integer formats") {
+    uint32_t u[8] = {};
+    // 311b9e5f's u6: a 3D R32_UINT texture (Helios's census: format 0x2a, dimension 8).
+    REQUIRE(rt::encode_texture_uav({0xba3070000ull, 42, 10, 33, 33, 33}, u));
+    UavFields f = uav_fields(u);
+    CHECK(f.base == 0xba3070000ull);
+    CHECK(f.format == 20); // 32_UINT
+    CHECK(f.width == 33);
+    CHECK(f.height == 33);
+    CHECK(f.depth == 33);
+    CHECK(f.type == 10);
+    CHECK(f.sw_mode == 0);
+    CHECK(f.last_level == 0);
+    CHECK(f.sel == (4u | (0u << 3) | (0u << 6) | (1u << 9))); // R, 0, 0, 1
+    CHECK((u[5] | u[6] | u[7]) == 0);
+    // A 1D R8G8B8A8_UINT texture of 1024 texels.
+    REQUIRE(rt::encode_texture_uav({0x10000, 30, 8, 1024, 1, 1}, u));
+    f = uav_fields(u);
+    CHECK(f.format == 60); // 8_8_8_8_UINT
+    CHECK(f.width == 1024);
+    CHECK(f.height == 1);
+    CHECK(f.depth == 1);
+    CHECK(f.type == 8);
+    CHECK(u[4] == 0);
+    // Formats of the translator's image_store list (1 / 20 / 22 / 56 / 77) from their DXGI views.
+    const struct {
+        uint32_t dxgi, img;
+    } fmt[] = {{61, 1}, {42, 20}, {41, 22}, {28, 56}, {2, 77}};
+    for (const auto& x : fmt) {
+        REQUIRE(rt::encode_texture_uav({0x10000, x.dxgi, 9, 16, 16, 1}, u));
+        CHECK(uav_fields(u).format == x.img);
+    }
+}
+
+TEST_CASE("rdna storage T#: views outside the subset are refused (negative controls)") {
+    uint32_t u[8] = {7, 7, 7, 7, 7, 7, 7, 7};
+    CHECK_FALSE(rt::encode_texture_uav({0x10000, 42, 12, 16, 1, 4}, u));  // 1D array: no type here
+    CHECK_FALSE(rt::encode_texture_uav({0x10000, 42, 8, 16, 2, 1}, u));   // 1D with a height
+    CHECK_FALSE(rt::encode_texture_uav({0x10000, 42, 9, 16, 16, 2}, u));  // 2D with a depth
+    CHECK_FALSE(rt::encode_texture_uav({0x10010, 42, 9, 16, 16, 1}, u));  // not 256-byte aligned
+    CHECK_FALSE(rt::encode_texture_uav({0x10000, 85, 9, 16, 16, 1}, u));  // B5G6R5: no IMG format here
+    CHECK_FALSE(rt::encode_texture_uav({0x10000, 42, 10, 16, 16, 0}, u)); // no depth
+    for (unsigned i = 0; i < 8; ++i)
+        CHECK(u[i] == 7); // words untouched
+    // The SRV encoder still refuses the integer formats the storage path takes.
+    CHECK(rt::encode_texture_uav({0x10000, 42, 9, 16, 16, 1}, u));
+    CHECK_FALSE(rt::encode_texture_srv({0x10000, 42, 16, 16, 1, 1, false, 0x1688}, u));
+}
