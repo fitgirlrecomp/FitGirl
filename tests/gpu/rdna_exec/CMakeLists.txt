@@ -132,6 +132,20 @@ foreach(v IN ITEMS alu_batch1 alu_batch1_w64)
     set_tests_properties(gpu_rdna_${v}_control_fails PROPERTIES WILL_FAIL TRUE)
     set_tests_properties(gpu_rdna_${v} gpu_rdna_${v}_control_fails PROPERTIES ${_rx_props})
 endforeach()
+# DPP16 as the title's graphics programs use it (dpp.s, dpp_w64.s: quad_perm, row_mirror,
+# row_half_mirror, FI, f32 neg / abs, VOPC): GPU == interpreter (exact; NaN payloads unspecified);
+# hand-computed lane sources in test_rdna_interp.cpp.
+foreach(v IN ITEMS dpp dpp_w64)
+    set(_wave "")
+    if(v STREQUAL "dpp_w64")
+        set(_wave "--wave64")
+    endif()
+    set(_args "${CMAKE_CURRENT_SOURCE_DIR}/${v}.s" ${_wave} --float-inputs --nan-any --bytes 16384)
+    add_test(NAME gpu_rdna_${v} COMMAND $<TARGET_FILE:rdna-exec> ${_args})
+    add_test(NAME gpu_rdna_${v}_control_fails COMMAND $<TARGET_FILE:rdna-exec> ${_args} --fault)
+    set_tests_properties(gpu_rdna_${v}_control_fails PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(gpu_rdna_${v} gpu_rdna_${v}_control_fails PROPERTIES ${_rx_props})
+endforeach()
 # buffer_load_format_* / buffer_store_format_* with the V#'s format (buffer_format.s): GPU ==
 # interpreter; hand-computed values in test_rdna_batch1.cpp. Control: a perturbed reference.
 add_test(NAME gpu_rdna_buffer_format
