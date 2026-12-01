@@ -537,6 +537,8 @@ HRESULT create_compute_pipeline_x(const void* desc, uint64_t arg2, uint64_t arg3
 
 // CreateQueryHeap (query.cpp): desc = D3D12_QUERY_HEAP_DESC {Type, Count, NodeMask}.
 HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, void* caller);
+// True (with the heap's D3D12_QUERY_HEAP_TYPE and count) for a query heap of ours.
+bool query_heap_info(const void* heap, uint32_t* type, uint32_t* count);
 
 // CreateCommandSignature (command_signature.cpp).
 HRESULT create_command_signature(const void* desc, const void* root_signature, const void* riid,

@@ -154,6 +154,13 @@ void start(void) {
                 }
                 pass &= ok("v14 transient memory (slot 148): aligned, writable, disjoint", good);
             }
+            /* Slot 28, the title's query end (exe+0x144f55040, boot a12): (heap, type, index); with a
+             * heap that is not a query heap it is logged, not recorded; it must return. */
+            {
+                typedef void (*eq_fn)(object*, void*, unsigned, unsigned);
+                ((eq_fn)l->vtable[28])(l, 0, 0, 0);
+                pass &= ok("v14 query end (slot 28) returns", 1);
+            }
             /* Slot 101 (2, 1) / (2, 0), the title's toggle around batches of 3+ clears: ignored. */
             ((toggle_fn)l->vtable[101])(l, 2, 1);
             ((toggle_fn)l->vtable[101])(l, 2, 0);

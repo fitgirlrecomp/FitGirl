@@ -61,6 +61,15 @@ HRESULT query_heap_get_device(QueryHeap*, const void* riid, void** out) {
 
 } // namespace
 
+bool query_heap_info(const void* heap, uint32_t* type, uint32_t* count) {
+    const auto* q = static_cast<const QueryHeap*>(heap);
+    if (q == nullptr || q->header.vtable != g_vt_query_heap)
+        return false;
+    *type = q->type;
+    *count = q->count;
+    return true;
+}
+
 HRESULT create_query_heap(const uint32_t* desc, const void* riid, void** out, void* caller) {
     if (out == nullptr)
         return kPointer;

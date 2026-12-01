@@ -1282,6 +1282,24 @@ void* list_allocate_transient_x(CommandList* l, uint64_t bytes, uint64_t align, 
     return p;
 }
 
+// Console slot 28: (query heap, query type, index), HYPOTHESIS: the console's EndQuery (public
+// shape EndQuery(heap, type, index); console slots 28-31 sit between public 27 and the +4 shift).
+// Boot a12 (458 s, 76 s after the legal terms): the title's wrapper exe+0x144f55040 passes its
+// query object's +0x58 (the heap), +0x68 (the type) and an index from its own slot allocator
+// (exe+0x144f550c0). Query recording is not implemented (query.cpp): the call is checked (a heap
+// of ours, index in range), logged and NOT recorded, so a later resolve reads nothing written.
+void list_end_query_x(CommandList* l, void* heap, uint32_t type, uint32_t index) {
+    uint32_t heap_type = 0, count = 0;
+    const bool ours = query_heap_info(heap, &heap_type, &count);
+    static constinit uint64_t calls = 0;
+    if (rt::should_log(rt::bump(&calls), 16) || !ours || index >= count)
+        Line().str("d3d12_xs.dll: console query end (slot 28)").kv("heap", reinterpret_cast<uint64_t>(heap))
+            .kv("ours", ours).kv("heap_type", heap_type).kv("count", count).kv("type", type).kv("index", index)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(" NOT RECORDED: no query path").emit();
+    (void)l;
+}
+
 // 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
 void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
     static constinit uint64_t calls = 0;
@@ -1320,6 +1338,7 @@ void list_setup() {
     g_vt_list[61] = reinterpret_cast<void*>(&list_execute_indirect);
     g_vt_list[85] = reinterpret_cast<void*>(&list_copy_texture_region_x);
     g_vt_list[86] = reinterpret_cast<void*>(&list_copy_resource_x);
+    g_vt_list[28] = reinterpret_cast<void*>(&list_end_query_x);
     g_vt_list[148] = reinterpret_cast<void*>(&list_allocate_transient_x);
     g_vt_list[101] = reinterpret_cast<void*>(&list_toggle_101);
     g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
