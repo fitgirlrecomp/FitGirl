@@ -5,7 +5,30 @@ Own build (`build/debug`), boot prefixes and logs under `out/` (untracked). Boot
 (fresh WINEPREFIX per run, prefix and game copy deleted after the run, GPU held only around the
 title run through `/home/raineri/fitgirl-work/bin/gpu-run`).
 
-## Latest (2026-11-30 20:10Z): past the read-planner int3; stop = d3d12_xs command-list slot 62
+## Latest (2026-12-01 01:15Z): LEGAL NOTICES reached (2/2 driven boots); it offers no CONTINUE
+
+Combination main + nexus 8adb9e7 + vulkan 49dd195 (slot 62) + helios bae3491, scratch DLL set
+out/dllsets/*-int-s62; the driver presses A on each first-run setup screen by frame hash.
+
+| Boot | Result |
+|---|---|
+| t4-s62 | no stop; ~145 s on the gray boot-loading frame; NAVIGATION EXPERIENCE at 179 s; waits for input |
+| t5-setup | NAVIGATION EXPERIENCE -> UI TEXT SIZE -> SUBTITLES -> BRIGHTNESS -> FINISH SETUP? -> **LEGAL NOTICES at 219.9 s** (hash 0x3323f36b86b41299); alive there until the 480 s timeout; A does nothing |
+| t6-legal-b | the same, LEGAL NOTICES at 244.6 s; B goes back to FINISH SETUP? (253 s) |
+
+- FINISH SETUP? offers SETTINGS / CONTINUE (A) / BACK (B); CONTINUE opens LEGAL NOTICES, which
+  shows only BACK (B), an empty COPYRIGHT panel, and text with missing glyphs ("Ph t iti ity H lth
+  W i g"; FINISH SETUP? too). No platform call is pending while it waits (t5: networking
+  connectivity hint, xapu results "none ever complete"); no XCRDAPI request after 214 s.
+- **Hypothesis (testing in t7):** the screen waits for content in the 126 BCPack reads refused at
+  ~38 s (fonts / text atlases; the missing letters are consistent per letter). Diagnostic
+  XCRDAPI_TEST_BLOCK_CODEC=zero (42c7b44) answers them with zero blocks and success.
+- **BCPack path ready (177fdaf):** options bits 1..4 = BcpackMode (Helios RAI-16); decode_block()
+  = source (memory or staged file) -> optional zlib to intermediate_size -> block_decode() ->
+  deliver(). No decoder linked (licensing decision on RAI-16): every mode refused before I/O.
+  Fixtures wine_xcrdapi_block_codec_refused / _identity.
+
+## Earlier (2026-11-30 20:10Z): past the read-planner int3; stop = d3d12_xs command-list slot 62
 
 Boot ladder on the combination main + nexus + vulkan fcb4ec3 + helios bae3491 (own scratch merge,
 detached worktree /home/raineri/fitgirl-work/nexus-int; DLL sets under out/dllsets/*-int-*):
