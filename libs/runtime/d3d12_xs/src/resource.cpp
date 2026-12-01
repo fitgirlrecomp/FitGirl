@@ -988,9 +988,18 @@ void create_image_backing(Resource* r) {
     VkImageCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.imageType = VK_IMAGE_TYPE_2D;
-    // R8G8B8A8_TYPELESS: its views pick UNORM or sRGB (rt::rgba8_target_format).
-    if (r->desc.format == 27)
+    // RGBA8 (TYPELESS, UNORM, UNORM_SRGB): views of either encoding (rt::rgba8_target_format; the
+    // title writes an sRGB resource through a UNORM RTV). The list of the two keeps the image
+    // compressible where the driver allows.
+    static const VkFormat kRgba8Views[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+    VkImageFormatListCreateInfo rgba8_list{};
+    rgba8_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    rgba8_list.viewFormatCount = 2;
+    rgba8_list.pViewFormats = kRgba8Views;
+    if (r->desc.format >= 27 && r->desc.format <= 29) {
         ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        ci.pNext = &rgba8_list;
+    }
     ci.format = format;
     ci.extent = {static_cast<uint32_t>(r->desc.width), r->desc.height, 1};
     ci.mipLevels = r->desc.mip_levels != 0 ? r->desc.mip_levels : 1;

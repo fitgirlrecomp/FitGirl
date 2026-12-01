@@ -1366,9 +1366,10 @@ void start(void) {
     probe(rt, a_xy, 8, px);
     pass &= check("feedback loop: draw refused", near_(px[2], 0xff00ff00), 1);
 
-    /* sRGB render targets (the title's grading pass PS a2f907d8 draws into a R8G8B8A8_UNORM_SRGB
-     * target): the first draw into an sRGB resource stores the sRGB encoding of the same linear
-     * values; so does a TYPELESS resource through an sRGB view. RTVs in heap slots 2 and 3. */
+    /* RGBA8 render targets drawn in the view's encoding (the title's grading pass PS a2f907d8
+     * writes a R8G8B8A8_UNORM_SRGB resource through a UNORM view): the first draw through an sRGB
+     * view stores the sRGB encoding of its linear values, through a UNORM view the values as they
+     * are; a TYPELESS resource through an sRGB view as well. RTVs in heap slots 2 and 3. */
     {
         const vertex saved_vtx[3] = {vtx[0], vtx[1], vtx[2]};
         float saved_cb[4];
@@ -1394,12 +1395,19 @@ void start(void) {
         pass &= check("sRGB target: pixels readable", probe(srt, xy, 8, px) == 0, 1);
         pass &= check("sRGB target stores the sRGB encoding of the draw's values", rect_matches(px, pts, srgb8, 0), 1);
         pass &= check("control: the sRGB target's bytes miss the linear (UNORM) oracle", !rect_matches(px, pts, unorm, 1), 1);
-        /* A UNORM view of the sRGB resource: its image takes no other format (refused). */
+        /* The title's case: a UNORM view of the sRGB resource stores the values as they are. */
         ((rtv_fn)SLOT(dev, 20))(dev, srt, unorm_rtv, rtv2_handle);
-        s.clear_rgba[0] = 0; s.clear_rgba[1] = 1; s.clear_rgba[2] = 0;
-        pass &= check("UNORM view of an sRGB resource: list executes", run(&s, fin), 1);
+        pass &= check("UNORM view of an sRGB resource (the grading pass's cast): draw executes", run(&s, fin), 1);
         probe(srt, xy, 8, px);
-        pass &= check("UNORM view of an sRGB resource: draw refused (clear kept)", near_(px[2], 0xff00ff00), 1);
+        pass &= check("UNORM view of an sRGB resource stores the linear values", rect_matches(px, pts, unorm, 0), 1);
+        pass &= check("control: those bytes miss the sRGB oracle", !rect_matches(px, pts, srgb8, 1), 1);
+        /* A view that is not RGBA8 (B8G8R8A8_UNORM) is refused. */
+        const unsigned bgra_rtv[6] = {87, 4, 0, 0, 0, 0};
+        ((rtv_fn)SLOT(dev, 20))(dev, srt, bgra_rtv, rtv2_handle);
+        s.clear_rgba[0] = 0; s.clear_rgba[1] = 1; s.clear_rgba[2] = 0;
+        pass &= check("BGRA8 view of an sRGB resource: list executes", run(&s, fin), 1);
+        probe(srt, xy, 8, px);
+        pass &= check("BGRA8 view of an sRGB resource: draw refused (clear kept)", near_(px[2], 0xff00ff00), 1);
         /* TYPELESS resource (MUTABLE_FORMAT image) through an sRGB view. */
         rtv2_handle = rtv_handle + 384;
         ((rtv_fn)SLOT(dev, 20))(dev, yrt, srgb_rtv, rtv2_handle);
@@ -1407,6 +1415,34 @@ void start(void) {
         pass &= check("TYPELESS target, sRGB view: draw executes", run(&s, fin), 1);
         pass &= check("TYPELESS target: pixels readable", probe(yrt, xy, 8, px) == 0, 1);
         pass &= check("TYPELESS target through an sRGB view stores the sRGB encoding", rect_matches(px, pts, srgb8, 0), 1);
+        /* Sampling the sRGB resource through the other encoding: drawn through its sRGB view, then
+         * sampled by the textured shader into the second target with a UNORM T# (the stored bytes
+         * as they are: second target = bytes x constant). Control: an sRGB T# decodes them. */
+        rtv2_handle = rtv_handle + 256;
+        ((rtv_fn)SLOT(dev, 20))(dev, srt, srgb_rtv, rtv2_handle);
+        pass &= check("sRGB target drawn again", run(&s, fin), 1);
+        unsigned s_px[8];
+        pass &= check("sRGB target readable", probe(srt, a_xy, 8, s_px) == 0, 1);
+        unsigned saved_t[8];
+        for (int k = 0; k < 8; ++k) saved_t[k] = table[8 + k];
+        rtv2_handle = saved_rtv2;
+        const unsigned long long srt_va = ((handle_fn)SLOT(srt, 11))(srt);
+        job x = {1, (unsigned long long)table, (unsigned long long)full, 1, {1, 0, 0, 1}};
+        x.second_target = 1;
+        for (int enc = 0; enc < 2; ++enc) {
+            t_sharp_fmt(table + 8, srt_va, SZ, SZ, SEL_RGBA, enc ? 130u : 56u);
+            pass &= check(enc ? "sRGB T# of the sRGB target: executes" : "UNORM T# of the sRGB target: executes", run(&x, tex), 1);
+            probe(rt2, a_xy, 8, px);
+            int raw = 1;
+            for (int i = 0; i < 8; ++i) {
+                float c[4];
+                channels(s_px[i], c, 0);
+                raw &= near_(px[i], shade(c));
+            }
+            if (enc) pass &= check("control: an sRGB T# decodes (drawn, not the stored bytes x constant)", !raw && !near_(px[2], 0xff0000ff), 1);
+            else pass &= check("UNORM T# of the sRGB target samples the stored bytes", raw, 1);
+        }
+        for (int k = 0; k < 8; ++k) table[8 + k] = saved_t[k];
         rtv2_handle = saved_rtv2;
         vtx[0] = saved_vtx[0]; vtx[1] = saved_vtx[1]; vtx[2] = saved_vtx[2];
         for (int k = 0; k < 4; ++k) cb[8 + k] = saved_cb[k];

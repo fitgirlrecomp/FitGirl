@@ -28,16 +28,17 @@ constexpr const char* flat_input_refusal(uint32_t topology, uint32_t ps_flat, ui
 // The Vulkan format (VkFormat value: 37 R8G8B8A8_UNORM, 43 R8G8B8A8_SRGB) a color render target
 // view is drawn with, or 0 when the RDNA draw path does not render it. `resource_dxgi` is the
 // resource's DXGI format (27 R8G8B8A8_TYPELESS, 28 R8G8B8A8_UNORM, 29 R8G8B8A8_UNORM_SRGB),
-// `view_dxgi` the RTV desc's (0: no desc, the resource's own). An sRGB view encodes on write and
-// blends in linear space, in D3D12 as in Vulkan, so the pixel shader's output needs nothing more.
-// A typed resource's image is created without MUTABLE_FORMAT, so its view must have its format;
-// a TYPELESS one (created MUTABLE_FORMAT, resource.cpp) takes either, and needs a typed view.
+// `view_dxgi` the RTV desc's (0: no desc, the resource's own). The VIEW's format decides: an sRGB
+// view encodes on write and blends in linear space, in D3D12 as in Vulkan, and a UNORM view stores
+// the shader's values as they are. The title casts: its grading pass (PS a2f907d8) writes a
+// R8G8B8A8_UNORM_SRGB resource through a R8G8B8A8_UNORM view (boot rel-srgb-rt srgb-on), which
+// the next pass samples through an sRGB view. So every RGBA8 resource's image is created
+// MUTABLE_FORMAT with the two formats listed (resource.cpp), and takes either typed view.
 constexpr uint32_t rgba8_target_format(uint32_t resource_dxgi, uint32_t view_dxgi) {
-    const uint32_t view = view_dxgi != 0 ? view_dxgi : resource_dxgi;
-    const uint32_t vk = view == 28 ? 37u : view == 29 ? 43u : 0u;
-    if (vk == 0 || (resource_dxgi != 27 && resource_dxgi != view))
+    if (resource_dxgi < 27 || resource_dxgi > 29)
         return 0;
-    return vk;
+    const uint32_t view = view_dxgi != 0 ? view_dxgi : resource_dxgi;
+    return view == 28 ? 37u : view == 29 ? 43u : 0u;
 }
 
 } // namespace rt
