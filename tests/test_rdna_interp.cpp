@@ -632,3 +632,73 @@ TEST_CASE("rdna translate: an attribute read flat and interpolated uses a flat c
     REQUIRE_MESSAGE(copied.has_value(), (copied ? "" : copied.error()));
     CHECK(copied->io.params == ((1u << 1) | (1u << 17)));
 }
+
+TEST_CASE("rdna translate: a pixel program's user SGPRs end at its primitive mask (prim_mask_sgpr)") {
+    using shader::rdna::prim_mask_sgpr;
+    // The title's shapes (boot s15 corpus): m0 straight from the SGPR after the user SGPRs, or
+    // through one copy (PS 290a198e: "s_mov_b32 s8, s17 ... s_mov_b32 m0, s8", 17 user SGPRs).
+    auto direct = program("s_mov_b32 m0, s14\nv_interp_p1_f32 v2, v0, attr0.x\ns_endpgm\n", true);
+    auto copy13 = program("s_mov_b32 s14, s13\ns_mov_b32 m0, s14\nv_interp_p1_f32 v2, v0, attr0.x\ns_endpgm\n", true);
+    auto copy = program("s_mov_b32 s8, s17\ns_mov_b32 s17, 0\ns_mov_b32 m0, s8\n"
+                        "v_interp_p1_f32 v2, v0, attr0.x\ns_endpgm\n", true);
+    // Controls: the copied SGPR was written before the copy (not an entry value); the source was
+    // computed; interpolation before any M0 setup; no M0 setup at all.
+    auto rewritten = program("s_mov_b32 s17, 0\ns_mov_b32 s8, s17\ns_mov_b32 m0, s8\n"
+                             "v_interp_p1_f32 v2, v0, attr0.x\ns_endpgm\n", true);
+    auto computed = program("s_add_u32 s8, s17, 4\ns_mov_b32 m0, s8\nv_interp_p1_f32 v2, v0, attr0.x\n"
+                            "s_endpgm\n", true);
+    auto late = program("v_interp_p1_f32 v2, v0, attr0.x\ns_mov_b32 m0, s12\ns_endpgm\n", true);
+    auto none = program("v_mov_b32 v2, s12\ns_endpgm\n", true);
+    if (!direct || !copy13 || !copy || !rewritten || !computed || !late || !none) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(prim_mask_sgpr(*direct) == 14);
+    CHECK(prim_mask_sgpr(*copy13) == 13);
+    CHECK(prim_mask_sgpr(*copy) == 17);
+    CHECK(prim_mask_sgpr(*rewritten) == -1);
+    CHECK(prim_mask_sgpr(*computed) == -1);
+    CHECK(prim_mask_sgpr(*late) == -1);
+    CHECK(prim_mask_sgpr(*none) == -1);
+}
+
+TEST_CASE("rdna translate: pixel tables above the caller's user SGPR count are traced (PS 290a198e)") {
+    // 17 user SGPRs: the sampler table is s[16:17] (high half 0) and the T# table s[12:13]. With
+    // the caller's 13, s16 would start at 0 and the S# would not be traceable.
+    const char* body = "s_mov_b32 s8, s17\ns_mov_b32 s17, 0\ns_mov_b32 s13, 0\n"
+                       "s_load_dwordx8 s[24:31], s[12:13], 0x40\n"
+                       "s_load_dwordx4 s[20:23], s[16:17], 0x520\n"
+                       "s_mov_b32 m0, s8\nv_interp_p1_f32 v2, v0, attr0.x\nv_interp_p2_f32 v2, v1, attr0.x\n"
+                       "s_waitcnt lgkmcnt(0)\n"
+                       "image_sample v[4:7], v[2:3], s[24:31], s[20:23] dmask:0xf dim:SQ_RSRC_IMG_2D\n"
+                       "s_waitcnt vmcnt(0)\nexp mrt0 v4, v5, v6, v7 done vm\ns_endpgm\n";
+    auto ps = program(body, true);
+    // Control: the same program without its M0 setup (no primitive mask to find).
+    std::string no_m0 = body;
+    no_m0.replace(no_m0.find("s_mov_b32 m0, s8\n"), 17, "");
+    auto bare = program(no_m0.c_str(), true);
+    if (!ps || !bare) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    ComputeOptions o; // as d3d12_xs for pixel stages
+    o.stage = Stage::fragment;
+    o.wave_size = 64;
+    o.user_sgprs = 13;
+    o.push_offset = 16;
+    auto r = translate_stage(*ps, o);
+    REQUIRE_MESSAGE(r.has_value(), (r ? "" : r.error()));
+    REQUIRE(r->io.textures.size() == 1);
+    CHECK(r->io.push_words == 16 + 17);
+    CHECK(r->io.user_sgpr_reads == ((1u << 12) | (1u << 16))); // s17 only feeds M0
+    // The S# root is a load through the user SGPR s16.
+    const auto& nodes = r->io.nodes;
+    const auto& s0 = nodes[static_cast<size_t>(r->io.textures[0].sampler[0])];
+    REQUIRE(s0.op == shader::rdna::ExprNode::load);
+    CHECK(nodes[static_cast<size_t>(s0.a)].op == shader::rdna::ExprNode::user);
+    CHECK(nodes[static_cast<size_t>(s0.a)].imm == 16);
+    CHECK(s0.imm == 0x520);
+    auto refused = translate_stage(*bare, o);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK_MESSAGE(refused.error().find("S# s[20:23] not traceable") != std::string::npos, refused.error());
+}
