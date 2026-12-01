@@ -40,6 +40,11 @@ control: the same draw with rdna_draw_ps is not the clear observed=1 expected=1 
 textured pipeline observed=1 expected=1 ok
 textured draw executes observed=1 expected=1 ok
 point sampling matches the oracle observed=1 expected=1 ok
+gathered texture memory observed=1 expected=1 ok
+pool registered (slot 74), two scattered pool pages mapped (slot 31) observed=1 expected=1 ok
+textured draw over the mapping executes observed=1 expected=1 ok
+texels gathered from the pool pages behind the mapping match the oracle observed=1 expected=1 ok
+control: not the GPU range's own pages observed=1 expected=1 ok
 textured draw with swizzle executes observed=1 expected=1 ok
 T# dst_sel BGRA swaps the channels observed=1 expected=1 ok
 textured draw with linear filter executes observed=1 expected=1 ok
@@ -171,6 +176,11 @@ default blend factor is one observed=1 expected=1 ok
 write mask red and blue observed=1 expected=1 ok
 unsupported blend factor: list executes observed=1 expected=1 ok
 unsupported blend factor: draw refused observed=1 expected=1 ok
+SRGB RTV: clear (UNORM view) executes observed=1 expected=1 ok
+SRGB RTV: draw executes observed=1 expected=1 ok
+SRGB RTV: pixels readable observed=1 expected=1 ok
+SRGB RTV: inside, the sRGB encoding of the shader output; outside, the clear observed=1 expected=1 ok
+SRGB RTV: control: the unencoded values do not match observed=1 expected=1 ok
 frame to present is drawn observed=1 expected=1 ok
 frame readable observed=1 expected=1 ok
 no window: nothing presented observed=1 expected=1 ok
