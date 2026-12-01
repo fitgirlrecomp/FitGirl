@@ -126,6 +126,7 @@ struct TextureView {
     uint32_t swizzle[4];
     uint32_t levels;
     uint32_t layers, arrayed; // xshader ABI 9
+    uint32_t depth, view_type; // xshader ABI 13 (describe_texture_view only): 3D slices; VkImageViewType
 };
 struct SamplerState {
     uint32_t mag_filter, min_filter, mipmap_mode;
@@ -136,23 +137,81 @@ struct SamplerState {
 };
 // The layer's linear layout of a sampled texture in guest memory; false for a format it lacks.
 inline bool guest_texture_shape(const TextureView& view, rt::TextureShape* out) {
-    uint32_t dxgi = 0; // VkFormat -> DXGI_FORMAT of the formats describe_texture returns
+    // VkFormat -> a DXGI_FORMAT of the same element size and block (the layout only depends on
+    // those) for the formats describe_texture returns.
+    uint32_t dxgi = 0;
     switch (view.format) {
-    case VK_FORMAT_R8_UNORM: dxgi = 61; break;
-    case VK_FORMAT_R32_SFLOAT: dxgi = 41; break;
-    case VK_FORMAT_R8G8B8A8_UNORM: dxgi = 28; break;
+    case VK_FORMAT_R8_UNORM:
+    case VK_FORMAT_R8_SNORM:
+        dxgi = 61;
+        break;
+    case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8_SNORM:
+    case VK_FORMAT_R16_UNORM:
+    case VK_FORMAT_R16_SNORM:
+    case VK_FORMAT_R16_SFLOAT:
+        dxgi = 56;
+        break;
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+        dxgi = 28;
+        break;
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32G32_SFLOAT:
+        dxgi = 10;
+        break;
     case VK_FORMAT_R32G32B32A32_SFLOAT: dxgi = 2; break;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+        dxgi = 71;
+        break;
+    case VK_FORMAT_BC2_UNORM_BLOCK:
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC5_UNORM_BLOCK:
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+    case VK_FORMAT_BC7_UNORM_BLOCK:
+    case VK_FORMAT_BC7_SRGB_BLOCK:
+        dxgi = 98;
+        break;
     default: return false;
     }
     if (view.layers == 0 || view.layers > 0xffff)
         return false;
-    // Subresource i = layer * levels + level (D3D12 order), each at the next 512-byte multiple.
+    // A 3D view (describe_texture_view, view_type VK_IMAGE_VIEW_TYPE_3D): one subresource per
+    // level holding its depth slices, level 0 first.
+    if (view.view_type == 2 /* VK_IMAGE_VIEW_TYPE_3D */) {
+        if (view.layers != 1 || view.depth == 0 || view.depth > 0xffff)
+            return false;
+        *out = {4 /* TEXTURE3D */, view.width, view.height, static_cast<uint16_t>(view.depth),
+                static_cast<uint16_t>(view.levels), dxgi};
+        return true;
+    }
+    // Subresource i = layer * levels + level (D3D12 order), each at the next 256-byte multiple.
     *out = {3 /* TEXTURE2D */, view.width, view.height, static_cast<uint16_t>(view.layers),
             static_cast<uint16_t>(view.levels), dxgi};
     return true;
 }
 // The translator's decoders; false with the refused field in `message`.
 bool describe_texture(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
+// The ABI 13 description (xsh_describe_texture_sized): also 3D T#s (depth, view_type 2). The ABI 12
+// describe_texture above keeps refusing 3D T#s and leaves depth / view_type unwritten.
+bool describe_texture_view(const uint32_t* t_sharp, TextureView* out, char* message, uint32_t bytes);
 bool describe_sampler(const uint32_t* s_sharp, SamplerState* out, char* message, uint32_t bytes);
 // One RDNA2 draw (graphics.cpp): see the section comment there. `cache` is the caller's two
 // pipeline slots (non-rect, rect list).
@@ -161,6 +220,7 @@ struct RdnaDraw {
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures;
     bool rect_list;
+    bool strip;         // triangle strip (dynamic topology of the non-rect pipeline), else a list
     uint32_t gs_params; // rect list: count of vertex outputs (locations 0..n-1), 1..8
     uint32_t cull_mode, front_face; // VkCullModeFlags, VkFrontFace; rect lists are not culled
     BlendState blend;
@@ -185,12 +245,22 @@ struct RdnaDraw {
     VkDescriptorSet* set_out; // receives the draw's texture set (may be null)
     // The pixel shader's textures (ps_textures of them). Each is either a render-target resource's
     // image (image != 0) or linear texels copied from guest memory when the list executes.
+    // A piece of a gathered texture: `bytes` from (VkBuffer `buffer`, `offset`), in order.
+    struct GatherRun {
+        uint64_t buffer, offset, bytes;
+    };
     struct Texture {
         uint64_t image, buffer, offset;
         void* owner;
         bool null_texture; // an all-zero T#: a 1x1 view whose swizzle is all zero, no texel copy
         TextureView view;
         SamplerState sampler;
+        // Guest texels behind a GPU page mapping whose pool pages are not consecutive: the
+        // pieces are copied into one staging buffer before the image copy (buffer / offset then
+        // unused). Heap-allocated by resolve_texture; freed with texture_gather_free.
+        GatherRun* gather;
+        uint32_t gather_count;
+        uint64_t gather_bytes;
     } textures[kMaxTextures];
 };
 // Writes `count` textures into a draw's set, recording any texel copies into `cb`; every object
@@ -209,12 +279,28 @@ void* graphics_wrap_borrowed_image(void* owner, uint64_t image, uint32_t format,
                                    uint32_t height);
 // The final graphics pipeline object, for SetPipelineState (pipeline.cpp); false for any other.
 bool is_final_graphics_pipeline(const void* pso);
+// One 0x41 record of a graphics stage's metadata blob (pipeline.cpp parse_graphics_records):
+// kind 0x300 SRV, 0x302 CBV, 0x303 UAV (descriptors at a dword offset of the table whose address
+// the user SGPR `sgpr` receives from root parameter `param`), or 0x2 (a root constant of `param`
+// in `sgpr`: the UI shaders' sampler index).
+struct GfxRecord {
+    uint32_t kind, offset, param, sgpr, dwords;
+};
+constexpr uint32_t kGfxMaxRecords = 8;
 struct FinalStages {
     const uint32_t *vs, *ps;
+    // Metadata records per stage ([0] PS, [1] VS); records_ok false when either blob is absent or
+    // not in the observed layout (callers then keep their older assumptions).
+    GfxRecord records[2][kGfxMaxRecords];
+    uint32_t record_count[2];
+    bool records_ok;
     uint64_t vs_bytes, ps_bytes;
     uint32_t ps_textures, ps_smooth, ps_flat, vs_params;
     uint32_t vs_user_reads, ps_user_reads; // user SGPRs each stage reads before writing (mask)
     const TextureRef* ps_texture_refs; // ps_textures entries
+    // MIMG dim of the instructions sampling each pair (xsh_rdna_texture.dim): 1 2D, 2 3D, 5 2D
+    // array (TextureRef.arrayed is dim 5). A 3D pair needs a VK_IMAGE_VIEW_TYPE_3D binding.
+    const uint32_t* ps_texture_dims;
     const ExprNode* ps_nodes;
     uint32_t ps_node_count;
     BlendState blend;
@@ -282,6 +368,8 @@ void resource_setup();
 // guest's layout transitions need no translation yet; correct but not optimal), and holds NO
 // copy of the title's memory: the guest's linear layout (xg_xs.dll) and this image are
 // separate storage until a resource's contents are exchanged explicitly.
+// DXGI_FORMAT -> the VkFormat of this layer's images (VK_FORMAT_UNDEFINED when it has none).
+VkFormat dxgi_vk_format(uint32_t dxgi);
 struct ImageRef {
     VkImage image;
     VkFormat format;
@@ -298,6 +386,15 @@ bool resource_image(const void* resource, ImageRef* out);
 void* resource_rendered_at(uint64_t address, ImageRef* out);
 bool resource_probe_pixels(const void* resource, const uint32_t* xy, uint32_t count, uint32_t* rgba);
 bool va_import_guest(uint64_t va, uint64_t bytes, struct Recording* recording);
+// GPU-only page mappings (queue slot 31) as aliases in the CPU view of a registered page pool
+// (device slot 74; resource.cpp, rt/page_alias.hpp). va_to_device, va_to_buffer and
+// va_import_guest fall back to the alias of a GPU address that has no CPU mapping of its own.
+bool gpu_alias_map(uint64_t pool, uint64_t pool_page, uint64_t va, uint64_t pages);
+void gpu_alias_unmap(uint64_t va, uint64_t pages);
+bool gpu_alias_resolve(uint64_t va, uint64_t bytes, uint64_t* cpu);
+// The first run of [va, va + bytes) whose GPU pages map consecutive pool pages (CPU address and
+// length); false when va's page has no GPU mapping (rt::PageAliasTable::run).
+bool gpu_alias_run(uint64_t va, uint64_t bytes, uint64_t* cpu, uint64_t* run_bytes);
 bool allocation_overlaps(uint64_t va, uint64_t bytes);
 bool resource_is_live(const void* p); // diagnostics only (no lock)
 void crash_diag_setup();
@@ -305,7 +402,7 @@ void note_present(); // stall sampler: a present happened (crash_diag.cpp)
 uint32_t import_lock_owner(); // hang dump: thread id holding the import lock, 0 = free
 bool fence_value_promised(void* fence, uint64_t value, uint64_t* gpu, uint64_t* now);
 void rdna_trace_dump(const void* presented);
-void srv_census_dump(); // diagnostic: texture SRVs without a T#, by reason / format / dimension // diagnostic: re-read the inputs of the last recorded RDNA draws
+void srv_census_dump(); // diagnostic: texture SRVs by outcome / format / dimension / layout // diagnostic: re-read the inputs of the last recorded RDNA draws
 void resource_watch_protect(void* page); // D3D12XS_RESOURCE_WATCH: diagnostics only
 bool arena_alloc(struct Recording* recording, uint64_t bytes, uint8_t** host, uint64_t* va);
 // Reads mip 0 / layer 0 of the resource's image back (waits for the queue to go idle) and
@@ -375,6 +472,10 @@ bool bind_compute_tables(CommandList* list);
 // Type (D3D12_DESCRIPTOR_HEAP_TYPE), count and flags of one of our descriptor heaps; false for
 // anything else (descriptor_heap.cpp).
 bool heap_info(const void* heap, uint32_t* type, uint32_t* count, uint32_t* flags);
+// One aligned dword inside a live descriptor heap's memory; false outside every heap.
+bool heap_read(uint64_t address, uint32_t* out);
+// GPU (= CPU) address of one of our descriptor heaps' memory; 0 for anything else.
+uint64_t heap_base(const void* heap);
 
 // View creation (views.cpp). `caller` is the title's return address, for diagnostics.
 void create_shader_resource_view(const void* resource, const void* desc, uint64_t dest,
@@ -449,6 +550,29 @@ bool va_to_buffer(uint64_t va, uint64_t bytes, VkBuffer* buffer, uint64_t* offse
 // pipeline objects; false for anything else (pipeline.cpp).
 bool compute_pipeline_info(const void* pso, VkPipeline* pipeline, const RootLayout** root);
 uint64_t isa_pipeline_code_hash(const void* pso, uint32_t k); // diagnostics; 0: not ISA
+// Helios (compute): an ISA compute pipeline (slot 67) made runnable at Dispatch
+// (D3D12XS_RDNA_COMPUTE=1, commandlist.cpp). One entry of the table the stage reads through its
+// table-pointer user SGPR, from its metadata blob (pipeline.cpp parse_table_records): kind 0x300
+// SRV, 0x302 CBV, 0x303 UAV; dword offset in the table; descriptor dwords (8 T#, 4 V#); the root
+// parameter whose descriptor table it is in, and the user SGPR that receives that table's address.
+struct IsaTableRecord {
+    uint32_t kind, offset, dwords, param, sgpr;
+};
+constexpr uint32_t kIsaMaxTableRecords = 32;
+constexpr uint32_t kIsaComputePushBytes = 128; // user SGPRs s0..s31, push words 0..31
+struct IsaCompute {
+    VkPipeline pipeline;
+    VkPipelineLayout layout; // push constants only (kIsaComputePushBytes)
+    uint32_t user_sgprs;      // RSRC2.USER_SGPR
+    uint32_t user_sgpr_reads; // s0..s31 the program reads before writing them
+    uint64_t code_hash;
+    uint32_t record_count;
+    IsaTableRecord records[kIsaMaxTableRecords];
+};
+// Translates the stage and builds its VkPipeline on first use (kept in the pipeline). False with
+// `refusal` (a string literal) and the translator's `message` when the stage cannot run.
+bool isa_compute_prepare(const void* pso, IsaCompute* out, const char** refusal, char* message,
+                         uint32_t message_bytes);
 
 // Console device slots 67 (compute) and 57 (graphics) (pipeline.cpp).
 HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void* caller,
@@ -457,6 +581,8 @@ HRESULT create_isa_pipeline(const void* desc, const void* riid, void** out, void
 // Writes `bytes` at `data` to D3D12XS_SHADER_DUMP as <kind>-<fnv1a64>.bin when that variable is
 // set (derived from the title: outside the repository); returns the hash (pipeline.cpp).
 uint64_t dump_blob(const char* kind, const void* data, uint64_t bytes);
+// Copies guest memory when [va, va + bytes) is committed and readable (rdna_draw.cpp).
+bool read_guest_memory(uint64_t va, void* out, uint64_t bytes);
 
 // Root signatures (rootsig.cpp).
 HRESULT serialize_versioned_root_signature(const void* desc, void** blob, void** error,

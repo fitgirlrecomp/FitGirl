@@ -27,6 +27,9 @@ add_executable(harness_tests
     test_runtime_guid.cpp
     test_apu_heap.cpp
     test_texture_tiling.cpp
+    test_page_alias.cpp
+    test_rdna_draw_rules.cpp
+    test_xg_layout.cpp
     test_shader_container.cpp
     test_texture_layout.cpp
     test_spirv_contract.cpp
@@ -34,6 +37,8 @@ add_executable(harness_tests
     test_inflate.cpp
     test_rdna_decode.cpp
     test_rdna_interp.cpp
+    test_rdna_workgroup.cpp
+    test_rdna_batch1.cpp
     test_rdna_resource.cpp
     test_rdna_descriptors.cpp
     test_gameinput_pad.cpp)
@@ -51,6 +56,13 @@ target_compile_definitions(harness_tests PRIVATE
     HARNESS_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/tmp"
     HARNESS_PE_FIXTURES="${HARNESS_PE_FIXTURE_DIR}")
 add_dependencies(harness_tests pe_fixtures)
+# The xshader C ABI's older-caller rules, when the translator library is built.
+if(TARGET shader_translate)
+    target_sources(harness_tests PRIVATE test_shader_c_abi.cpp)
+    target_link_libraries(harness_tests PRIVATE shader_translate)
+endif()
+# Its layout: golden snapshot with the version-bump rule (contract test; header only, always built).
+add_subdirectory(contract/xsh_abi)
 
 # The zlib decoder against the system zlib (libz-dev), when present.
 find_package(ZLIB QUIET)

@@ -40,6 +40,11 @@ control: the same draw with rdna_draw_ps is not the clear observed=1 expected=1 
 textured pipeline observed=1 expected=1 ok
 textured draw executes observed=1 expected=1 ok
 point sampling matches the oracle observed=1 expected=1 ok
+gathered texture memory observed=1 expected=1 ok
+pool registered (slot 74), two scattered pool pages mapped (slot 31) observed=1 expected=1 ok
+textured draw over the mapping executes observed=1 expected=1 ok
+texels gathered from the pool pages behind the mapping match the oracle observed=1 expected=1 ok
+control: not the GPU range's own pages observed=1 expected=1 ok
 textured draw with swizzle executes observed=1 expected=1 ok
 T# dst_sel BGRA swaps the channels observed=1 expected=1 ok
 textured draw with linear filter executes observed=1 expected=1 ok
@@ -90,6 +95,19 @@ array T# with base array 1: refused observed=1 expected=1 ok
 array T# sampled by a 2D instruction: refused observed=1 expected=1 ok
 2D T# with a custom pitch of 8 texels (width 4): refused observed=1 expected=1 ok
 2D T# whose pitch is its width: sampled observed=1 expected=1 ok
+3D memory observed=1 expected=1 ok
+3D pipeline observed=1 expected=1 ok
+3D point: r 0.125 samples slice 0 observed=1 expected=1 ok
+3D point: r 0.6 samples slice 2 observed=1 expected=1 ok
+3D point: r 0.95 samples slice 3 observed=1 expected=1 ok
+3D trilinear: r 0.5 halfway between slices 1 and 2 observed=1 expected=1 ok
+3D trilinear: r 0.3 observed=1 expected=1 ok
+3D RGBA16F 33^3 identity LUT, trilinear, r 0.5 observed=1 expected=1 ok
+3D RGBA16F 33^3 identity LUT, trilinear, r 0.83 observed=1 expected=1 ok
+control: 3D T# with DEPTH 2 executes observed=1 expected=1 ok
+control: 3D T# with DEPTH 2 misses the depth-4 oracle observed=1 expected=1 ok
+2D T# sampled by a 3D instruction: refused observed=1 expected=1 ok
+3D T# sampled by a 2D instruction: refused observed=1 expected=1 ok
 depth texture observed=1 expected=1 ok
 DSV heap observed=1 expected=1 ok
 depth pipelines observed=1 expected=1 ok
@@ -123,6 +141,10 @@ indexed R32, base vertex 3: drawn observed=1 expected=1 ok
 indexed R16, base vertex 0 (off screen): nothing drawn observed=1 expected=1 ok
 indexed with an unknown index format: refused observed=1 expected=1 ok
 indexed range past the index view: refused observed=1 expected=1 ok
+triangle strip: both triangles drawn observed=1 expected=1 ok
+triangle strip, cull back: the odd triangle keeps its facing observed=1 expected=1 ok
+control: the same vertices as a list draw one triangle observed=1 expected=1 ok
+indexed triangle strip: refused (nothing drawn) observed=1 expected=1 ok
 tag 1 wireframe pipeline observed=1 expected=1 ok
 tag 1 wireframe: draw refused observed=1 expected=1 ok
 placed buffers over the texels and their new contents observed=1 expected=1 ok
@@ -136,6 +158,8 @@ uncommitted texels: list executes observed=1 expected=1 ok
 uncommitted texels: draw refused observed=1 expected=1 ok
 border clamp S#: list executes observed=1 expected=1 ok
 border clamp S#: draw refused observed=1 expected=1 ok
+17 texture formats (R16, RG8, RG16, R11G11B10F, RGB10A2, RGBA16, RG32F, RGB9E5, sRGB, BC1/3/4/7) match their reference decode observed=1 expected=1 ok
+control: R16_UNORM texels read as R16_FLOAT miss the R16 oracle observed=1 expected=1 ok
 second render target observed=1 expected=1 ok
 first pass executes observed=1 expected=1 ok
 first target readable observed=1 expected=1 ok
@@ -152,6 +176,11 @@ default blend factor is one observed=1 expected=1 ok
 write mask red and blue observed=1 expected=1 ok
 unsupported blend factor: list executes observed=1 expected=1 ok
 unsupported blend factor: draw refused observed=1 expected=1 ok
+SRGB RTV: clear (UNORM view) executes observed=1 expected=1 ok
+SRGB RTV: draw executes observed=1 expected=1 ok
+SRGB RTV: pixels readable observed=1 expected=1 ok
+SRGB RTV: inside, the sRGB encoding of the shader output; outside, the clear observed=1 expected=1 ok
+SRGB RTV: control: the unencoded values do not match observed=1 expected=1 ok
 frame to present is drawn observed=1 expected=1 ok
 frame readable observed=1 expected=1 ok
 no window: nothing presented observed=1 expected=1 ok
@@ -159,5 +188,9 @@ window created observed=1 expected=1 ok
 render target presented observed=1 expected=1 ok
 presented center 1083794995
 swapchain center shows the drawn rectangle, not the clear color observed=1 expected=1 ok
+8 asynchronous presents submitted, one swapchain observed=1 expected=1 ok
+flushed sample is the newest present's observed=1 expected=1 ok
+asynchronous present shows the drawn rectangle observed=1 expected=1 ok
+present count includes the asynchronous ones observed=1 expected=1 ok
 a plane that is not a resource is not presented observed=1 expected=1 ok
 result PASS

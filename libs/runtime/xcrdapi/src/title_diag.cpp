@@ -136,7 +136,23 @@ void setup_title_diag() {
     }
 }
 
+constinit const void* g_trace_file = nullptr;
+void trace_note_open(uint64_t open_index, const void* file) {
+    char t[24] = {};
+    const rt::DWORD tn = GetEnvironmentVariableA("XCRDAPI_TRACE_FILE", t, sizeof t);
+    uint64_t want = 0;
+    for (rt::DWORD i = 0; i < tn && t[i] >= '0' && t[i] <= '9'; ++i)
+        want = want * 10 + static_cast<uint64_t>(t[i] - '0');
+    if (tn != 0 && want == open_index) {
+        g_trace_file = file;
+        rt::Line().str("XCRDAPI.dll: trace armed for file").kv("open", open_index)
+            .kv("file", reinterpret_cast<uint64_t>(file)).emit();
+    }
+}
+
 bool trace_hit(const Request& r) {
+    if (g_trace_file != nullptr && r.source == g_trace_file && !(r.options & kMemory))
+        return true;
     if (!g_trace)
         return false;
     auto meets = [](uint64_t a, uint64_t bytes) {
@@ -147,8 +163,8 @@ bool trace_hit(const Request& r) {
 }
 
 void trace_request(const char* what, const Request& r, const void* queue, HRESULT hr) {
-    rt::Line()
-        .str("XCRDAPI.dll: trace ").str(what)
+    rt::Line ln;
+    ln.str("XCRDAPI.dll: trace ").str(what)
         .kv("queue", reinterpret_cast<uint64_t>(queue))
         .kv("thread", GetCurrentThreadId())
         .kv("source", reinterpret_cast<uint64_t>(r.source))
@@ -158,8 +174,15 @@ void trace_request(const char* what, const Request& r, const void* queue, HRESUL
         .kv("destination_size", r.destination_size)
         .kv("options", r.options)
         .kv("tag", r.tag)
-        .kv("hr", static_cast<uint32_t>(hr))
-        .emit();
+        .kv("hr", static_cast<uint32_t>(hr));
+    // At completion of a traced read: the first destination bytes (memory destinations only).
+    if (what[0] == 'd' && r.destination != nullptr && !(r.options & kDestinationPages) && r.destination_size >= 16) {
+        const auto* b = static_cast<const uint32_t*>(r.destination);
+        ln.str(" data:");
+        for (unsigned i = 0; i < 4; ++i)
+            ln.str(" ").hex_digits(b[i], 8);
+    }
+    ln.emit();
 }
 
 } // namespace ds

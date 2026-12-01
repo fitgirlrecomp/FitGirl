@@ -80,6 +80,30 @@ static unsigned char unorm(float f) {
     if (f >= 1) return 255;
     return (unsigned char)(f * 255.0f + 0.5f);
 }
+/* sRGB encoding oracle (IEC 61966-2-1, as D3D12 / Vulkan SRGB attachments write): the 8-bit code
+ * whose decoded value is nearest to the linear value v. decode(o) = o/255/12.92 below 0.04045,
+ * else ((o/255 + 0.055) / 1.055)^2.4, with t^2.4 = t^2 * fifth_root(t^2) (Newton, no libm). */
+static float fifth_root_(float x) {
+    if (!(x > 0)) return 0;
+    float y = x < 1 ? 0.5f + 0.5f * x : x;
+    for (int k = 0; k < 60; ++k) { float y4 = y * y * y * y; y -= (y4 * y - x) / (5 * y4); }
+    return y;
+}
+static float srgb_decode_(unsigned o) {
+    const float c = (float)o / 255.0f;
+    if (c <= 0.04045f) return c / 12.92f;
+    const float t = (c + 0.055f) / 1.055f, t2 = t * t;
+    return t2 * fifth_root_(t2);
+}
+static unsigned char srgb_encode_(float v) {
+    unsigned best = 0;
+    float best_d = 1e9f;
+    for (unsigned o = 0; o < 256; ++o) {
+        float d = fabsf_(srgb_decode_(o) - v);
+        if (d < best_d) { best_d = d; best = o; }
+    }
+    return (unsigned char)best;
+}
 static int near_(unsigned got, unsigned want) {
     for (int c = 0; c < 4; ++c) {
         int g = (got >> (8 * c)) & 255, w = (want >> (8 * c)) & 255;
@@ -110,11 +134,14 @@ typedef struct {
     unsigned index_format, index_bytes, index_count;
     int base_vertex;
     unsigned vb_vertices;          /* vertices in the IA view (0: 3) */
+    unsigned draw_count;           /* DrawInstanced vertex count (0: 3) */
+    unsigned long long target_handle; /* render into this RTV (0: rtv_handle / rtv2_handle) */
+    int no_draw;                   /* record the clear and state only */
 } job;
 
 /* Records one list: optional clear, the draw state, DrawInstanced(3), executes it and waits. */
 static int run(const job* j, object* pso) {
-    const unsigned long long target = j->second_target ? rtv2_handle : rtv_handle;
+    const unsigned long long target = j->target_handle ? j->target_handle : j->second_target ? rtv2_handle : rtv_handle;
     object *al = 0, *l = 0;
     if (((alloc_create_fn)SLOT(dev, 9))(dev, 0, allocator_iid, (void**)&al) || !al) return 0;
     unsigned ld[4] = {0, 2, 1, 0};
@@ -142,12 +169,13 @@ static int run(const job* j, object* pso) {
             ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
         ((void (*)(object*, unsigned, const void*))SLOT(l, 22))(l, 1, &sc);
     }
-    if (j->index_va) {
+    if (j->no_draw) {
+    } else if (j->index_va) {
         const unsigned long long iv[2] = {j->index_va, j->index_bytes | ((unsigned long long)j->index_format << 32)};
         ((void (*)(object*, const unsigned long long*))SLOT(l, 47))(l, iv);
         ((void (*)(object*, unsigned, unsigned, unsigned, int, unsigned))SLOT(l, 13))(l, j->index_count, 1, 0, j->base_vertex, 0);
     } else {
-        ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, 3, 1, 0, 0);
+        ((void (*)(object*, unsigned, unsigned, unsigned, unsigned))SLOT(l, 12))(l, j->draw_count ? j->draw_count : 3, 1, 0, 0);
     }
     if (((close_fn)SLOT(l, 9))(l)) return 0;
     if (j->abandon) {
@@ -240,6 +268,292 @@ static int texture_matches(probe_fn probe, void* res, const unsigned* texels, in
         }
         if (!good) {
             put("texture pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
+/* ---- 3D textures (describe_texture_view, VK_IMAGE_TYPE_3D): a T# of type 10 with DEPTH = slices
+ * - 1, linear (the layer's layout: rows packed, depth slices one after another). */
+static void t_sharp_3d(unsigned* t, unsigned long long address, unsigned w, unsigned h, unsigned d,
+                       unsigned img_format) {
+    t_sharp(t, address, w, h, SEL_RGBA);
+    t[1] = (t[1] & ~(0x1ffu << 20)) | (img_format << 20);
+    t[3] = (t[3] & 0x0fffffffu) | (10u << 28); /* type 3D */
+    t[4] = d - 1;                               /* DEPTH */
+}
+/* Texel (x, y, z) of the 4x4x4 RGBA8 volume: distinct in every axis. */
+static unsigned texel3_of(unsigned x, unsigned y, unsigned z) {
+    return (40 * x + 30) | ((50 * y + 20) << 8) | ((60 * z + 30) << 16) | (255u << 24);
+}
+static unsigned half_of(float f) { /* exact for the k / 32 values written here (and 1) */
+    union { float f; unsigned u; } b;
+    b.f = f;
+    if (f == 0) return 0;
+    return ((((b.u >> 23) & 255) - 127 + 15) << 10) | ((b.u >> 13) & 0x3ff);
+}
+static float clampf_(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+/* CPU oracle of a 3D sample over the 16x16 rectangle at (8, 8): u, v of the pixel centre, r given;
+ * point: floor(coordinate * size); trilinear: the eight neighbours (clamp to edge). `lut`: the
+ * 33^3 identity LUT (channel = index / 32), else the 4x4x4 volume of texel3_of. Raw texel out. */
+static unsigned expect_volume(unsigned px_, unsigned py_, float r, int linear, int lut) {
+    const float u = ((float)px_ + 0.5f - 8) / 16, v = ((float)py_ + 0.5f - 8) / 16;
+    const int n = lut ? 33 : 4;
+    const float co[3] = {u, v, r};
+    int i0[3];
+    float f[3];
+    for (int a = 0; a < 3; ++a) {
+        if (!linear) {
+            i0[a] = (int)clampf_(co[a] * (float)n, 0, (float)(n - 1));
+            f[a] = 0;
+        } else {
+            const float t = co[a] * (float)n - 0.5f;
+            i0[a] = (int)(t + 64) - 64;
+            f[a] = t - (float)i0[a];
+        }
+    }
+    float sum[4] = {0, 0, 0, 0};
+    for (int k = 0; k < 8; ++k) {
+        int idx[3];
+        float w = 1;
+        for (int a = 0; a < 3; ++a) {
+            const int hi = (k >> a) & 1;
+            const int at = i0[a] + hi;
+            idx[a] = at < 0 ? 0 : at > n - 1 ? n - 1 : at;
+            w *= hi ? f[a] : 1 - f[a];
+        }
+        if (w == 0) continue;
+        float c[4];
+        if (lut) {
+            for (int a = 0; a < 3; ++a) c[a] = (float)idx[a] / 32;
+            c[3] = 1;
+        } else {
+            channels(texel3_of((unsigned)idx[0], (unsigned)idx[1], (unsigned)idx[2]), c, 0);
+        }
+        for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch] * w;
+    }
+    return (unsigned)unorm(sum[0]) | ((unsigned)unorm(sum[1]) << 8) | ((unsigned)unorm(sum[2]) << 16) |
+           ((unsigned)unorm(sum[3]) << 24);
+}
+/* The 8 probe pixels of texture_matches against expect_volume (outside the rectangle: `clear`). */
+static int volume_matches(probe_fn probe, void* res, float r, int linear, int lut, unsigned clear, int quiet) {
+    unsigned px[8], xy[16];
+    const unsigned pts[8][2] = {{0, 0}, {31, 31}, {9, 9}, {13, 17}, {22, 10}, {10, 22}, {18, 18}, {23, 23}};
+    for (int i = 0; i < 8; ++i) { xy[2 * i] = pts[i][0]; xy[2 * i + 1] = pts[i][1]; }
+    if (probe(res, xy, 8, px)) return 0;
+    for (int i = 0; i < 8; ++i) {
+        unsigned want = pts[i][0] < 8 || pts[i][0] >= 24 || pts[i][1] < 8 || pts[i][1] >= 24
+                            ? clear
+                            : expect_volume(pts[i][0], pts[i][1], r, linear, lut);
+#ifdef RDNA_CONTROL_TEXTURE
+        if (i == 3) want ^= 0x00404040;
+#endif
+        const int tol = linear ? 2 : 1;
+        for (int c = 0; c < 4; ++c) {
+            const int d = (int)((px[i] >> (8 * c)) & 255) - (int)((want >> (8 * c)) & 255);
+            if (d > tol || d < -tol) {
+                if (!quiet) { put("volume pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n"); }
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* ---- Texture formats (rt/rdna_descriptors.hpp / describe_texture): T#s of other GFX10 image
+ * formats over 4x4 textures written here, point-sampled by the textured shader. Each format's
+ * texels are encoded from float values, then decoded back by an independent CPU reference
+ * decoder (below); the pixel oracle is shade() of the decoded values through the T#'s dst_sel. */
+typedef union { float f; unsigned u; } fbits;
+static void t_sharp_fmt(unsigned* t, unsigned long long address, unsigned w, unsigned h, unsigned sel,
+                        unsigned img) {
+    t_sharp(t, address, w, h, sel);
+    t[1] = (t[1] & ~(0x1ffu << 20)) | (img << 20);
+}
+/* Float -> small float bit patterns for values that are exact in them (multiples of 1/8 in
+ * [0, 1]): exponent rebiased, mantissa truncated (exact inputs lose nothing). */
+static unsigned small_float(float f, unsigned bias, unsigned mant_bits) {
+    fbits b; b.f = f;
+    if (b.u == 0) return 0;
+    const unsigned e = ((b.u >> 23) & 255) - 127 + bias, m = (b.u & 0x7fffff) >> (23 - mant_bits);
+    return (e << mant_bits) | m;
+}
+static float small_float_value(unsigned v, unsigned bias, unsigned mant_bits) { /* reference */
+    const unsigned e = v >> mant_bits, m = v & ((1u << mant_bits) - 1);
+    float scale = 1.0f;
+    if (e == 0) {
+        for (unsigned k = 0; k < bias - 1 + mant_bits; ++k) scale *= 0.5f;
+        return (float)m * scale; /* denormal */
+    }
+    float r = 1.0f + (float)m / (float)(1u << mant_bits);
+    for (int k = (int)e - (int)bias; k > 0; --k) r *= 2.0f;
+    for (int k = (int)e - (int)bias; k < 0; ++k) r *= 0.5f;
+    return r;
+}
+static float pow2_(int e) { float r = 1.0f; for (; e > 0; --e) r *= 2.0f; for (; e < 0; ++e) r *= 0.5f; return r; }
+static unsigned bitfield(const unsigned char* b, unsigned lo, unsigned n) {
+    unsigned v = 0;
+    for (unsigned i = 0; i < n; ++i) v |= ((b[(lo + i) / 8] >> ((lo + i) % 8)) & 1u) << i;
+    return v;
+}
+static void put_bits(unsigned char* b, unsigned* at, unsigned n, unsigned v) {
+    for (unsigned i = 0; i < n; ++i, ++*at)
+        b[*at / 8] = (unsigned char)((b[*at / 8] & ~(1u << (*at % 8))) | (((v >> i) & 1u) << (*at % 8)));
+}
+static float bc_565(unsigned c, int ch) { /* bit-replicated to 8 bits, as the BC1 decode */
+    const unsigned r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
+    const unsigned v = ch == 0 ? (r5 << 3 | r5 >> 2) : ch == 1 ? (g6 << 2 | g6 >> 4) : (b5 << 3 | b5 >> 2);
+    return (float)v / 255.0f;
+}
+enum { F_R16_UNORM, F_R16_FLOAT, F_RG8_UNORM, F_RG8_SNORM, F_RG16_UNORM, F_RG16_FLOAT,
+       F_R11G11B10_FLOAT, F_R10G10B10A2_UNORM, F_RGBA16_UNORM, F_RGBA16_FLOAT, F_RG32_FLOAT,
+       F_RGB9E5, F_RGBA8_SRGB, F_BC1, F_BC4, F_BC3, F_BC7, F_COUNT };
+static const struct { const char* name; unsigned img, sel; } kFmt[F_COUNT] = {
+    {"R16_UNORM", 7, 4u | (0u << 3) | (0u << 6) | (1u << 9)},
+    {"R16_FLOAT", 13, 4u | (0u << 3) | (0u << 6) | (1u << 9)},
+    {"R8G8_UNORM", 14, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R8G8_SNORM", 15, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R16G16_UNORM", 23, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R16G16_FLOAT", 29, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R11G11B10_FLOAT", 36, 4u | (5u << 3) | (6u << 6) | (1u << 9)},
+    {"R10G10B10A2_UNORM", 50, SEL_RGBA},
+    {"R16G16B16A16_UNORM", 65, SEL_RGBA},
+    {"R16G16B16A16_FLOAT", 71, SEL_RGBA},
+    {"R32G32_FLOAT", 64, 4u | (5u << 3) | (0u << 6) | (1u << 9)},
+    {"R9G9B9E5", 132, 4u | (5u << 3) | (6u << 6) | (1u << 9)},
+    {"R8G8B8A8_SRGB", 130, SEL_RGBA},
+    {"BC1_UNORM", 169, SEL_RGBA},
+    {"BC4_UNORM", 175, 4u | (0u << 3) | (0u << 6) | (1u << 9)},
+    {"BC3_UNORM", 173, SEL_RGBA},
+    {"BC7_UNORM", 181, SEL_RGBA},
+};
+/* Writes the 4x4 texture of format `f` at `at` and its reference decode (X, Y, Z, W per texel). */
+static void make_format_texture(int f, unsigned char* at, float dec[16][4]) {
+    static const unsigned char srgb8[5] = {0, 64, 128, 188, 255};
+    static const float srgb_linear[5] = {0.0f, 0.0512694584f, 0.2158605001f, 0.5028864580f, 1.0f};
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned x = i & 3, y = i >> 2;
+        const unsigned b[4] = {40 * x + 30, 50 * y + 20, 10 * (x + 4 * y) + 5, 255 - 16 * i}; /* bytes */
+        float e[4]; /* multiples of 1/8 in [0, 1] (exact in every float format here) */
+        for (unsigned k = 0; k < 4; ++k) e[k] = (float)((i * 3 + k * 5) % 9) / 8.0f;
+        unsigned short* h = (unsigned short*)at;
+        unsigned* w = (unsigned*)at;
+        float* fl = (float*)at;
+        float* d = dec[i];
+        d[0] = d[1] = d[2] = d[3] = 0;
+        switch (f) {
+        case F_R16_UNORM: h[i] = (unsigned short)(b[0] * 257); d[0] = (float)h[i] / 65535.0f; break;
+        case F_R16_FLOAT: h[i] = (unsigned short)small_float(e[0], 15, 10); d[0] = small_float_value(h[i], 15, 10); break;
+        case F_RG8_UNORM: at[2 * i] = (unsigned char)b[0]; at[2 * i + 1] = (unsigned char)b[1];
+            d[0] = (float)b[0] / 255.0f; d[1] = (float)b[1] / 255.0f; break;
+        case F_RG8_SNORM: at[2 * i] = (unsigned char)(b[0] >> 1); at[2 * i + 1] = (unsigned char)(b[1] >> 1);
+            d[0] = (float)(b[0] >> 1) / 127.0f; d[1] = (float)(b[1] >> 1) / 127.0f; break;
+        case F_RG16_UNORM: h[2 * i] = (unsigned short)(b[0] * 257 + 3); h[2 * i + 1] = (unsigned short)(b[1] * 251);
+            d[0] = (float)h[2 * i] / 65535.0f; d[1] = (float)h[2 * i + 1] / 65535.0f; break;
+        case F_RG16_FLOAT:
+            for (unsigned k = 0; k < 2; ++k) { h[2 * i + k] = (unsigned short)small_float(e[k], 15, 10); d[k] = small_float_value(h[2 * i + k], 15, 10); }
+            break;
+        case F_R11G11B10_FLOAT: {
+            const unsigned r = small_float(e[0], 15, 6), g = small_float(e[1], 15, 6), bb = small_float(e[2], 15, 5);
+            w[i] = r | (g << 11) | (bb << 22);
+            d[0] = small_float_value(w[i] & 0x7ff, 15, 6); d[1] = small_float_value((w[i] >> 11) & 0x7ff, 15, 6);
+            d[2] = small_float_value(w[i] >> 22, 15, 5);
+            break;
+        }
+        case F_R10G10B10A2_UNORM: {
+            const unsigned q[4] = {b[0] * 4 + 1, b[1] * 4 + 2, b[2] * 4, i & 3};
+            w[i] = q[0] | (q[1] << 10) | (q[2] << 20) | (q[3] << 30);
+            for (unsigned k = 0; k < 3; ++k) d[k] = (float)((w[i] >> (10 * k)) & 1023) / 1023.0f;
+            d[3] = (float)(w[i] >> 30) / 3.0f;
+            break;
+        }
+        case F_RGBA16_UNORM:
+            for (unsigned k = 0; k < 4; ++k) { h[4 * i + k] = (unsigned short)(b[k] * 257); d[k] = (float)h[4 * i + k] / 65535.0f; }
+            break;
+        case F_RGBA16_FLOAT:
+            for (unsigned k = 0; k < 4; ++k) { h[4 * i + k] = (unsigned short)small_float(e[k], 15, 10); d[k] = small_float_value(h[4 * i + k], 15, 10); }
+            break;
+        case F_RG32_FLOAT: fl[2 * i] = e[0]; fl[2 * i + 1] = e[1]; d[0] = e[0]; d[1] = e[1]; break;
+        case F_RGB9E5: {
+            float m = e[0] > e[1] ? e[0] : e[1];
+            m = m > e[2] ? m : e[2];
+            unsigned ex = 0; /* smallest shared exponent whose 9-bit mantissas hold the largest channel */
+            while (ex < 31 && m > 511.0f * pow2_((int)ex - 24)) ++ex;
+            unsigned q[3];
+            for (unsigned k = 0; k < 3; ++k) { q[k] = (unsigned)(e[k] * pow2_(24 - (int)ex) + 0.5f); d[k] = (float)q[k] * pow2_((int)ex - 24); }
+            w[i] = q[0] | (q[1] << 9) | (q[2] << 18) | (ex << 27);
+            break;
+        }
+        case F_RGBA8_SRGB:
+            for (unsigned k = 0; k < 3; ++k) { const unsigned j = (i + 2 * k) % 5; at[4 * i + k] = srgb8[j]; d[k] = srgb_linear[j]; }
+            at[4 * i + 3] = (unsigned char)b[3]; d[3] = (float)b[3] / 255.0f;
+            break;
+        default: break;
+        }
+    }
+    if (f == F_BC1 || f == F_BC3) { /* color block: two 565 endpoints (c0 > c1), indices 0 / 1 */
+        unsigned char* blk = f == F_BC3 ? at + 8 : at;
+        const unsigned c0 = (20u << 11) | (40u << 5) | 10u, c1 = (3u << 11) | (60u << 5) | 29u;
+        blk[0] = (unsigned char)c0; blk[1] = (unsigned char)(c0 >> 8); blk[2] = (unsigned char)c1; blk[3] = (unsigned char)(c1 >> 8);
+        unsigned idx = 0;
+        for (unsigned i = 0; i < 16; ++i) idx |= (((i & 3) + (i >> 2)) & 1u) << (2 * i);
+        for (unsigned k = 0; k < 4; ++k) blk[4 + k] = (unsigned char)(idx >> (8 * k));
+        for (unsigned i = 0; i < 16; ++i)
+            for (int ch = 0; ch < 3; ++ch) { dec[i][ch] = bc_565(((idx >> (2 * i)) & 3) ? c1 : c0, ch); dec[i][3] = 1.0f; }
+    }
+    if (f == F_BC4 || f == F_BC3) { /* single-channel block: r0 > r1 (8-value mode), indices 0 / 1 */
+        const unsigned r0 = 200, r1 = 40;
+        at[0] = (unsigned char)r0; at[1] = (unsigned char)r1;
+        unsigned pos = 16;
+        for (unsigned i = 0; i < 16; ++i) put_bits(at, &pos, 3, (i % 3) == 1);
+        for (unsigned i = 0; i < 16; ++i) {
+            const float v = (float)(bitfield(at, 16 + 3 * i, 3) ? r1 : r0) / 255.0f;
+            if (f == F_BC4) dec[i][0] = v; else dec[i][3] = v;
+        }
+    }
+    if (f == F_BC7) { /* mode 6: RGBA 7.7.7.7 endpoints + p-bits, 4-bit indices (0 -> e0, 15 -> e1) */
+        for (unsigned k = 0; k < 16; ++k) at[k] = 0;
+        unsigned pos = 0;
+        put_bits(at, &pos, 7, 1u << 6);
+        const unsigned e0[4] = {100, 20, 60, 127}, e1[4] = {10, 90, 127, 127}, p0 = 1, p1 = 0;
+        for (unsigned ch = 0; ch < 4; ++ch) { put_bits(at, &pos, 7, e0[ch]); put_bits(at, &pos, 7, e1[ch]); }
+        put_bits(at, &pos, 1, p0);
+        put_bits(at, &pos, 1, p1);
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned one = ((i & 3) + (i >> 2)) & 1u;
+            put_bits(at, &pos, i == 0 ? 3 : 4, one ? 15 : 0);
+            for (unsigned ch = 0; ch < 4; ++ch)
+                dec[i][ch] = (float)(one ? (e1[ch] << 1 | p1) : (e0[ch] << 1 | p0)) / 255.0f;
+        }
+    }
+}
+/* Point-sampled oracle of a decoded 4x4 texture through dst_sel `sel` (as texture_matches). */
+static int format_matches(probe_fn probe, void* res, float dec[16][4], unsigned sel, unsigned clear,
+                          int report) {
+    unsigned px[8], xy[16];
+    const unsigned pts[8][2] = {{0, 0}, {31, 31}, {9, 9}, {13, 17}, {22, 10}, {10, 22}, {18, 18}, {23, 23}};
+    for (int i = 0; i < 8; ++i) { xy[2 * i] = pts[i][0]; xy[2 * i + 1] = pts[i][1]; }
+    if (probe(res, xy, 8, px)) return 0;
+    for (int i = 0; i < 8; ++i) {
+        unsigned want = clear;
+        if (!(pts[i][0] < 8 || pts[i][0] >= 24 || pts[i][1] < 8 || pts[i][1] >= 24)) {
+            const float u = ((float)pts[i][0] + 0.5f - 8) / 16, v = ((float)pts[i][1] + 0.5f - 8) / 16;
+            const float* t = dec[(int)(v * 4) * 4 + (int)(u * 4)];
+            float c[4];
+            for (int k = 0; k < 4; ++k) {
+                const unsigned s = (sel >> (3 * k)) & 7;
+                c[k] = s >= 4 ? t[s - 4] : s == 1 ? 1.0f : 0.0f;
+            }
+            want = shade(c);
+        }
+#ifdef RDNA_CONTROL_TEXTURE
+        if (i == 3) want ^= 0x00404040;
+#endif
+        if (!near_(px[i], want)) {
+            if (!report) return 0;
+            put("format pixel "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
             return 0;
         }
     }
@@ -466,6 +780,69 @@ void start(void) {
     Sleep(200);
     pass &= check("textured draw executes", run(&t, tex), 1);
     pass &= check("point sampling matches the oracle", texture_matches(probe, rt, ref, 0, 0, 0xffff0000), 1);
+    /* Texels behind a GPU page mapping whose pool pages are not consecutive (the title's video
+     * planes, boot c15/c16): a 2-page GPU range (committed pages of its own holding another
+     * pattern) mapped by queue slot 31 to pool pages 3 and 1. A 4x32 RGBA8 texture starts 256
+     * bytes before the page boundary (T# addresses are 256-byte units): rows 0-15 in the first
+     * page, rows 16-31 in the second. Point-sampled over the rectangle, each probe must show the
+     * pool pages' texel; control: not the GPU range's own pattern. */
+    {
+        unsigned char* gpool = (unsigned char*)VirtualAlloc(0, 4 * 65536, 0x3000, 4);
+        unsigned char* gva = (unsigned char*)VirtualAlloc(0, 2 * 65536, 0x3000, 4);
+        pass &= check("gathered texture memory", gpool && gva, 1);
+        if (gpool && gva) {
+#define GTEX(x, y) ((((x) * 60 + 10) & 255) | ((((y) * 8 + 3) & 255) << 8) | (((((x) + (y)) * 5) & 255) << 16) | (255u << 24))
+#define GOWN(x, y) ((((y) * 7 + 1) & 255) | (200u << 8) | ((((x) * 50) & 255) << 16) | (255u << 24))
+            unsigned* own = (unsigned*)(gva + 65536 - 256);
+            unsigned* tail = (unsigned*)(gpool + 3 * 65536 + 65536 - 256); /* rows 0-15 */
+            unsigned* head = (unsigned*)(gpool + 1 * 65536);               /* rows 16-31 */
+            for (unsigned y = 0; y < 32; ++y)
+                for (unsigned x = 0; x < 4; ++x) {
+                    own[4 * y + x] = GOWN(x, y);
+                    if (y < 16) tail[4 * y + x] = GTEX(x, y);
+                    else head[4 * (y - 16) + x] = GTEX(x, y);
+                }
+            unsigned pool_index = 0xffffffffu;
+            const int registered = ((int (*)(object*, unsigned long long, unsigned, void*))SLOT(dev, 74))(
+                                       dev, (unsigned long long)gpool, 4, &pool_index) == 0;
+            typedef struct { unsigned kind, pool_page, pages; } page_run;
+            typedef struct { unsigned long long va; unsigned runs, pad; const page_run* run; } page_mapping;
+            const page_run runs[2] = {{1, 3, 1}, {1, 1, 1}};
+            const page_mapping m = {(unsigned long long)gva, 2, 0, runs};
+            const int mapped = ((int (*)(object*, unsigned, const page_mapping*, unsigned long long, unsigned, unsigned))SLOT(queue, 31))(
+                                   queue, 1, &m, (unsigned long long)gpool, 4, 0) == 0;
+            pass &= check("pool registered (slot 74), two scattered pool pages mapped (slot 31)", registered && mapped, 1);
+            t_sharp(table + 8, (unsigned long long)(gva + 65536 - 256), 4, 32, SEL_RGBA);
+            pass &= check("textured draw over the mapping executes", run(&t, tex), 1);
+            const unsigned gp[8][2] = {{9, 9}, {23, 9}, {9, 23}, {23, 23}, {16, 15}, {12, 16}, {20, 12}, {13, 22}};
+            unsigned gxy[16], gpx[8];
+            for (int i = 0; i < 8; ++i) { gxy[2 * i] = gp[i][0]; gxy[2 * i + 1] = gp[i][1]; }
+            int gathered = probe(rt, gxy, 8, gpx) == 0, not_own = 1, both_pages = 0;
+            for (int i = 0; i < 8; ++i) {
+                const float u = ((float)gp[i][0] + 0.5f - 8) / 16, v = ((float)gp[i][1] + 0.5f - 8) / 16;
+                const unsigned x = (unsigned)(u * 4), y = (unsigned)(v * 32);
+                float c[4];
+                channels(GTEX(x, y), c, 0);
+                const unsigned want = shade(c);
+                channels(GOWN(x, y), c, 0);
+                const unsigned wrong = shade(c);
+#ifdef RDNA_CONTROL_WRONG_CB
+                if (i == 4) gathered = 0;
+#endif
+                if (!near_(gpx[i], want)) {
+                    put("gathered pixel "); put_int(i); put(" got "); put_int((long)gpx[i]); put(" want "); put_int((long)want); put("\n");
+                    gathered = 0;
+                }
+                not_own &= !near_(gpx[i], wrong);
+                both_pages |= y >= 16 ? 2 : 1;
+            }
+            pass &= check("texels gathered from the pool pages behind the mapping match the oracle", gathered && both_pages == 3, 1);
+            pass &= check("control: not the GPU range's own pages", not_own, 1);
+#undef GTEX
+#undef GOWN
+            t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        }
+    }
     t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_BGRA);
     pass &= check("textured draw with swizzle executes", run(&t, tex), 1);
     pass &= check("T# dst_sel BGRA swaps the channels", texture_matches(probe, rt, ref, 0, 1, 0xffff0000), 1);
@@ -565,7 +942,7 @@ void start(void) {
     }
 
     /* Mipmaps. A mipmapped texture in the layer's linear layout (each level starts at the next
-     * multiple of 512 bytes, rows packed): every level a solid color, so the output names the
+     * multiple of 256 bytes, rows packed): every level a solid color, so the output names the
      * level that was sampled. 64x64 over a 16x16 rectangle: 4 texels per pixel, level 2. */
     {
         const unsigned level_color[7] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xff00ffffu,
@@ -576,7 +953,7 @@ void start(void) {
         unsigned at = 0;
         for (unsigned level = 0; level < 7; ++level) {
             const unsigned side = 64u >> level;
-            at = (at + 511) & ~511u;
+            at = (at + 255) & ~255u;
             for (unsigned k = 0; k < side * side; ++k)
                 ((unsigned*)(base + at))[k] = level_color[level];
             at += side * side * 4;
@@ -612,7 +989,7 @@ void start(void) {
     }
 
     /* 2D array textures. Three 4x4 layers, each a solid color, in the layer's linear layout
-     * (subresource layer * levels + level, each at the next multiple of 512 bytes); the T# is type
+     * (subresource layer * levels + level, each at the next multiple of 256 bytes); the T# is type
      * 13 with DEPTH = last layer. The slice comes from the constant buffer (offset 0x30): the
      * expected layer is clamp(round(slice), 0, 2), computed here, not by the translator. */
     {
@@ -622,7 +999,7 @@ void start(void) {
         if (!layers) finish(0, 0);
         for (unsigned k = 0; k < 3; ++k)
             for (unsigned i = 0; i < 16; ++i)
-                ((unsigned*)(layers + 512 * k))[i] = layer_color[k];
+                ((unsigned*)(layers + 256 * k))[i] = layer_color[k];
         d[5] = (unsigned long long)rdna_arr_ps;
         d[6] = sizeof rdna_arr_ps;
         object *isa_a = 0, *arr = 0;
@@ -676,6 +1053,89 @@ void start(void) {
         }
         cb[12] = 0;
         t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        d[5] = (unsigned long long)rdna_tex_ps;
+        d[6] = sizeof rdna_tex_ps;
+    }
+
+    /* 3D textures (the title's grading pass samples a 33^3 RGBA16F LUT, PS a2f907d8). A 4x4x4
+     * RGBA8 volume whose texels differ in x, y and z, in the layer's linear layout (rows packed,
+     * slices one after another); r from the constant buffer (offset 0x30). Point sampling per
+     * slice and trilinear between slices against the CPU oracle (expect_volume); then a 33^3
+     * RGBA16F identity LUT, trilinear (a linear function: the oracle is exact). Controls: the
+     * volume bound with DEPTH 2 instead of 4 must miss the oracle; a 2D T# under the 3D
+     * instruction and the 3D T# under the 2D one are refused. */
+    {
+        unsigned char* vol = VirtualAlloc(0, 0x60000, 0x3000, 4);
+        pass &= check("3D memory", vol != 0, 1);
+        if (!vol) finish(0, 0);
+        for (unsigned z = 0; z < 4; ++z)
+            for (unsigned y = 0; y < 4; ++y)
+                for (unsigned x = 0; x < 4; ++x)
+                    ((unsigned*)vol)[(z * 4 + y) * 4 + x] = texel3_of(x, y, z);
+        unsigned short* lut = (unsigned short*)(vol + 0x1000);
+        for (unsigned z = 0; z < 33; ++z)
+            for (unsigned y = 0; y < 33; ++y)
+                for (unsigned x = 0; x < 33; ++x) {
+                    unsigned short* t = lut + 4 * ((z * 33 + y) * 33 + x);
+                    t[0] = (unsigned short)half_of((float)x / 32);
+                    t[1] = (unsigned short)half_of((float)y / 32);
+                    t[2] = (unsigned short)half_of((float)z / 32);
+                    t[3] = (unsigned short)half_of(1.0f);
+                }
+        d[5] = (unsigned long long)rdna_vol_ps;
+        d[6] = sizeof rdna_vol_ps;
+        object *isa_v = 0, *vp3 = 0;
+        pass &= check("3D pipeline", ((pso_fn)SLOT(dev, 57))(dev, d, final_iid, (void**)&isa_v) == 0 && isa_v &&
+                      ((final_fn)SLOT(dev, 55))(dev, isa_v, 1, state, final_iid, (void**)&vp3) == 0 && vp3, 1);
+        if (!vp3) finish(0, 0);
+        struct vol_case { const char* name; float r; unsigned linear, lut; } cases[] = {
+            {"3D point: r 0.125 samples slice 0", 0.125f, 0, 0},
+            {"3D point: r 0.6 samples slice 2", 0.6f, 0, 0},
+            {"3D point: r 0.95 samples slice 3", 0.95f, 0, 0},
+            {"3D trilinear: r 0.5 halfway between slices 1 and 2", 0.5f, 1, 0},
+            {"3D trilinear: r 0.3", 0.3f, 1, 0},
+            {"3D RGBA16F 33^3 identity LUT, trilinear, r 0.5", 0.5f, 1, 1},
+            {"3D RGBA16F 33^3 identity LUT, trilinear, r 0.83", 0.83f, 1, 1},
+        };
+        for (unsigned i = 0; i < 7; ++i) {
+            if (cases[i].lut)
+                t_sharp_3d(table + 8, (unsigned long long)lut, 33, 33, 33, 71 /* 16_16_16_16_FLOAT */);
+            else
+                t_sharp_3d(table + 8, (unsigned long long)vol, 4, 4, 4, 56 /* 8_8_8_8_UNORM */);
+            s_sharp(table + 16, cases[i].linear);
+            cb[12] = cases[i].r;
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            pass &= check(cases[i].name, run(&a, vp3) &&
+                          volume_matches(probe, rt, cases[i].r, (int)cases[i].linear, (int)cases[i].lut, 0xffffffffu, 0), 1);
+        }
+        /* Negative control: the same texels with DEPTH 2 (slices 0, 1 only): r 0.95 reads slice 1. */
+        t_sharp_3d(table + 8, (unsigned long long)vol, 4, 4, 2, 56);
+        s_sharp(table + 16, 0);
+        cb[12] = 0.95f;
+        {
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            pass &= check("control: 3D T# with DEPTH 2 executes", run(&a, vp3), 1);
+            pass &= check("control: 3D T# with DEPTH 2 misses the depth-4 oracle",
+                          !volume_matches(probe, rt, 0.95f, 0, 0, 0xffffffffu, 1), 1);
+        }
+        /* Refusals: the draw is dropped, the cleared white stays. */
+        struct refusal3 { const char* name; int volume_t; object* pipeline; } refusals[] = {
+            {"2D T# sampled by a 3D instruction: refused", 0, vp3},
+            {"3D T# sampled by a 2D instruction: refused", 1, tex},
+        };
+        for (unsigned i = 0; i < 2; ++i) {
+            if (refusals[i].volume_t)
+                t_sharp_3d(table + 8, (unsigned long long)vol, 4, 4, 4, 56);
+            else
+                t_sharp(table + 8, (unsigned long long)vol, 4, 4, SEL_RGBA);
+            cb[12] = 0.5f;
+            job a = {1, (unsigned long long)table, (unsigned long long)mem, 1, {1, 1, 1, 1}};
+            const int ran = run(&a, refusals[i].pipeline) && probe(rt, xy, 8, px) == 0;
+            pass &= check(refusals[i].name, ran && near_(px[6], 0xffffffffu), 1);
+        }
+        cb[12] = 0;
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
         d[5] = (unsigned long long)rdna_tex_ps;
         d[6] = sizeof rdna_tex_ps;
     }
@@ -802,6 +1262,41 @@ void start(void) {
                 pass &= check(ic[i].name, ran && near_(px[4], want) && near_(px[3], blue), 1);
             }
         }
+        /* Triangle strips (D3D topology 5): four vertices BL, BR, TL, TR. As a strip they cover
+         * the quad: (12, 20) and (20, 12) are drawn. The second triangle (BR, TL, TR) is odd: with
+         * the strip winding rule it is front-facing like the first, so cull back keeps both.
+         * Controls: the same four vertices as a list draw one triangle (BL, BR, TL), which leaves
+         * (20, 12) clear; an indexed strip is refused. */
+        {
+            vertex* quad = (vertex*)(mem + 0x6300);
+            const float qx[4] = {-0.5f, 0.5f, -0.5f, 0.5f}, qy[4] = {-0.5f, -0.5f, 0.5f, 0.5f};
+            for (unsigned k = 0; k < 4; ++k) {
+                quad[k] = vtx[0];
+                quad[k].x = qx[k];
+                quad[k].y = qy[k];
+            }
+            job st = z;
+            st.vb = (unsigned long long)quad;
+            st.vb_vertices = 4;
+            st.draw_count = 4;
+            st.topology = 5;
+            int ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("triangle strip: both triangles drawn", ran && near_(px[4], drawn) && near_(px[3], drawn), 1);
+            ran = run(&st, rs[1]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("triangle strip, cull back: the odd triangle keeps its facing", ran && near_(px[4], drawn) && near_(px[3], drawn), 1);
+            st.topology = 4;
+            ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("control: the same vertices as a list draw one triangle", ran && near_(px[4], drawn) && near_(px[3], blue), 1);
+            unsigned short* si = (unsigned short*)(mem + 0x6200);
+            si[0] = 0; si[1] = 1; si[2] = 2; si[3] = 3;
+            st.topology = 5;
+            st.index_va = (unsigned long long)si;
+            st.index_format = 57;
+            st.index_bytes = 8;
+            st.index_count = 4;
+            ran = run(&st, rs[0]) && probe(rt, xy, 8, px) == 0;
+            pass &= check("indexed triangle strip: refused (nothing drawn)", ran && near_(px[4], blue) && near_(px[3], blue), 1);
+        }
         z.topology = 0;
         blk[1] = 2; /* wireframe */
         object* wire = 0;
@@ -858,6 +1353,36 @@ void start(void) {
     probe(rt, xy, 8, px);
     pass &= check("border clamp S#: draw refused", near_(px[6], 0xff00ff00), 1);
     s_sharp(table + 16, 0);
+
+
+    /* Texture formats beyond RGBA8 (see make_format_texture): one 4x4 texture per format, each
+     * at its own 256-byte-aligned address; point sampling against the reference decode. */
+    {
+        unsigned char* fmem = VirtualAlloc(0, 0x10000, 0x3000, 4);
+        static float dec[16][4];
+        int all = fmem != 0;
+        for (int f = 0; fmem && f < F_COUNT; ++f) {
+            unsigned char* at = fmem + 0x100 * (unsigned)(f + 1);
+            make_format_texture(f, at, dec);
+            t_sharp_fmt(table + 8, (unsigned long long)at, 4, 4, kFmt[f].sel, kFmt[f].img);
+            s_sharp(table + 16, 0);
+            const int ok_f = run(&t, tex) && format_matches(probe, rt, dec, kFmt[f].sel, 0xffff0000, 1);
+            if (!ok_f) { put("format "); put(kFmt[f].name); put(" does not match its oracle\n"); }
+            all &= ok_f;
+        }
+        pass &= check("17 texture formats (R16, RG8, RG16, R11G11B10F, RGB10A2, RGBA16, RG32F, RGB9E5, sRGB, BC1/3/4/7) match their reference decode", all, 1);
+        /* Negative control: the R16_UNORM texels under an R16_FLOAT T# (the same bits read as halves;
+         * an R8G8 T# would not do: b * 257 has equal bytes) are not its oracle. */
+        if (fmem) {
+            unsigned char* at = fmem + 0x100 * (unsigned)(F_R16_UNORM + 1);
+            make_format_texture(F_R16_UNORM, at, dec);
+            t_sharp_fmt(table + 8, (unsigned long long)at, 4, 4, kFmt[F_R16_UNORM].sel, 13);
+            pass &= check("control: R16_UNORM texels read as R16_FLOAT miss the R16 oracle",
+                          run(&t, tex) && !format_matches(probe, rt, dec, kFmt[F_R16_UNORM].sel, 0xffff0000, 0), 1);
+        }
+        t_sharp(table + 8, (unsigned long long)texels, 4, 4, SEL_RGBA);
+        s_sharp(table + 16, 0);
+    }
 
     /* Render to texture: draw into the first target, then sample it from a second target with a
      * full-screen rectangle; every pixel is the first target's texel times the constant. */
@@ -960,6 +1485,64 @@ void start(void) {
         pass &= check("unsupported blend factor: draw refused", near_(px[2], 0xff00ff00), 1);
     }
 
+    /* Render target formats beyond RGBA8 UNORM (rt::view_format): an R8G8B8A8_UNORM_SRGB RTV (DXGI
+     * 29) over the R8G8B8A8_UNORM texture encodes on write, as D3D12 (the title's grading pass
+     * writes its intermediate so). Cleared through the UNORM view; inside the rectangle every
+     * colour channel must be the sRGB encoding of the shader's linear output, alpha unencoded.
+     * Negative control: the same pixels against the unencoded value must not match. */
+    {
+        const unsigned long long srgb_handle = rtv_handle + 384; /* heap slot 3 */
+        unsigned srgb_rtv[6] = {29, 4, 0, 0, 0, 0};
+        ((void (*)(object*, const void*, const void*, unsigned long long))SLOT(dev, 20))(dev, rt, srgb_rtv, srgb_handle);
+        /* The inputs of section 1 again (later sections changed vertices, table and CB); the
+         * state is put back afterwards for the sections that follow. */
+        vertex saved_vtx[3] = {vtx[0], vtx[1], vtx[2]};
+        float saved_cb[64];
+        unsigned saved_table[4] = {table[0], table[1], table[2], table[3]};
+        for (int k = 0; k < 64; ++k) saved_cb[k] = cb[k];
+        vtx[0] = v0; vtx[1] = v1; vtx[2] = v2;
+        for (int k = 0; k < 64; ++k) cb[k] = 0;
+        cb[8] = 0.2f; cb[9] = 0.4f; cb[10] = 0.6f; cb[11] = 1.0f;
+        table[0] = (unsigned)cb_va;
+        table[1] = (unsigned)(cb_va >> 32) | (16u << 16);
+        table[2] = 6;
+        table[3] = 0x0002403c;
+        job sj = {1, (unsigned long long)table, (unsigned long long)mem, 0, {0, 0, 0, 0}};
+        sj.target_handle = srgb_handle;
+        job clear = {1, (unsigned long long)table, (unsigned long long)mem, 1, {0, 0, 1, 1}};
+        clear.no_draw = 1;
+        pass &= check("SRGB RTV: clear (UNORM view) executes", run(&clear, fin), 1);
+        pass &= check("SRGB RTV: draw executes", run(&sj, fin), 1);
+        pass &= check("SRGB RTV: pixels readable", probe(rt, xy, 8, px) == 0, 1);
+        int good = 1, linear_matches = 1;
+        for (int i = 0; i < 8; ++i) {
+            const float fx = (float)pts[i][0] + 0.5f, fy = (float)pts[i][1] + 0.5f;
+            unsigned want, unencoded;
+            if (fx < 8 || fx > 24 || fy < 8 || fy > 24) {
+                want = unencoded = 0xffff0000;
+            } else {
+                const float b = (fx - 8) / 16, a = (fy - 8) / 16;
+                const float r = (1 - a) * 0.2f, g = (a - b) * 0.4f, bl = b * 0.6f;
+                want = (unsigned)srgb_encode_(r) | ((unsigned)srgb_encode_(g < 0 ? 0 : g) << 8) |
+                       ((unsigned)srgb_encode_(bl) << 16) | (255u << 24);
+                unencoded = (unsigned)unorm(r) | ((unsigned)unorm(g) << 8) | ((unsigned)unorm(bl) << 16) | (255u << 24);
+                if (near_(px[i], unencoded)) linear_matches &= 1; else linear_matches = 0;
+            }
+#ifdef RDNA_CONTROL_WRONG_CB
+            if (i == 4) want ^= 0x00404040;
+#endif
+            if (!near_(px[i], want)) {
+                put("srgb pixel mismatch at index "); put_int(i); put(" got "); put_int((long)px[i]); put(" want "); put_int((long)want); put("\n");
+                good = 0;
+            }
+        }
+        pass &= check("SRGB RTV: inside, the sRGB encoding of the shader output; outside, the clear", good, 1);
+        pass &= check("SRGB RTV: control: the unencoded values do not match", !linear_matches, 1);
+        for (int k = 0; k < 3; ++k) vtx[k] = saved_vtx[k];
+        for (int k = 0; k < 64; ++k) cb[k] = saved_cb[k];
+        for (int k = 0; k < 4; ++k) table[k] = saved_table[k];
+    }
+
     /* Present through the console queue call (slot 32): count, entries of 0x48 bytes whose third
      * qword points at a plane description starting with the resource. The window is the process's
      * own; the center of the swapchain must be the rectangle drawn just before. */
@@ -991,10 +1574,33 @@ void start(void) {
         put("presented center "); put_int((long)sample); put("\n");
         pass &= check("swapchain center shows the drawn rectangle, not the clear color",
                       near_(sample, px[6]) && !near_(sample, px[0]), 1);
+        /* Past the first three presents the presenter no longer waits: samples arrive when a
+         * slot retires. After 8 more presents and a flush, the newest sample is the last
+         * present's and still shows the rectangle (the source stayed alive in flight). */
+        {
+            typedef void (*info_fn)(unsigned long long*);
+            typedef unsigned (*flush_fn)(void);
+            info_fn info = (info_fn)GetProcAddress(dll, "XRuntimePresentInfo");
+            flush_fn flush = (flush_fn)GetProcAddress(dll, "XRuntimePresentFlush");
+            if (!info || !flush) finish(0, 0);
+            unsigned long long b4[4] = {0}, af[4] = {0};
+            info(b4);
+            for (int k = 0; k < 8; ++k)
+                ((present_fn)SLOT(queue, 32))(queue, 1, entry, 0);
+            const unsigned flushed = flush();
+            info(af);
+            pass &= check("8 asynchronous presents submitted, one swapchain",
+                          af[0] == b4[0] + 8 && af[1] == b4[1], 1);
+            pass &= check("flushed sample is the newest present's", af[2] == af[0], 1);
+            pass &= check("asynchronous present shows the drawn rectangle",
+                          near_(flushed, px[6]) && !near_(flushed, px[0]), 1);
+            pass &= check("present count includes the asynchronous ones",
+                          last(&sample) == before + 9, 1);
+        }
         unsigned long long junk_plane[2] = {(unsigned long long)queue, 0};
         unsigned long long junk[9] = {2, 1, (unsigned long long)junk_plane};
         ((present_fn)SLOT(queue, 32))(queue, 1, junk, 0);
-        pass &= check("a plane that is not a resource is not presented", last(&sample) == before + 1, 1);
+        pass &= check("a plane that is not a resource is not presented", last(&sample) == before + 9, 1);
         destroy_window(window);
     }
     finish(1, pass);

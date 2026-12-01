@@ -7,14 +7,18 @@
      w0 0x4005cf00, w1 0x6c090102  header (meaning not decoded; checked)
      w2 0
      w3 COMPUTE_NUM_THREAD_X | COMPUTE_NUM_THREAD_Y << 16
-     w4 COMPUTE_NUM_THREAD_Z in the low 16 bits; bit 20 set on some pipelines. HYPOTHESIS: bit 20
-        selects wave32 (as the DISPATCH_INITIATOR CS_W32_EN bit): in a 300-program sample, 161 of
-        173 programs with it have workgroups that are not a multiple of 64 threads, and 113 of
-        127 without it have multiples of 64 (boot s15). Not verified by execution.
+     w4 COMPUTE_NUM_THREAD_Z in the low 16 bits; bit 20 set on some pipelines. Bit 20 selects
+        wave32 (as the DISPATCH_INITIATOR CS_W32_EN bit), from the code of all 2665 compute
+        programs of boot s15-tgt5 (tools/rdna-compute-census): none of the 1524 with it uses EXEC
+        or VCC as a 64-bit pair, and 1476 use the wave32 forms on exec_lo / vcc_lo; without it,
+        851 of 1141 use the 64-bit forms. Workgroup sizes agree (1399 of the bit-20 programs are a
+        multiple of 32 threads but not of 64). Inferred from the code, not from a register
+        reference.
      w5 COMPUTE_PGM_RSRC1
      w6 COMPUTE_PGM_RSRC2
    RSRC2 fields (AMD RDNA2 register reference): bit 0 SCRATCH_EN, bits 1-5 USER_SGPR, bits 7-9
-   TGID_X/Y/Z_EN, bit 10 TG_SIZE_EN, bits 11-12 TIDIG_COMP_CNT. The hardware loads the enabled
+   TGID_X/Y/Z_EN, bit 10 TG_SIZE_EN, bits 11-12 TIDIG_COMP_CNT, bits 15-23 LDS_SIZE (units of
+   128 dwords: Mesa's GFX7+ compute LDS granularity). The hardware loads the enabled
    system SGPRs after the user SGPRs in this order: workgroup id x, y, z, then thread-group size.
    That the counts in w3/w4 are the NUM_THREAD registers is inferred from the code: the shader
    311b9e5f computes tgid * 8 + local id with NUM_THREAD 8 x 8. */
@@ -30,8 +34,10 @@ typedef struct xsh_rdna_compute_regs {
     int32_t tg_size_sgpr;   /* SGPR of the thread-group size word; -1 when not enabled */
     uint32_t local_id_vgprs; /* TIDIG_COMP_CNT + 1: v0 = x, v1 = y, v2 = z */
     uint32_t scratch;       /* RSRC2.SCRATCH_EN */
-    uint32_t z_flag;        /* w4 bit 20 (unknown) */
+    uint32_t z_flag;        /* w4 bit 20: wave32 */
     uint32_t rsrc1, rsrc2;
+    uint32_t wave_size;     /* 32 when z_flag, else 64 (xsh_rdna_options.wave_size) */
+    uint32_t lds_bytes;     /* RSRC2.LDS_SIZE * 512 (xsh_rdna_options.lds_bytes) */
 } xsh_rdna_compute_regs;
 
 /* 1 when `blob` is a compute register blob of the observed layout (decoded into *out), else 0. */
@@ -57,6 +63,8 @@ static inline int xsh_rdna_decode_compute_regs(const void* blob, uint64_t bytes,
         out->tgid_sgpr[i] = ((r2 >> (7 + i)) & 1u) ? next++ : -1;
     out->tg_size_sgpr = ((r2 >> 10) & 1u) ? next++ : -1;
     out->local_id_vgprs = ((r2 >> 11) & 3u) + 1u;
+    out->wave_size = out->z_flag ? 32u : 64u;
+    out->lds_bytes = ((r2 >> 15) & 0x1ffu) * 512u;
     return 1;
 }
 

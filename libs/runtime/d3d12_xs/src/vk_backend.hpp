@@ -21,6 +21,7 @@ struct Backend {
     bool update_after_bind = false; // sampled image and sampler descriptors
     bool geometry_shader = false; // geometryShader enabled (rect list emulation)
     bool sampler_anisotropy = false; // samplerAnisotropy enabled
+    bool blend_32bit_float = false; // R32 / R32G32 / R32G32B32A32_SFLOAT all have COLOR_ATTACHMENT_BLEND
     float max_sampler_anisotropy = 1.0f;
     VkPhysicalDeviceLimits limits{};
     bool timeline_semaphore = false;
@@ -54,6 +55,8 @@ struct Backend {
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
     PFN_vkCmdSetBlendConstants cmd_set_blend_constants = nullptr;
+    // Vulkan 1.3 core (dynamic primitive topology); null when the device does not expose it.
+    PFN_vkCmdSetPrimitiveTopology cmd_set_primitive_topology = nullptr;
     PFN_vkCmdBindVertexBuffers2 cmd_bind_vertex_buffers2 = nullptr;
     PFN_vkCmdBindIndexBuffer cmd_bind_index_buffer = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;
@@ -105,6 +108,7 @@ struct Backend {
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkGetBufferDeviceAddress buffer_device_address_of = nullptr;
     uint32_t max_image_dimension_2d = 0, max_image_array_layers = 0;
+    uint32_t max_image_dimension_3d = 0;
     uint32_t max_push_constants = 0; // VkPhysicalDeviceLimits::maxPushConstantsSize
     float timestamp_period = 0;      // ... ::timestampPeriod (ns per tick; 0: none)
     uint32_t timestamp_valid_bits = 0; // of the queue family used

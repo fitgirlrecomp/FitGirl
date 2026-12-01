@@ -57,6 +57,10 @@ enum Counter : unsigned {
 };
 
 void add(Counter c, uint64_t n = 1);
+// RDNA draw refusals by reason (a string literal, compared by address): printed with the
+// counters, every reason with its count, so a run's refusals are known without the rate-limited
+// log lines. Reasons past the table's 48 entries are counted as "other".
+void note_refusal(const char* why);
 uint64_t get(Counter c);
 void print_summary();
 
