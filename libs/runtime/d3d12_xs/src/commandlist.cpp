@@ -1087,6 +1087,147 @@ void list_dispatch_x(CommandList* l, uint32_t x, uint32_t y, uint32_t z, uint32_
     list_dispatch(l, x, y, z);
 }
 
+// Console slot 129 (x, y, z): a mesh-shader dispatch, HYPOTHESIS: DispatchMesh(x, y, z). The title's
+// wrapper exe+0x14555e640 flushes its graphics state (exe+0x140032520, as before its draws) and
+// tail-calls slot 129 with (count, 1, 1), count = max(1, n) * (object[+8] & 0x7fff); the pipeline
+// bound before it is a one-stage ISA graphics pipeline (no vertex stage) drawing into a depth-only
+// target (boot m1a, 804.8 s, 49 s after the legal terms: 0x5c groups, the 2048x2048 R32G8X24 view
+// cleared just before). There is no mesh-shader path: refused like any RDNA draw the layer cannot
+// record (counted in rdna_draws_refused with its reason), so nothing is drawn and the list stays
+// usable. The stub it replaces ended the boot (exit 86).
+void list_dispatch_mesh(CommandList* l, uint32_t x, uint32_t y, uint32_t z) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: console mesh dispatch (slot 129) #")
+            .dec(n)
+            .kv("x", x)
+            .kv("y", y)
+            .kv("z", z)
+            .kv("recording", l->recording ? 1u : 0u)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(" REFUSED: no mesh-shader path")
+            .emit();
+    stats::add(stats::kRdnaDrawsRefused);
+    stats::note_refusal("mesh dispatch (console slot 129): no mesh-shader path");
+}
+
+// Console slot 101 (id, enable): a list state toggle around batches of clears. The title's clear
+// routine (exe+0x1450a5e80 region, boot m1d at 341 s) counts the clears it will issue (render
+// targets + depth) and, when there are 3 or more, calls slot 101(2, 1), then its
+// ClearRenderTargetView (slot 52) and ClearDepthStencilView (slot 51) calls, then slot 101(2, 0)
+// (exe+0x1450a6651, exe+0x1450a666a). The clears are recorded by their own slots; what the toggle
+// changes on the console is unknown (a clear or performance hint: HYPOTHESIS), so it is logged
+// and ignored. The stub it replaces ended the boot (exit 86).
+void list_toggle_101(CommandList* l, uint32_t id, uint32_t enable) {
+    static constinit uint64_t calls = 0;
+    log_call(&l->meta, 101, "state toggle around clears (ignored)", &calls, __builtin_return_address(0), id,
+             enable);
+}
+
+// Console slot 61: ExecuteIndirect(signature, max commands, argument buffer, argument offset,
+// count buffer, count offset), from the call shape (boot m1g, 385.6 s, 79 s after the legal
+// terms): exe+0x14248cbba passes the signature object at exe+0x1475e75f0, 1, a resource,
+// (resource offset + n), null, 0, after the same state flush as its draws. The title creates five
+// signatures at start (draw, draw indexed, console type 105, dispatch, dispatch mesh). No indirect
+// path yet: the command is refused by its argument type, counted with the RDNA draw refusals, and
+// nothing is recorded. The stub it replaces ended the boot (exit 86).
+void list_execute_indirect(CommandList* l, const void* signature, uint32_t max_commands, void* arguments,
+                           uint64_t argument_offset, void* count, uint64_t count_offset) {
+    uint32_t stride = 0, num_arguments = 0, type = ~0u;
+    const bool ours = command_signature_info(signature, &stride, &num_arguments, &type);
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (rt::should_log(n, 16))
+        Line()
+            .str("d3d12_xs.dll: console ExecuteIndirect (slot 61) #")
+            .dec(n)
+            .kv("type", ours ? type : ~0u)
+            .kv("arguments", num_arguments)
+            .kv("stride", stride)
+            .kv("max_commands", max_commands)
+            .kv("argument_buffer", reinterpret_cast<uint64_t>(arguments))
+            .kv("argument_offset", argument_offset)
+            .kv("count_buffer", reinterpret_cast<uint64_t>(count))
+            .kv("count_offset", count_offset)
+            .kv("recording", l->recording ? 1u : 0u)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(" REFUSED: no indirect path")
+            .emit();
+    stats::add(stats::kRdnaDrawsRefused);
+    stats::note_refusal(!ours        ? "ExecuteIndirect (console slot 61): not one of our signatures"
+                        : type == 0  ? "ExecuteIndirect (console slot 61) draw: no indirect path"
+                        : type == 1  ? "ExecuteIndirect (console slot 61) draw indexed: no indirect path"
+                        : type == 2  ? "ExecuteIndirect (console slot 61) dispatch: no indirect path"
+                        : type == 10 ? "ExecuteIndirect (console slot 61) dispatch mesh: no indirect path"
+                                     : "ExecuteIndirect (console slot 61) other argument type: no indirect path");
+}
+
+// Console slot 85: CopyTextureRegion(dst, x, y, z, src, src_box, flags), HYPOTHESIS from the call
+// shape (boot m1c, 361.4 s, right after the first mesh dispatches): exe+0x1404f49b7 passes two
+// D3D12_TEXTURE_COPY_LOCATIONs built by exe+0x14555e9e0 (resource +0, type +8: 0 subresource
+// index at +0x10, 1 placed footprint {offset +0x10, format +0x18, width, height, depth, row pitch
+// +0x28} whose pitch comes from XG GetResourceLayout), DstX/DstY from its record, DstZ 0, the
+// source box or null (whole subresource), and a trailing 0 (console flags?). No texture copy
+// path yet: decoded, logged and NOT recorded (the destination keeps its contents). The stub it
+// replaces ended the boot (exit 86).
+struct CopyLocation { // D3D12_TEXTURE_COPY_LOCATION
+    void* resource;
+    uint32_t type; // 0 SUBRESOURCE_INDEX, 1 PLACED_FOOTPRINT
+    uint32_t pad;
+    union {
+        uint32_t subresource;
+        struct {
+            uint64_t offset;
+            uint32_t format, width, height, depth, row_pitch;
+        } footprint;
+    };
+};
+static_assert(sizeof(CopyLocation) == 0x30);
+
+void list_copy_texture_region_x(CommandList* l, const CopyLocation* dst, uint32_t x, uint32_t y, uint32_t z,
+                                const CopyLocation* src, const uint32_t* box, uint32_t flags) {
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    if (!rt::should_log(n, 16))
+        return;
+    const auto describe = [](Line& line, const char* side, const CopyLocation* c) {
+        ResourceDesc d{};
+        uint64_t address = 0;
+        line.str(" ").str(side);
+        if (c == nullptr || !resource_info(c->resource, &address, &d)) {
+            line.str("=unknown");
+            return;
+        }
+        line.kv("type", c->type)
+            .kv("dim", d.dimension)
+            .kv("width", d.width)
+            .kv("height", d.height)
+            .kv("mips", d.mip_levels)
+            .kv("format", d.format)
+            .kv("address", address);
+        if (c->type == 0)
+            line.kv("subresource", c->subresource);
+        else
+            line.kv("fp_offset", c->footprint.offset)
+                .kv("fp_format", c->footprint.format)
+                .kv("fp_width", c->footprint.width)
+                .kv("fp_height", c->footprint.height)
+                .kv("fp_pitch", c->footprint.row_pitch);
+    };
+    Line line;
+    line.str("d3d12_xs.dll: console CopyTextureRegion (slot 85) #").dec(n).kv("x", x).kv("y", y).kv("z", z);
+    describe(line, "dst", dst);
+    describe(line, "src", src);
+    if (box != nullptr)
+        line.kv("box_l", box[0]).kv("box_t", box[1]).kv("box_r", box[3]).kv("box_b", box[4]);
+    line.kv("flags", flags)
+        .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+        .str(" NOT RECORDED: no texture copy path")
+        .emit();
+}
+
 // 26 ResourceBarrier(count, barriers): a full barrier (ADR-0003, correctness first).
 void list_resource_barrier(CommandList* l, uint32_t count, const void* barriers) {
     static constinit uint64_t calls = 0;
@@ -1122,6 +1263,10 @@ void list_setup() {
     g_vt_list[43] = reinterpret_cast<void*>(&list_set_compute_root_srv);
     g_vt_list[45] = reinterpret_cast<void*>(&list_set_compute_root_uav);
     g_vt_list[80] = reinterpret_cast<void*>(&list_dispatch_x);
+    g_vt_list[61] = reinterpret_cast<void*>(&list_execute_indirect);
+    g_vt_list[85] = reinterpret_cast<void*>(&list_copy_texture_region_x);
+    g_vt_list[101] = reinterpret_cast<void*>(&list_toggle_101);
+    g_vt_list[129] = reinterpret_cast<void*>(&list_dispatch_mesh);
     g_vt_list[131] = reinterpret_cast<void*>(&list_sync_131);
     g_vt_list[132] = reinterpret_cast<void*>(&list_sync_132);
     g_vt_list[139] = reinterpret_cast<void*>(&list_reset_x);

@@ -710,30 +710,39 @@ void copy_descriptors_simple(uint32_t count, uint64_t dest, uint64_t src, uint32
             .emit();
 }
 
-void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t dest,
-                           void* caller) {
+// Console slots 70 (SRV) and 71 (UAV): a view of memory described by a resource desc, the view
+// struct = the public view desc (0x28 bytes) followed by the GPU address at +0x28. Slot 71 (boot
+// m1i, 376 s, 74 s after the legal terms; two threads at once): exe+0x14511f261 builds a BUFFER
+// resource desc (width, 1, 1, 1) and a buffer UAV desc (NumElements +0x10, StructureByteStride
+// +0x14, CounterOffsetInBytes 0, Flags +0x20) with the address at +0x28 and zeros at +0x30/+0x38.
+void create_view_at_address(const ViewCall& call, uint32_t console_slot, const ResourceDesc* rd,
+                            const void* view, uint64_t dest, void* caller) {
     HeapSlot slot{};
     if (!heap_locate(dest, &slot) || rd == nullptr || view == nullptr) {
         Line()
-            .str("d3d12_xs.dll: slot 70 (SRV at address): bad destination or null struct")
+            .str("d3d12_xs.dll: slot ")
+            .dec(console_slot)
+            .str(" (view at address): bad destination or null struct")
             .kv("dest", dest)
             .kv("resource_desc", reinterpret_cast<uint64_t>(rd))
             .kv("view", reinterpret_cast<uint64_t>(view))
             .emit();
-        rt::stub("d3d12_xs.dll", "ID3D12Device(x)::slot 70 (SRV at address)", caller,
-                 reinterpret_cast<uint64_t>(rd), reinterpret_cast<uint64_t>(view), dest, 0);
+        rt::stub("d3d12_xs.dll", console_slot == 70 ? "ID3D12Device(x)::slot 70 (SRV at address)"
+                                                   : "ID3D12Device(x)::slot 71 (UAV at address)",
+                 caller, reinterpret_cast<uint64_t>(rd), reinterpret_cast<uint64_t>(view), dest, 0);
     }
     const auto* v = static_cast<const uint8_t*>(view);
     uint64_t address = 0;
     uint32_t extra = 0;
     __builtin_memcpy(&address, v + 0x28, 8);
     __builtin_memcpy(&extra, v + 0x3c, 4);
-    static constinit uint64_t calls = 0;
-    const uint64_t n = rt::bump(&calls);
+    static constinit uint64_t calls[2] = {};
+    const bool uav = call.type == ViewType::uav;
+    const uint64_t n = rt::bump(&calls[uav ? 1 : 0]);
     if (rt::should_log(n, 16)) {
         const auto* w = static_cast<const uint32_t*>(view);
         Line l;
-        l.str("d3d12_xs.dll: SRV at address (slot 70) #")
+        l.str(uav ? "d3d12_xs.dll: UAV at address (slot 71) #" : "d3d12_xs.dll: SRV at address (slot 70) #")
             .dec(n)
             .kv("dest", dest)
             .kv("index", slot.index)
@@ -757,11 +766,12 @@ void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t de
     }
     for (uint32_t i = 0; i < slot.increment; ++i)
         slot.guest[i] = 0;
-    // The view struct starts with the SRV desc: the same encoders as CreateShaderResourceView, at
-    // the address the builder passes (buffers through this slot too, boot s15).
+    // The view struct starts with the public view desc: the same encoders as the public view
+    // calls, at the address the builder passes (buffers through slot 70 too, boot s15). Texture
+    // UAVs at an address are not encoded yet (null descriptor, noted).
     if (rd->dimension == 1)
-        encode_buffer_bytes(kSrv, v, address, slot);
-    else if (rd->dimension == 3)
+        encode_buffer_bytes(call, v, address, slot);
+    else if (rd->dimension == 3 && !uav)
         encode_srv_bytes(v, address, *rd, slot);
     else
         note_unencoded_texture(v, *rd);
@@ -769,12 +779,20 @@ void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t de
     *c = CanonicalDescriptor{};
     if (rd->dimension >= 2 && rd->dimension <= 4)
         note_texture_sample(address, *rd, false);
-    c->kind = DescriptorKind::srv_at_address;
+    c->kind = uav ? DescriptorKind::uav_at_address : DescriptorKind::srv_at_address;
     c->extra = extra;
     c->address = address;
     __builtin_memcpy(c->view_desc, view, kViewDescBytes);
     __builtin_memcpy(c->resource_desc, rd, sizeof(ResourceDesc));
     stats::add(stats::kViewsAtAddress);
+}
+
+void create_srv_at_address(const ResourceDesc* rd, const void* view, uint64_t dest, void* caller) {
+    create_view_at_address(kSrv, 70, rd, view, dest, caller);
+}
+
+void create_uav_at_address(const ResourceDesc* rd, const void* view, uint64_t dest, void* caller) {
+    create_view_at_address(kUav, 71, rd, view, dest, caller);
 }
 
 void create_shader_resource_view(const void* resource, const void* desc, uint64_t dest,

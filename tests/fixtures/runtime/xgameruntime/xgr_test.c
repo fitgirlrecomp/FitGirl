@@ -524,6 +524,24 @@ void start(void) {
     unsigned long long used = 0;
     pass &= ok("p6 persistent storage path from XGR_PERSISTENT_LOCAL_STORAGE", query(storage_provider, storage_iid, (void**)&st) == 0 && st &&
                ((strbuf_used_fn)st->vtable[4])(st, sizeof path, path, &used) == 0 && streq(path, "S:\\fixture") && used == 11);
+    /* System provider {e349bd1a-fc20-4e40-b99c-4178cc6b409f}, iid {1861cf2e-e18b-4834-a9f5-b4a4e6efb4cf}:
+     * slot 5 = XSystemGetAppSpecificDeviceId as the title calls it (boot m1e: size 45). */
+    {
+        static const unsigned char sys_provider[16] = {0x1a, 0xbd, 0x49, 0xe3, 0x20, 0xfc, 0x40, 0x4e,
+                                                       0xb9, 0x9c, 0x41, 0x78, 0xcc, 0x6b, 0x40, 0x9f};
+        static const unsigned char sys_iid[16] = {0x2e, 0xcf, 0x61, 0x18, 0x8b, 0xe1, 0x34, 0x48,
+                                                  0xa9, 0xf5, 0xb4, 0xa4, 0xe6, 0xef, 0xb4, 0xcf};
+        object* sys = 0;
+        char dev[45] = {0};
+        unsigned long long dev_used = 0;
+        pass &= ok("y1 app-specific device id: 44 characters + NUL in the title's 45-byte buffer",
+                   query(sys_provider, sys_iid, (void**)&sys) == 0 && sys &&
+                   ((strbuf_used_fn)sys->vtable[5])(sys, sizeof dev, dev, &dev_used) == 0 && dev_used == 45 &&
+                   dev[43] == '=' && dev[44] == 0);
+        if (sys)
+            pass &= ok("y1 a 44-byte buffer is E_NOT_SUFFICIENT_BUFFER",
+                       ((strbuf_used_fn)sys->vtable[5])(sys, 44, dev, &dev_used) == (int)0x8007007A);
+    }
     object* acc = 0;
     pass &= ok("a1 accessibility provider served", query(access_provider, access_iid, (void**)&acc) == 0 && acc != 0);
     if (acc) {
