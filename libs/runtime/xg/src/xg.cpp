@@ -55,6 +55,7 @@
 // pointers and pitches, Vulkan's boots c11-c23). Answered in the layer's linear layout, the one
 // CopyIntoSubresource writes, GetTexelElementOffsetBytes describes and d3d12_xs reads
 // (rt/xg_layout.hpp, with the fields each site reads).
+// Method 9 (vtable +0x48): CopyFromSubresource, method 8's inverse (see below).
 // Other methods are diagnostic slots.
 #include <rt/com.hpp>
 #include <rt/diag.hpp>
@@ -186,6 +187,54 @@ HRESULT computer_copy_into_subresource(Computer* c, void* memory, uint32_t plane
         for (uint32_t y = 0; y < l.rows; ++y)
             __builtin_memcpy(dst + z * l.slice_pitch + uint64_t{y} * l.row_pitch,
                              s + z * src_slice + uint64_t{y} * src_row_pitch, l.row_bytes);
+    return kOk;
+}
+
+// Method 9: CopyFromSubresource, the inverse of method 8: one subresource of the layer's layout at
+// `memory` into linear rows at `dst`. The title's readback object (exe+0x140979e30, boot m1h at
+// 376 s, 74 s after the legal terms) calls it as (this, dst, plane 0, subresource, 0, memory,
+// row pitch, slice pitch) on the CPU block slot 62 copied the resource into, and when its own
+// pitches differ from the computer's it copies into a temporary block first and then row by row
+// itself. The fifth argument (0 in both title calls) is not known: anything else is refused.
+HRESULT computer_copy_from_subresource(Computer* c, void* dst, uint32_t plane, uint32_t subresource,
+                                       uint32_t unknown, const void* memory, uint32_t dst_row_pitch,
+                                       uint32_t dst_slice_pitch) {
+    rt::SubresourceLayout l{};
+    static constinit uint64_t calls = 0;
+    const uint64_t n = rt::bump(&calls);
+    const bool ok = dst != nullptr && memory != nullptr && plane == 0 && unknown == 0 &&
+                    rt::depth_planes(c->shape.format).depth_bytes == 0 &&
+                    rt::subresource_layout(c->shape, subresource, &l) && dst_row_pitch >= l.row_bytes &&
+                    (l.depth <= 1 || dst_slice_pitch >= uint64_t{dst_row_pitch} * l.rows);
+    if (rt::should_log(n, 32) || !ok)
+        Line()
+            .str("xg_xs.dll: CopyFromSubresource #")
+            .dec(n)
+            .kv("dst", reinterpret_cast<uint64_t>(dst))
+            .kv("plane", plane)
+            .kv("subresource", subresource)
+            .kv("unknown", unknown)
+            .kv("memory", reinterpret_cast<uint64_t>(memory))
+            .kv("dst_row_pitch", dst_row_pitch)
+            .kv("dst_slice_pitch", dst_slice_pitch)
+            .kv("format", c->shape.format)
+            .kv("width", c->shape.width)
+            .kv("height", c->shape.height)
+            .kv("rows", l.rows)
+            .kv("row_bytes", l.row_bytes)
+            .kv("depth", l.depth)
+            .kv("offset", l.offset)
+            .kv("caller", reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+            .str(ok ? "" : " REFUSED")
+            .emit();
+    if (!ok)
+        return kInvalidArg;
+    const auto* src = static_cast<const uint8_t*>(memory) + l.offset;
+    auto* d = static_cast<uint8_t*>(dst);
+    for (uint32_t z = 0; z < l.depth; ++z)
+        for (uint32_t y = 0; y < l.rows; ++y)
+            __builtin_memcpy(d + z * uint64_t{dst_slice_pitch} + uint64_t{y} * dst_row_pitch,
+                             src + z * l.slice_pitch + uint64_t{y} * l.row_pitch, l.row_bytes);
     return kOk;
 }
 
@@ -347,6 +396,7 @@ HRESULT XGCreateTextureComputer(const ResourceDesc* desc, void** out) {
         g_vt_computer[2] = reinterpret_cast<void*>(&computer_resource_layout);
         g_vt_computer[6] = reinterpret_cast<void*>(&computer_texel_offset);
         g_vt_computer[8] = reinterpret_cast<void*>(&computer_copy_into_subresource);
+        g_vt_computer[9] = reinterpret_cast<void*>(&computer_copy_from_subresource);
         g_vt_computer[10] = reinterpret_cast<void*>(&computer_resource_tiling);
     });
     *c = Computer{{g_vt_computer, "xg_xs.dll", "XGTextureAddressComputer", &kComputerIid}, 1, shape};
