@@ -140,7 +140,7 @@ TEST_CASE("rdna interp: wave64 masks, saveexec_b64, readlane from the upper half
 }
 
 TEST_CASE("rdna interp: unsupported instructions stop with their name") {
-    auto p = program("s_mul_hi_u32 s0, s1, s2\ns_endpgm\n");
+    auto p = program("s_movrels_b32 s0, s1\ns_endpgm\n");
     if (!p) {
         MESSAGE("llvm-mc-19 not available: skipped");
         return;
@@ -149,7 +149,7 @@ TEST_CASE("rdna interp: unsupported instructions stop with their name") {
     Wave w = fresh();
     auto r = run(*p, w, buf.memory());
     REQUIRE_FALSE(r.has_value());
-    CHECK(r.error().message.find("s_mul_hi_u32") != std::string::npos);
+    CHECK(r.error().message.find("s_movrels_b32") != std::string::npos);
 }
 
 #include <filesystem>
@@ -185,12 +185,12 @@ TEST_CASE("rdna translate: the shared program translates to valid SPIR-V (spirv-
 }
 
 TEST_CASE("rdna translate: unsupported instructions fail translation with their name") {
-    auto p = program("s_mul_hi_u32 s0, s1, s2\ns_endpgm\n");
+    auto p = program("s_movrels_b32 s0, s1\ns_endpgm\n");
     if (!p)
         return;
     auto spv = translate_compute(*p, ComputeOptions{});
     REQUIRE_FALSE(spv.has_value());
-    CHECK(spv.error().find("s_mul_hi_u32") != std::string::npos);
+    CHECK(spv.error().find("s_movrels_b32") != std::string::npos);
 }
 
 TEST_CASE(
@@ -558,6 +558,46 @@ TEST_CASE("rdna translate: user SGPRs read before written (root-argument checks 
     CHECK(user_sgpr_reads(*rw) == (1u << 11));
     CHECK(user_sgpr_reads(*reuse) == (1u << 8));
     CHECK(user_sgpr_reads(*used) == (1u << 9));
+}
+
+TEST_CASE("rdna translate: image_load / image_store and ds_* read no sampler or s0 (title compute 311b9e5f)") {
+    using shader::rdna::user_sgpr_reads;
+    // The shape of the title's dispatched 311b9e5f / 69d96b2f: s5 is the table pointer; the T#s
+    // come from it; image_load / image_store have SSAMP 0 (no sampler), ds_* no SGPR operand.
+    auto st = program("s_mov_b32 s10, s5\ns_mov_b32 s11, 0\ns_load_dwordx8 s[16:23], s[10:11], 0x20\n"
+                      "s_waitcnt lgkmcnt(0)\nds_write_b32 v1, v2\n"
+                      "image_load v[8:9], v[0:1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D\n"
+                      "image_store v[8:11], v[2:4], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D\ns_endpgm\n");
+    // Control: a sample reads its S# (here s[0:3], user SGPRs).
+    auto sample = program("s_mov_b32 s10, s5\ns_mov_b32 s11, 0\ns_load_dwordx8 s[16:23], s[10:11], 0x20\n"
+                          "s_waitcnt lgkmcnt(0)\n"
+                          "image_sample v[8:11], v[0:1], s[16:23], s[0:3] dmask:0xf dim:SQ_RSRC_IMG_2D\ns_endpgm\n");
+    if (!st || !sample) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*st) == (1u << 5));
+    CHECK(user_sgpr_reads(*sample) == ((1u << 5) | 0xfu));
+}
+
+TEST_CASE("rdna translate: a write shields reads after it in its basic block (title PS a2f907d8)") {
+    using shader::rdna::user_sgpr_reads;
+    // a2f907d8: after a branch, s[8:15] is loaded from the table at s[8:9] and sampled in the same
+    // block: only s8 (and s9, the table's high half, here written first) is a user input.
+    auto same = program("s_mov_b32 s9, 0\ns_cbranch_scc1 1\ns_nop 0\n"
+                        "s_load_dwordx8 s[8:15], s[8:9], 0x80\ns_waitcnt lgkmcnt(0)\n"
+                        "image_sample_lz v[10:12], v[10:12], s[8:15], s[44:47] dmask:0x7 dim:SQ_RSRC_IMG_3D\n"
+                        "s_endpgm\n");
+    // Control: the read sits at a branch target, so a path skips the write: s15 is an input.
+    auto target = program("s_mov_b32 s9, 0\ns_cbranch_scc1 2\n" // over the 2-dword s_load
+                          "s_load_dwordx8 s[8:15], s[8:9], 0x80\n"
+                          "v_mov_b32 v1, s15\ns_endpgm\n");
+    if (!same || !target) {
+        MESSAGE("llvm-mc-19 not available: skipped");
+        return;
+    }
+    CHECK(user_sgpr_reads(*same) == (1u << 8));
+    CHECK(user_sgpr_reads(*target) == ((1u << 8) | (1u << 15)));
 }
 
 TEST_CASE("rdna translate: an attribute read flat and interpolated uses a flat copy at 16 + n") {

@@ -106,6 +106,44 @@ TEST_CASE("rdna resource: 2D array T# and the 2D pitch field") {
     CHECK_FALSE(describe_texture(p).has_value());
 }
 
+TEST_CASE("rdna resource: 3D T# (depth, view type, one level) and 3D bindings") {
+    auto t = tsharp(56, 16, 8, 0, 10);
+    t[4] = 6; // DEPTH: depth - 1
+    auto d = describe_texture(t);
+    REQUIRE_MESSAGE(d.has_value(), (d ? "" : d.error()));
+    CHECK(d->depth == 7);
+    CHECK(d->view_type == VK_IMAGE_VIEW_TYPE_3D);
+    CHECK_FALSE(d->arrayed);
+    CHECK(d->layers == 1);
+    CHECK(tsharp(56, 16, 8).size() == 8);
+    CHECK(describe_texture(tsharp(56, 16, 8))->view_type == VK_IMAGE_VIEW_TYPE_2D);
+    auto arr = tsharp(56, 16, 8, 0, 13);
+    CHECK(describe_texture(arr)->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+    auto mips = t;
+    mips[3] |= 1u << 16; // last_level 1: mipmapped 3D refused (layout of the levels unknown)
+    auto m = describe_texture(mips);
+    REQUIRE_FALSE(m.has_value());
+    CHECK(m.error().find("3D mip") != std::string::npos);
+    auto based = t;
+    based[4] |= 1u << 16; // BASE_ARRAY on a 3D T#
+    CHECK_FALSE(describe_texture(based).has_value());
+    // MIMG dim 3D samples: bindings with dim 2 (a 3D view), distinct from a 2D use of the T#.
+    auto w = rdna_test::assemble(R"(
+  image_sample_l v[8:11], v[2:5], s[24:31], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_3D
+  image_sample_lz v[12:15], v[2:3], s[24:31], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
+  s_endpgm
+)");
+    if (!w)
+        return;
+    auto p = decode(*w);
+    REQUIRE(p.has_value());
+    auto b = find_texture_bindings(*p, 40);
+    REQUIRE_MESSAGE(b.has_value(), (b ? "" : b.error()));
+    REQUIRE(b->bindings.size() == 2);
+    CHECK(b->bindings[0].dim == 2);
+    CHECK(b->bindings[1].dim == 1);
+}
+
 TEST_CASE("rdna resource: dim 2D_ARRAY samples make arrayed bindings") {
     auto w = rdna_test::assemble(R"(
   image_sample_lz v[8:11], [v2, v3, v7], s[24:31], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY

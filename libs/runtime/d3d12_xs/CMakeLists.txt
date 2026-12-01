@@ -34,8 +34,8 @@ set(_d3_args
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/query.cpp"
                             "${CMAKE_CURRENT_SOURCE_DIR}/src/command_signature.cpp"
                             "${HARNESS_RUNTIME_COMMON}/src/com.cpp"
-                    INCLUDES "${HARNESS_RUNTIME_VK_INCLUDE}" "${CMAKE_BINARY_DIR}/runtime/d3d12_xs-gen"
-                    DEPENDS ${_gs_headers} ${_d3_headers} "${HARNESS_RUNTIME_COMMON}/include/rt/spirv_stage.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_memory.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_graphics.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/dxgi_formats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/texture_layout.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
+                    INCLUDES "${HARNESS_RUNTIME_VK_INCLUDE}" "${CMAKE_BINARY_DIR}/runtime/d3d12_xs-gen" "${CMAKE_SOURCE_DIR}/libs/shader/include"
+                    DEPENDS ${_gs_headers} ${_d3_headers} "${CMAKE_SOURCE_DIR}/libs/shader/include/shader/rdna_compute_regs.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/spirv_stage.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_memory.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/xruntime_graphics.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/recording.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_backend.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/objects.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/stats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/dxgi_formats.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/texture_layout.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/com.hpp" "${HARNESS_RUNTIME_COMMON}/include/rt/guid.hpp"
                     DEF "${CMAKE_CURRENT_SOURCE_DIR}/d3d12_xs.def")
 harness_runtime_dll(d3d12_xs d3d12_xs ${_d3_args})
 # Negative control for the validation-layer test: records a barrier into a closed list.
