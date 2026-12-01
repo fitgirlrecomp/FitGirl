@@ -644,6 +644,38 @@ HRESULT sandbox_id(const Object* self, size_t size, char* buffer, size_t* used) 
     return put_string("RETAIL", size, buffer, used);
 }
 
+// Slot 5: XSystemGetAppSpecificDeviceId(size, buffer, used), by the GDK's XSystem order (3 console
+// id, 4 sandbox id, 5 app-specific device id) and the call: boot m1e, 74 s after the legal terms,
+// the title's flat wrapper exe+0x1455dd1d0 forwarded (0x2d, buffer, &used) to slot 5. 0x2d = 45 is
+// XSystemAppSpecificDeviceIdBytes (HYPOTHESIS: 44 base64 characters of a 32-byte id + NUL). A
+// stable value (XGR_APP_DEVICE_ID, else 32 bytes 00..01 in base64): one device, one title.
+HRESULT app_device_id(const Object* self, size_t size, char* buffer, size_t* used) {
+    static constinit uint64_t calls = 0;
+    log_call(self, 5, "XSystemGetAppSpecificDeviceId", &calls, __builtin_return_address(0), size,
+             reinterpret_cast<uint64_t>(buffer), reinterpret_cast<uint64_t>(used));
+    static constinit char id[64] = {};
+    static constinit int state = 0;
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 0) {
+        const rt::DWORD n = GetEnvironmentVariableA("XGR_APP_DEVICE_ID", id, sizeof id);
+        if (n != 44) {
+            for (int i = 0; i < 40; ++i)
+                id[i] = 'A';
+            id[40] = 'A';
+            id[41] = 'A';
+            id[42] = 'E';
+            id[43] = '=';
+            id[44] = 0;
+        }
+        __atomic_store_n(&state, 1, __ATOMIC_RELEASE);
+        rt::Line()
+            .str("xgameruntime: app-specific device id \"")
+            .str(id)
+            .str(n == 44 ? "\" (XGR_APP_DEVICE_ID)" : "\" (default)")
+            .emit();
+    }
+    return put_string(id, size, buffer, used);
+}
+
 // ---- Package ------------------------------------------------------------------------------
 
 HRESULT put_string(const char* value, size_t size, char* buffer, size_t* used);
@@ -1095,6 +1127,7 @@ void setup_providers() {
     g_vt_system[3] = reinterpret_cast<void*>(&console_id);
     g_vt_analytics[3] = reinterpret_cast<void*>(&analytics_info);
     g_vt_system[4] = reinterpret_cast<void*>(&sandbox_id);
+    g_vt_system[5] = reinterpret_cast<void*>(&app_device_id);
     g_vt_package[3] = reinterpret_cast<void*>(&package_identifier);
     g_vt_package[4] = reinterpret_cast<void*>(&is_packaged);
     g_vt_package[5] = reinterpret_cast<void*>(&create_monitor);
