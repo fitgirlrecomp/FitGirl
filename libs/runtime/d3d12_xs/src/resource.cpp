@@ -873,6 +873,16 @@ constinit VkCommandPool g_oneshot_pool = VK_NULL_HANDLE;
 VkFormat vk_format_of(uint32_t dxgi) {
     switch (dxgi) {
     case 2:  return VK_FORMAT_R32G32B32A32_SFLOAT;
+    // Color formats the title creates as render targets / UAVs (boot a5: a 2560x1440
+    // R32G32B32A32_UINT target it clears) or views in the SRV census. Integer formats get images
+    // (clears, UAVs, copies) but are not RDNA draw targets (rt::color_target_format).
+    case 3:  return VK_FORMAT_R32G32B32A32_UINT;
+    case 11: return VK_FORMAT_R16G16B16A16_UNORM;
+    case 35: return VK_FORMAT_R16G16_UNORM;
+    case 42: return VK_FORMAT_R32_UINT;
+    case 56: return VK_FORMAT_R16_UNORM;
+    case 57: return VK_FORMAT_R16_UINT;
+    case 62: return VK_FORMAT_R8_UINT;
     case 10: return VK_FORMAT_R16G16B16A16_SFLOAT;
     case 16: return VK_FORMAT_R32G32_SFLOAT;
     case 24: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
