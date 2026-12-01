@@ -131,7 +131,7 @@ uint64_t layer_size(uint32_t dimension, uint32_t w, uint32_t h, uint32_t depth, 
     return unknown ? 0 : b;
 }
 
-enum class Plan { ok, mid_chunk, partial, past_end };
+enum class Plan { ok, mid_chunk, partial, past_end, undescribed };
 
 // The planner's checks for a read of `bytes` from page `page` (exe+0x144ffd5eb loop).
 Plan plan(const Pack& p, uint32_t page, uint64_t bytes) {
@@ -170,8 +170,15 @@ Plan plan_levels(const Pack& p, uint32_t page, uint64_t footprint, const rt::Tex
     // chunk: boot t12-xglayout's int3).
     if (footprint % rt::kTileBytes != 0 || !rt::resource_tiling(t, &r))
         return Plan::ok;
-    if (streamed == 0 || streamed > r.standard_mips || streamed >= r.mips)
-        return Plan::ok; // read whole (the size check), or not describable as levels
+    if (streamed == 0)
+        return Plan::ok; // read whole (the size check)
+    // More streamed levels than standard mips: the title still reads them from our tiling (it read
+    // ttdb_peds_3_3 record 3616, one packed mip, as 1 tile of an 8-tile chunk, boot t14-feature),
+    // in a way not modelled here: a failure, not a skip.
+    if (streamed > r.standard_mips)
+        return Plan::undescribed;
+    if (streamed >= r.mips)
+        return Plan::ok; // every mip streamed: read whole (the size check)
     struct Level {
         uint32_t start, tiles;
     } levels[17];
@@ -256,7 +263,8 @@ int main(int argc, char** argv) {
                        static_cast<unsigned long long>(footprint), level_stop ? "level read: " : "",
                        why == Plan::partial     ? "partial read of a compressed chunk (int3 exe+0x144ffd879)"
                        : why == Plan::mid_chunk ? "read from inside a compressed chunk (int3 exe+0x144ffd868)"
-                                                : "read past the pack's end");
+                       : why == Plan::past_end  ? "read past the pack's end"
+                                                : "more streamed levels than our tiling's standard mips (not modelled)");
         }
     }
     printf("resources %ld: layer size equal to the pack footprint %ld, smaller %ld, larger %ld, "

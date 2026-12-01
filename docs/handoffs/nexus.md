@@ -5,7 +5,39 @@ Own build (`build/debug`), boot prefixes and logs under `out/` (untracked). Boot
 (fresh WINEPREFIX per run, prefix and game copy deleted after the run, GPU held only around the
 title run through `/home/raineri/fitgirl-work/bin/gpu-run`).
 
-## Latest (2026-12-01 01:40Z): past LEGAL NOTICES and the legal terms; next stop was a save name
+## Latest (2026-12-01 06:20Z, RAI-20): past the save, the XG layout AV and the story-pack int3
+
+Same route and DLL set as t11 (scratch merge 4e469cb, out/dllsets/20261201T013547Z-int-save)
+with only xg_xs.dll / xgameruntime.dll rebuilt from nexus-int + these commits.
+
+| Boot | Change | Result |
+|---|---|---|
+| t12-xglayout | f305a17 xg_xs slot 2 = GetResourceLayout | no AV; the lock at exe+0x145121894 maps; **int3 exe+0x144ffd879 at 291.9 s** |
+| t13-tiling | + 7ed242b blob names, 7dfad66 addrlib mip tail | no int3; saves "Player", "SettingsProfileSettings", "Player" (285.5 s); dark navy `447da810` from 288 s; **stub QueryApiImpl {8836fe87-...} at 297.1 s** |
+| t14-feature | + c72b908 feature query absent | (running) |
+
+1. **t11 AV (exe+0x14325936e) = our XG computer ABI.** The title releases computers through slot 1
+   (exe+0x14034428d, 0x1416f7233, 0x145121a8f) and calls slot 2 = GetResourceLayout with a
+   0x1b40-byte XG_RESOURCE_LAYOUT (lock exe+0x145121a84; readback object exe+0x140979c9f; both
+   frames end at layout + 0x1b40). We had COM order: slot 2 freed the computer, the layout stayed
+   stack garbage, the lock's row pitch was 0x3f800000 (1.0f) and exe+0x143259290 wrote 11 GiB
+   past the texture. Fields the title reads: plane + 0x10 (array-slice stride); mip + 0x00 / 0x08 /
+   0x10 / 0x1c (size, offset, 2D slice size, pitch bytes). Not compute, not slot 62 (Helios agreed).
+2. **t12 int3 = GetResourceTiling's mip tail.** Read 0x10000 at page 0x8f4 of
+   pack/story000/data/ttdb/vfx/ttdb_vfx.ttpf, a 0x20000 zlib chunk: record 14, 2048x1024 BC7, 9
+   mips, 3 streamed, 44 tiles. We packed mip 3 (64x32 blocks) and said 43. Now addrlib's tail for
+   mipmapped 2D (half a block wide, a block high, <= 12 mips; tail = 1 tile), the rule Vulkan's
+   resource_size.hpp uses. The oracle skipped textures whose tile count disagreed with the pack
+   (the bug itself); it now simulates them. All 57 packs (HARNESS_TTDB_DIR = package root, the
+   pack/*/data/ttdb ones included) on the integration tree: 89248/89248 sizes, 28179 level
+   layouts, 521 stops before, 0 after.
+3. **t13 stub = runtime feature query** (wrapper exe+0x1455dca58, bool f(uint32) via slot 3, the
+   shape of XGameRuntimeIsFeatureAvailable, HYPOTHESIS): an absent service; the wrapper then
+   answers false (features 0x14 and 0x0a, the only ones asked).
+4. Blob names (7ed242b): reversible %XX file names; invalid names E_INVALIDARG (fixtures s6-s8).
+   Milestone terms_saved (7e7913c). CPU suite 58/58 (1 skip: ttdb data).
+
+## Earlier (2026-12-01 01:40Z): past LEGAL NOTICES and the legal terms; next stop was a save name
 
 The route (driver, by frame hash): A at the account picker; A on NAVIGATION EXPERIENCE, UI TEXT
 SIZE, SUBTITLES, BRIGHTNESS, FINISH SETUP? (CONTINUE); on LEGAL NOTICES DOWN x3 + A = NEXT (the
