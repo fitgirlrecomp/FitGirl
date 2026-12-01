@@ -257,6 +257,16 @@ bool create() {
     enable2.features.shaderInt16 = f2.features.shaderInt16;
     enable2.features.robustBufferAccess = f2.features.robustBufferAccess;
 
+    if (auto fmt = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+            gip(b.instance, "vkGetPhysicalDeviceFormatProperties"))) {
+        b.blend_32bit_float = true;
+        const VkFormat floats[] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+        for (VkFormat f : floats) {
+            VkFormatProperties p{};
+            fmt(b.physical, f, &p);
+            b.blend_32bit_float &= (p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+        }
+    }
     b.swapchain = has_device_extension(enum_dev_ext, b.physical, "VK_KHR_swapchain");
     b.external_memory_host =
         has_device_extension(enum_dev_ext, b.physical, "VK_EXT_external_memory_host");
