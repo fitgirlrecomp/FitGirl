@@ -301,25 +301,26 @@ void list_write_value(CommandList* l, uint64_t address, uint32_t value, uint32_t
     full_barrier(l);
 }
 
-// Console list slot 62 (source VA, destination VA, bytes, flags), return ignored: a GPU copy of
-// `bytes` bytes between two guest addresses (ASSUMED from the one call site, exe+0x140979699:
-// not the public order's EndEvent, which takes no arguments). The title's buffer-creation helper
-// (exe+0x140979650) passes its object's optional initial-data pointer (+0x50; no call when it is
-// null), the new buffer's GPU address (+0x30 resolved through GetGPUVirtualAddress) and its size
-// (+0x24), flags 0, then flushes the list (exe+0x1409796d0): an upload, so the first address is
-// read and the second written (the order is ASSUMED from that; the public convention would put
-// the destination first). Recorded as vkCmdCopyBuffer between full barriers; title memory no
-// import holds yet is imported on demand (slot 71). NOT written, logged: flags other than 0
-// (not examined), overlapping ranges, and either range not importable, which includes every GPU-only
-// page mapping (queue slot 31: not visible to this layer's GPU yet; the first call in boot
-// vulkan-rai12 combined-headless wrote 16 KiB into such a mapping). A missed copy leaves the
-// destination stale; the title carries on (its next stop was later in the boot).
-void list_copy_bytes(CommandList* l, uint64_t source, uint64_t destination, uint32_t bytes,
+// Console list slot 62 (destination VA, source VA, bytes, flags), return ignored: a GPU copy of
+// `bytes` bytes between two guest addresses, destination first (not the public order's EndEvent,
+// which takes no arguments). The one call site, exe+0x140979699, reads a buffer back to the CPU:
+// exe+0x140979750 wraps an existing buffer object (+0x30); exe+0x1409799e0, when the buffer's
+// memory is not CPU-visible (exe+0x144f668f0), allocates a CPU block of its size (exe+0x144f97130)
+// as the object's +0x50 and CPU address (+0x18), writes nothing into it, and the caller then
+// records slot 62(list, +0x50, the buffer's GPU address (+0x30 through GetGPUVirtualAddress),
+// size (+0x24, 32-bit), flags 0 (32-bit)) and flushes the list (exe+0x1409796d0) before using
+// the block. Boot vulkan-rai12 slot62dir: the fresh block held heap garbage, the GPU buffer
+// (a GPU-only page mapping) structured data. 49dd195 had the order reversed (an upload).
+// Recorded as vkCmdCopyBuffer between full barriers (ordered against the list's other work; Close
+// makes it visible to the host once the fence signals); title memory no import holds yet is
+// imported on demand (slot 71), a GPU-only page mapping through its pool alias. NOT copied,
+// logged: flags other than 0 (not examined), overlapping ranges, either range not importable.
+void list_copy_bytes(CommandList* l, uint64_t destination, uint64_t source, uint32_t bytes,
                      uint32_t flags) {
     if (graphics_active(l)) { l->ownership->valid = false; return; }
     static constinit uint64_t calls = 0, missed = 0;
-    log_call(&l->meta, 62, "copy bytes (source VA, destination VA, bytes, flags) -> vkCmdCopyBuffer",
-             &calls, __builtin_return_address(0), source, destination, bytes);
+    log_call(&l->meta, 62, "copy bytes (destination VA, source VA, bytes, flags) -> vkCmdCopyBuffer",
+             &calls, __builtin_return_address(0), destination, source, bytes);
     if (bytes == 0)
         return;
     VkBuffer src_buffer = VK_NULL_HANDLE, dst_buffer = VK_NULL_HANDLE;
@@ -341,15 +342,15 @@ void list_copy_bytes(CommandList* l, uint64_t source, uint64_t destination, uint
         if (!va_to_buffer(source, bytes, &src_buffer, &src_offset, l->ownership))
             missing = "source not importable";
         else if (!va_to_buffer(destination, bytes, &dst_buffer, &dst_offset, l->ownership))
-            missing = "destination not importable (a GPU-only page mapping?)";
+            missing = "destination not importable";
     }
     if (missing != nullptr) {
         if (rt::should_log(rt::bump(&missed), 16))
             Line()
                 .str("d3d12_xs.dll: list slot 62: bytes NOT copied: ")
                 .str(missing)
-                .kv("source", source)
                 .kv("destination", destination)
+                .kv("source", source)
                 .kv("bytes", bytes)
                 .kv("flags", flags)
                 .kv("missed", missed)
