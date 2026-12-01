@@ -9,6 +9,7 @@
 //                XMemFreePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter,
 //                XMemAllocDefault, XMemFreeDefault.
 //                XMemAlloc, XMemFree.
+// Host interface: XMemHostWritePhysicalPages (XCRDAPI.dll's physical-page destinations).
 // Diagnostic stubs (they log "harness-stub: ... called (unimplemented)" and exit with 86,
 // the same contract as cmake/StubDll.cmake): XMemGetWorkingSetStatistics,
 // XMemTransferMemory, XMemVirtualQuery.
@@ -88,6 +89,7 @@ __declspec(dllimport) void* GetProcessHeap();
 __declspec(dllimport) void* HeapAlloc(void*, DWORD, size_t);
 __declspec(dllimport) BOOL HeapFree(void*, DWORD, void*);
 __declspec(dllimport) BOOL VirtualFree(void*, size_t, DWORD);
+__declspec(dllimport) BOOL VirtualProtect(void*, size_t, DWORD, DWORD*);
 __declspec(dllimport) size_t VirtualQuery(const void*, BasicInformation*, size_t);
 __declspec(dllimport) HANDLE CreateFileMappingW(HANDLE, void*, DWORD, DWORD, DWORD, const wchar_t*);
 __declspec(dllimport) BOOL CloseHandle(HANDLE);
@@ -254,12 +256,17 @@ struct PrimTimer {
 //   0                     unknown: ask the host (VirtualQuery), as before
 //   kOwnerPlaceholder     a placeholder xmem made (XMemVirtualAlloc) or left (a view it unmapped)
 //   view base | 1         inside that view of ours (also in g_views)
+//   view base | 3         inside that view, but hidden: the title unmapped the page and the view
+//                         shows it PAGE_NOACCESS (see "Hidden pages" below)
 // The entries are hints: the title may release a reservation with VirtualFree behind xmem's back.
 // Every fast decision is checked by the host operation it leads to (g_views lookup, unmap, split,
 // MapViewOfFile3); when one fails, the page goes back to the VirtualQuery path, which decides as
 // before. XMEM_OWNER_HINTS=0 turns the hints off (A/B control).
 constexpr uint64_t kOwnerPages = uint64_t{1} << 24;
 constexpr uint64_t kOwnerPlaceholder = 2;
+constexpr uint64_t kOwnerBaseMask = ~uint64_t{3};
+bool owner_is_view(uint64_t e) { return (e & 1) != 0; }
+bool owner_is_hidden(uint64_t e) { return (e & 3) == 3; }
 constinit uint64_t* g_owner = nullptr; // 128 MiB of table, committed lazily by the host
 
 bool owner_ready() {
@@ -329,8 +336,19 @@ bool map_view(char* at, uintptr_t section, uint64_t index, uint64_t pages) {
 // violation inside it wait for the window to close and then retries the instruction when the
 // page is accessible again. A fault outside a window, or on a page still not accessible after
 // it, goes on to the other handlers as before.
+// The handler may see a fault well after its window closed: other vectored handlers run first
+// (d3d12_xs's crash diagnostics log every register) and a scatter places run after run, so later
+// windows follow (boot n1: five threads faulted on live objects at 0x5a7a0b000-0x5a7a1c000 that
+// were mapped again moments later; only one matched the last window, the title died). So a fault
+// belongs to xmem when a window covers it now, or one of the last kRecentWindows did, or the owner
+// hints say the page is in one of our views; fixture xmem_window_late.c.
 constinit volatile uint64_t g_window_lo = 0, g_window_hi = 0;
-constinit volatile uint64_t g_last_lo = 0, g_last_hi = 0; // the window closed last
+constexpr uint32_t kRecentWindows = 1024;
+struct WindowRecord {
+    volatile uint64_t lo, hi;
+};
+constinit WindowRecord g_recent[kRecentWindows] = {};
+constinit uint32_t g_recent_next = 0;
 constinit uint64_t g_window_retries = 0;
 
 void window_open(const char* lo, const char* hi) {
@@ -345,8 +363,12 @@ void window_extend(const char* lo, const char* hi) {
         __atomic_store_n(&g_window_lo, l, __ATOMIC_RELEASE);
 }
 void window_close() {
-    __atomic_store_n(&g_last_lo, __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    __atomic_store_n(&g_last_hi, __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    // Only the placing thread (under g_lock) writes the ring; readers tolerate a torn record
+    // (it only decides whether to look again, never what a page holds).
+    WindowRecord& r = g_recent[g_recent_next++ % kRecentWindows];
+    __atomic_store_n(&r.lo, uint64_t{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(&r.hi, __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&r.lo, __atomic_load_n(&g_window_lo, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     __atomic_store_n(&g_window_lo, uint64_t{0}, __ATOMIC_RELEASE);
     __atomic_store_n(&g_window_hi, uint64_t{0}, __ATOMIC_RELEASE);
 }
@@ -373,16 +395,29 @@ long window_handler(void* pointers) {
         const uint64_t hi = __atomic_load_n(&g_window_hi, __ATOMIC_ACQUIRE);
         return addr >= lo && addr < hi;
     };
-    // The fault belongs to a window when one covers the address now, or the last one did (it may
-    // have closed between the fault and this handler).
-    const uint64_t last_lo = __atomic_load_n(&g_last_lo, __ATOMIC_ACQUIRE);
-    const uint64_t last_hi = __atomic_load_n(&g_last_hi, __ATOMIC_ACQUIRE);
-    if (!in_window() && !(addr >= last_lo && addr < last_hi))
+    // The fault belongs to a window when one covers the address now, or a recent one did (it may
+    // have closed, and others followed, between the fault and this handler), or the page is in one
+    // of our views now.
+    auto recent = [&] {
+        for (const WindowRecord& r : g_recent) {
+            const uint64_t lo = __atomic_load_n(&r.lo, __ATOMIC_ACQUIRE);
+            if (lo != 0 && addr >= lo && addr < __atomic_load_n(&r.hi, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    };
+    const uint64_t owner = owner_get(reinterpret_cast<const char*>(addr));
+    if (!in_window() && !recent() && !(owner_is_view(owner) && !owner_is_hidden(owner)))
         return 0;
     // Wait until no window covers the address and the page is accessible; windows may follow
     // each other (a scatter places run after run), so one closing is not enough.
-    for (uint32_t spins = 0; spins < 4000000; ++spins) {
-        if (!in_window() && accessible(addr, kind == 1)) {
+    // Without an open window the page should be back already: a short wait only (a page that
+    // stays unmapped is a real fault and goes on to the other handlers).
+    uint32_t idle = 0;
+    for (uint32_t spins = 0; spins < 4000000 && idle < 2000; ++spins) {
+        const bool open = in_window();
+        idle = open ? 0 : idle + 1;
+        if (!open && accessible(addr, kind == 1)) {
             const uint64_t n = __atomic_add_fetch(&g_window_retries, 1, __ATOMIC_RELAXED);
             if (should_log(n, 8))
                 Line().str("xmem: access inside a remap window retried").kv("address", addr)
@@ -399,8 +434,55 @@ long window_handler(void* pointers) {
 
 // Unmaps our view at `vbase` (keeping its placeholder) and maps again its parts outside [a, b).
 // *unmap_failed tells a refused unmap (nothing changed) from a failed remap.
+// Hidden pages (below) of the parts of a view that are mapped again: shown PAGE_NOACCESS again.
+struct HiddenRun {
+    char* at;
+    uint64_t pages;
+};
+constexpr size_t kMaxHiddenRuns = 8192;
+constinit HiddenRun g_hidden_runs[kMaxHiddenRuns] = {}; // under g_lock
+constinit uint64_t g_exposed_splits = 0, g_exposed_pages = 0;
+
+bool hide(char* at, uint64_t pages, bool hidden) {
+    DWORD old = 0;
+    if (!VirtualProtect(at, pages * kPage, hidden ? 0x01 /* PAGE_NOACCESS */ : kPageReadWrite, &old))
+        return false;
+    for (uint64_t k = 0; k < pages; ++k) {
+        const uint64_t e = owner_get(at + k * kPage);
+        owner_set(at + k * kPage, 1, hidden ? (e | 3) : ((e & kOwnerBaseMask) | 1));
+    }
+    return true;
+}
+
 bool drop_view(char* vbase, const xmem::View& v, char* a, char* b, bool* unmap_failed) {
     char* vend = vbase + v.pages * kPage;
+    // The parts outside [a, b) are mapped again: on this host a page being mapped is readable as
+    // zeros for a moment (Wine opens the placeholder before the section is mapped over it;
+    // scratch host_window.c), so another thread reading a live object there reads zeros or
+    // faults. Counted (diagnostic): XMEM splits that expose pages the title still shows.
+    size_t hidden_runs = 0;
+    uint64_t exposed = 0;
+    for (char* p = vbase; p < vend; p += kPage) {
+        if (p >= a && p < b)
+            continue;
+        const uint64_t e = owner_get(p);
+        if (!owner_is_hidden(e)) {
+            ++exposed;
+            continue;
+        }
+        if (hidden_runs != 0 && g_hidden_runs[hidden_runs - 1].at + g_hidden_runs[hidden_runs - 1].pages * kPage == p)
+            ++g_hidden_runs[hidden_runs - 1].pages;
+        else if (hidden_runs < kMaxHiddenRuns)
+            g_hidden_runs[hidden_runs++] = HiddenRun{p, 1};
+    }
+    if (exposed != 0) {
+        const uint64_t n = ++g_exposed_splits;
+        g_exposed_pages += exposed;
+        if (should_log(n, 16))
+            Line().str("xmem: split maps shown pages again").kv("view", reinterpret_cast<uint64_t>(vbase))
+                .kv("view_pages", v.pages).kv("exposed", exposed).kv("splits", n)
+                .kv("exposed_total", g_exposed_pages).emit();
+    }
     window_extend(vbase, vend);
     BOOL unmapped;
     {
@@ -418,7 +500,72 @@ bool drop_view(char* vbase, const xmem::View& v, char* a, char* b, bool* unmap_f
     const bool right =
         left && (vend <= b || map_view(b, v.section, v.index + (b - vbase) / kPage, (vend - b) / kPage));
     section_view_removed(v.section);
+    for (size_t r = 0; right && r < hidden_runs; ++r)
+        hide(g_hidden_runs[r].at, g_hidden_runs[r].pages, true);
     return right;
+}
+
+// ---- Hidden pages --------------------------------------------------------------------------
+//
+// Unmapping pages inside a view of ours used to split the view: unmap it all, map the other
+// pages again. The title keeps live objects in those other pages (boot n1: a scatter mapped
+// 0x100 pages as one view, a later one unmapped 0xe0 of them, and five threads reading objects
+// in the 0x20 that stayed faulted). Now such pages are only hidden: the view stays, the pages
+// become PAGE_NOACCESS (an access faults, as on the console), the others are not touched. Showing
+// the same page in that slot again makes it PAGE_READWRITE. Only a different page in the slot
+// still splits the view (drop_view, which hides the hidden pages it maps again).
+// Returns false (nothing changed) unless every page of [at, at + n) lies in a view of ours and
+// gets either no page or the page that view already holds there.
+bool hiding_enabled() {
+    static constinit int state = 0; // XMEM_HIDE=0: always split (A/B control)
+    if (state == 0) {
+        char v[4] = {};
+        state = GetEnvironmentVariableA("XMEM_HIDE", v, sizeof v) == 1 && v[0] == '0' ? 1 : 2;
+        Line().str("xmem: hidden pages ").str(state == 2 ? "on" : "OFF (unmaps inside a view split it)").emit();
+    }
+    return state == 2;
+}
+
+bool place_in_views(char* at, size_t n, const uint64_t* numbers) {
+    if (!owner_ready() || !hiding_enabled())
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        char* page = at + i * kPage;
+        const uint64_t e = owner_get(page);
+        if (!owner_is_view(e))
+            return false;
+        xmem::View v{};
+        if (!g_views.find(e & kOwnerBaseMask, v) || page >= reinterpret_cast<char*>(v.base) + v.pages * kPage)
+            return false;
+        const uint64_t want = numbers == nullptr ? 0 : numbers[i];
+        if (want == 0)
+            continue;
+        uintptr_t section = 0;
+        uint64_t index = 0;
+        if (!g_pages.lookup(want, section, index) || section != v.section ||
+            index != v.index + (reinterpret_cast<uint64_t>(page) - v.base) / kPage)
+            return false;
+    }
+    // A view wholly unmapped is released as before (no survivors to protect).
+    {
+        const uint64_t e = owner_get(at);
+        xmem::View v{};
+        if (numbers == nullptr && g_views.find(e & kOwnerBaseMask, v) && reinterpret_cast<char*>(v.base) == at &&
+            v.pages == n)
+            return false;
+    }
+    for (size_t i = 0; i < n;) {
+        const bool hidden = numbers == nullptr || numbers[i] == 0;
+        size_t run = 1;
+        while (i + run < n && (numbers == nullptr || numbers[i + run] == 0) == hidden)
+            ++run;
+        // Only pages whose state changes; a failure here leaves the earlier runs changed, which is
+        // the result the title asked for in those pages.
+        if (!hide(at + i * kPage, run, hidden))
+            return false;
+        i += run;
+    }
+    return true;
 }
 
 // Leaves [a, b) as placeholders: our views inside are unmapped; views reaching outside are
@@ -433,7 +580,7 @@ bool clear_range(char* a, char* b) {
             continue;
         }
         if ((e & 1) != 0) {
-            char* vbase = reinterpret_cast<char*>(e & ~uint64_t{1});
+            char* vbase = reinterpret_cast<char*>(e & kOwnerBaseMask);
             xmem::View v{};
             if (g_views.find(reinterpret_cast<uint64_t>(vbase), v) && cur < vbase + v.pages * kPage) {
                 bool unmap_failed = false;
@@ -479,6 +626,24 @@ bool clear_range(char* a, char* b) {
     return true;
 }
 
+// XMEM_VIEW_PAGES=N (experiment): no view of more than N pages (default: unlimited). With 1 no
+// view is ever split, so no page the title still shows is mapped again (see drop_view: on this
+// host such a page reads as zeros for a moment), at the cost of one host view per page.
+uint64_t max_view_pages() {
+    static constinit uint64_t cap = 0;
+    if (cap == 0) {
+        char v[12] = {};
+        const DWORD len = GetEnvironmentVariableA("XMEM_VIEW_PAGES", v, sizeof v);
+        uint64_t n = 0;
+        for (DWORD i = 0; i < len && v[i] >= '0' && v[i] <= '9'; ++i)
+            n = n * 10 + static_cast<uint64_t>(v[i] - '0');
+        cap = n != 0 ? n : ~uint64_t{0};
+        if (n != 0)
+            Line().str("xmem: views capped").kv("pages", n).emit();
+    }
+    return cap;
+}
+
 // Maps numbers[0..n) at `at` (after clear_range), one view per run of pages that are
 // consecutive in one section and lie in one placeholder. A number of 0 leaves its page unmapped.
 bool map_run(char* at, size_t n, const uint64_t* numbers) {
@@ -498,7 +663,7 @@ bool map_run(char* at, size_t n, const uint64_t* numbers) {
         // Pages that follow in one section, up to `end` (the placeholder's end, when known).
         auto run_to = [&](const char* end) {
             size_t run = 1;
-            while (i + run < n && page + run * kPage < end) {
+            while (i + run < n && page + run * kPage < end && run < max_view_pages()) {
                 uintptr_t s2 = 0;
                 uint64_t i2 = 0;
                 if (numbers[i + run] == 0 || !g_pages.lookup(numbers[i + run], s2, i2) || s2 != section ||
@@ -539,9 +704,15 @@ bool map_run(char* at, size_t n, const uint64_t* numbers) {
 }
 
 // Maps (null `numbers`: unmaps) n pages at `at`; logs failures. Caller holds g_lock.
+constinit uint64_t g_hidden_places = 0;
 bool place(char* at, size_t n, const uint64_t* numbers) {
     static constinit uint64_t failures = 0;
     const DWORD before = GetLastError();
+    if (views_ready() && place_in_views(at, n, numbers)) {
+        ++g_hidden_places;
+        SetLastError(before);
+        return true;
+    }
     window_open(at, at + n * kPage);
     bool ok = views_ready() && clear_range(at, at + n * kPage) && (numbers == nullptr || map_run(at, n, numbers));
     window_close();
@@ -731,7 +902,7 @@ bool note_shape(char* at, size_t n, const uint64_t* pages) {
         return false;
     const uint64_t e = owner_get(at);
     xmem::View v{};
-    if ((e & 1) != 0 && g_views.find(e & ~uint64_t{1}, v)) {
+    if ((e & 1) != 0 && g_views.find(e & kOwnerBaseMask, v)) {
         const uint64_t off = (reinterpret_cast<uint64_t>(at) - v.base) / kPage;
         if (v.section == section && v.index + off == index)
             ++g_shape.same;
@@ -780,12 +951,12 @@ bool prefetch_enabled() {
 // True when the slot at `at` already shows page `number` through a view of ours.
 bool shows_page(const char* at, uint64_t number) {
     const uint64_t e = owner_get(at);
-    if ((e & 1) == 0)
+    if (!owner_is_view(e) || owner_is_hidden(e))
         return false;
     xmem::View v{};
     uintptr_t section = 0;
     uint64_t index = 0;
-    if (!g_views.find(e & ~uint64_t{1}, v) || !g_pages.lookup(number, section, index))
+    if (!g_views.find(e & kOwnerBaseMask, v) || !g_pages.lookup(number, section, index))
         return false;
     const uint64_t off = (reinterpret_cast<uint64_t>(at) - v.base) / kPage;
     return off < v.pages && v.section == section && v.index + off == index;
@@ -800,7 +971,7 @@ size_t read_ahead(const char* at, uint64_t number, uint64_t* out) {
         return 0;
     size_t k = 1;
     out[0] = number;
-    while (k < kReadAhead) {
+    while (k < kReadAhead && k < max_view_pages()) {
         const uint64_t next = number + k * xmem::kFramesPerPage;
         uintptr_t s2 = 0;
         uint64_t i2 = 0;
@@ -941,6 +1112,45 @@ BOOL XMemMapPhysicalPagesScatter(void* const* addresses, size_t n, const uint64_
     g_scatter_runs = runs;
     note_map_cost("XMemMapPhysicalPagesScatter", t0, n);
     return ok;
+}
+
+// Host interface, not a console function: writes `size` bytes from `src` into physical pages by
+// number, from byte `offset` of pages[0] on (pages[offset / 64 KiB] gets the first byte), as the
+// console's DirectStorage writes a request whose destination is a list of physical pages
+// (XCRDAPI.dll, option bit 21). Independent of where (or whether) the pages are mapped: each page
+// is written through a view of its own section. Fails (ERROR_INVALID_PARAMETER, nothing more
+// written) at the first page number that is not an allocated page.
+BOOL XMemHostWritePhysicalPages(const uint64_t* pages, uint64_t offset, const void* src, size_t size) {
+    if (pages == nullptr || (src == nullptr && size != 0)) {
+        SetLastError(kErrorInvalidParameter);
+        return 0;
+    }
+    const auto* s = static_cast<const char*>(src);
+    for (uint64_t k = offset / kPage, at = offset % kPage; size != 0; ++k, at = 0) {
+        const size_t n = size < kPage - at ? size : static_cast<size_t>(kPage - at);
+        void* view = nullptr;
+        {
+            Guard g; // a page being freed meanwhile is the caller's error, as on the console
+            uintptr_t section = 0;
+            uint64_t index = 0;
+            if (!g_pages.is_live(pages[k]) || !g_pages.lookup(pages[k], section, index)) {
+                Line().str("xmem: XMemHostWritePhysicalPages: not an allocated page").kv("k", k)
+                    .kv("page", pages[k]).emit();
+                SetLastError(kErrorInvalidParameter);
+                return 0;
+            }
+            // The view keeps the section alive until it is unmapped, whatever happens to the handle.
+            view = MapViewOfFile3(reinterpret_cast<HANDLE>(section), kSelf, nullptr, index * kPage, kPage, 0,
+                                  kPageReadWrite, nullptr, 0);
+        }
+        if (view == nullptr)
+            return 0;
+        __builtin_memcpy(static_cast<char*>(view) + at, s, n);
+        UnmapViewOfFile2(kSelf, view, 0);
+        s += n;
+        size -= n;
+    }
+    return 1;
 }
 
 void* XMemAllocDefault(size_t size, uint64_t attributes);
