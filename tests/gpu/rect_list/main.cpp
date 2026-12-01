@@ -4,8 +4,10 @@
 // every pixel center, solve P = v0 + a (v1 - v0) + b (v2 - v1) in framebuffer space (independent of
 // the shader's strip emission); the pixel is covered when 0 <= a, b <= 1 and its attributes are
 // A0 + a (A1 - A0) + b (A2 - A1). No pixel center lies within 0.01 of an edge.
-//   rect-list [--fault] [--no-gs]
-// --fault perturbs the expectation; --no-gs draws the plain triangle (the fourth corner missing).
+//   rect-list [--fault] [--no-gs] [--flat]
+// --fault perturbs the expectation; --no-gs draws the plain triangle (the fourth corner missing);
+// --flat reads attribute 1 flat at location 1 and through its flat copy at 17 (rect_flat.frag):
+// both must be v0's value on every covered pixel (the provoking vertex of both emitted triangles).
 // Exit: 0 equal, 1 different / failure, 77 skip.
 #include <volk.h>
 
@@ -17,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "rect_flat_fs.h"
 #include "rect_fs.h"
 #include "rect_gs.h"
 #include "rect_vs.h"
@@ -48,12 +51,14 @@ constexpr uint32_t kSize = 32;
 } // namespace
 
 int main(int argc, char** argv) {
-    bool fault = false, no_gs = false;
+    bool fault = false, no_gs = false, flat = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--fault")
             fault = true;
         else if (std::string(argv[i]) == "--no-gs")
             no_gs = true;
+        else if (std::string(argv[i]) == "--flat")
+            flat = true;
     }
     if (volkInitialize() != VK_SUCCESS)
         die(77, "no Vulkan loader");
@@ -171,7 +176,8 @@ int main(int argc, char** argv) {
         check(vkCreateShaderModule(device, &ci, nullptr, &m), "shader module");
         return m;
     };
-    VkShaderModule vs = mod(rect_vs, sizeof rect_vs), gs = mod(rect_gs, sizeof rect_gs), fs = mod(rect_fs, sizeof rect_fs);
+    VkShaderModule vs = mod(rect_vs, sizeof rect_vs), gs = mod(rect_gs, sizeof rect_gs),
+                 fs = flat ? mod(rect_flat_fs, sizeof rect_flat_fs) : mod(rect_fs, sizeof rect_fs);
     VkPipelineShaderStageCreateInfo stages[3]{};
     uint32_t sc = 0;
     auto stage = [&](VkShaderStageFlagBits s, VkShaderModule m) {
@@ -227,7 +233,7 @@ int main(int argc, char** argv) {
         float pos[3][4], a0[3][4], a1[3][4];
     } push = {{{-0.5f, -0.5f, 0, 1}, {-0.5f, 0.5f, 0, 1}, {0.5f, 0.5f, 0, 1}},
               {{0.0f, 0.0f, 0, 0}, {0.0f, 1.0f, 0, 0}, {1.0f, 1.0f, 0, 0}},
-              {{0.2f, 0, 0, 0}, {0.4f, 0, 0, 0}, {0.9f, 0, 0, 0}}};
+              {{0.2f, 0.7f, 0, 0}, {0.4f, 0.1f, 0, 0}, {0.9f, 0.5f, 0, 0}}};
     auto cpi = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     VkCommandPool pool{};
     check(vkCreateCommandPool(device, &cpi, nullptr, &pool), "pool");
@@ -311,6 +317,10 @@ int main(int argc, char** argv) {
                 want[1] = un(v);
                 want[2] = un(w);
                 want[3] = 255;
+                if (flat) { // rect_flat.frag: (a0.x smooth, a1.x flat, a1.y flat copy, 1)
+                    want[1] = un(push.a1[0][0]);
+                    want[2] = un(push.a1[0][1]);
+                }
             }
             if (fault && x == 16 && y == 16)
                 want[0] ^= 0x40;
